@@ -1,7 +1,121 @@
+use minos_launcher::agent::{AgentOutcome, run_intent};
+use minos_launcher::intent::{ActiveContext, EnterAction, IntentMode, resolve_enter_action};
+use minos_launcher::llm::{AgentConfig, LlmClient, ProviderKind};
 use minos_launcher::state::LauncherMachine;
+use std::io::{self, Write};
+use std::path::PathBuf;
 
-fn main() {
+#[tokio::main]
+async fn main() {
     tracing_subscriber::fmt::init();
-    let machine = LauncherMachine::new();
-    tracing::info!(phase = ?machine.phase, "minos-launcher initialized");
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--setup") {
+        run_cli_onboarding().await;
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--ask") {
+        let query = args[pos + 1..].join(" ");
+        run_cli_ask(&query).await;
+        return;
+    }
+
+    let cfg_path = AgentConfig::default_path();
+    let config = AgentConfig::load_from(&cfg_path).ok().flatten();
+    let machine = LauncherMachine::with_config(config);
+    tracing::info!(
+        phase = ?machine.phase,
+        configured = machine.agent_config.is_some(),
+        "minos-launcher initialized"
+    );
+}
+
+async fn run_cli_onboarding() {
+    println!("=== Welcome to MinOS AI Setup (3 steps) ===\n");
+    println!("Step 1/3 — Choose your API provider:");
+    println!("  [1] Google Gemini (default: gemini-2.5-flash)");
+    println!("  [2] Anthropic Claude (default: claude-sonnet-4-20250514)");
+    println!("  [3] OpenAI / Compatible (default: gpt-4o-mini)");
+    print!("Select [1-3] (default 1): ");
+    let _ = io::stdout().flush();
+
+    let mut choice = String::new();
+    let _ = io::stdin().read_line(&mut choice);
+    let provider = match choice.trim() {
+        "2" => ProviderKind::Claude,
+        "3" => ProviderKind::OpenAiCompatible,
+        _ => ProviderKind::Gemini,
+    };
+
+    println!("\nStep 2/3 — Connect {} API Key:", provider.display_name());
+    print!("API Key: ");
+    let _ = io::stdout().flush();
+    let mut api_key = String::new();
+    let _ = io::stdin().read_line(&mut api_key);
+    let api_key = api_key.trim().to_string();
+
+    let mut cfg = AgentConfig::default_for(provider, api_key);
+    print!("Model [{}]: ", cfg.model);
+    let _ = io::stdout().flush();
+    let mut model = String::new();
+    let _ = io::stdin().read_line(&mut model);
+    if !model.trim().is_empty() {
+        cfg.model = model.trim().to_string();
+    }
+
+    println!("Testing connection to {}...", cfg.provider.display_name());
+    let client = LlmClient::new(cfg.clone());
+    match client.test_connection().await {
+        Ok(ms) => println!("  ✓ Connected in {ms} ms"),
+        Err(e) => println!("  ! Connection test failed ({e}) — saving anyway so you can retry"),
+    }
+
+    println!("\nStep 3/3 — MinOS Trust Defaults:");
+    println!("  • Intent detection: Automatic (always shows what Enter will do)");
+    println!("  • Outbound calls/messages: Always require confirmation");
+    println!("  • Voice: Local-first with automatic UXP offload");
+
+    let path = AgentConfig::default_path();
+    match cfg.save_to(&path) {
+        Ok(()) => println!("\n✓ Saved securely (0600) to {}", path.display()),
+        Err(e) => eprintln!("Failed to save config: {e}"),
+    }
+}
+
+async fn run_cli_ask(query: &str) {
+    let path = AgentConfig::default_path();
+    let Some(cfg) = AgentConfig::load_from(&path).ok().flatten() else {
+        eprintln!("MinOS AI is not configured yet. Run `minos-launcher --setup` first.");
+        return;
+    };
+
+    let Some(EnterAction::RunIntent(intent)) =
+        resolve_enter_action(query, &[], &ActiveContext::default(), IntentMode::Automatic)
+    else {
+        println!("No intent resolved.");
+        return;
+    };
+
+    println!("{}", intent.enter_hint);
+    let sock = std::env::var("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("minos/uxp-mcp-bridge.sock"))
+        .unwrap_or_else(|_| PathBuf::from("/tmp/minos-bridge.sock"));
+
+    match run_intent(&cfg, &intent, false, &sock).await {
+        Ok(AgentOutcome::Answered(text)) => println!("\n{text}"),
+        Ok(AgentOutcome::ExecutedTool { tool, peer, result }) => {
+            println!("\n✓ Executed {tool} on @{peer}:\n{result}");
+        }
+        Ok(AgentOutcome::NeedsConsent {
+            tool,
+            peer,
+            reason,
+            requested_scope,
+            ..
+        }) => {
+            println!("\n⚠ Consent required for {tool} on @{peer} ({requested_scope}): {reason}");
+        }
+        Err(e) => eprintln!("Error: {e}"),
+    }
 }

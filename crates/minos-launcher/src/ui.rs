@@ -39,6 +39,12 @@ pub fn surface_geometry(phase: &LauncherPhase) -> Option<SurfaceGeometry> {
             draggable: false,
             exclusive_keyboard: true,
         }),
+        LauncherPhase::Onboarding { .. } => Some(SurfaceGeometry {
+            width: 640,
+            height: 420,
+            draggable: false,
+            exclusive_keyboard: true,
+        }),
         LauncherPhase::Listening { .. } => Some(SurfaceGeometry {
             width: 360,
             height: 52,

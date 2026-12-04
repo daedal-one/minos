@@ -2,6 +2,7 @@
 //!   Compact (Level 0) <-> Listening (Voice) <-> Planning / Consent / Running <-> WorkingOrb (draggable dot) <-> FollowUp
 
 use crate::intent::{ActiveContext, EnterAction, IntentMode, ParsedIntent, resolve_enter_action};
+use crate::llm::{AgentConfig, OnboardingStep, ProviderKind};
 use crate::pop_ipc::SearchResult;
 use crate::voice::{VoiceConsentReply, VoiceRoute, parse_voice_consent};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,11 @@ pub enum LauncherPhase {
     Compact {
         query: String,
         enter_action: Option<EnterAction>,
+    },
+    /// First-run 3-step LLM onboarding wizard (embedded in-place, resumes pending intent on finish).
+    Onboarding {
+        step: OnboardingStep,
+        pending_intent: Option<ParsedIntent>,
     },
     /// Voice-first minimal waveform pill (keeps active canvas visible).
     Listening {
@@ -62,6 +68,7 @@ pub struct LauncherMachine {
     pub mode: IntentMode,
     pub context: ActiveContext,
     pub pop_results: Vec<SearchResult>,
+    pub agent_config: Option<AgentConfig>,
     orb_pos: (f32, f32),
     next_task_seq: u64,
 }
@@ -74,13 +81,44 @@ impl Default for LauncherMachine {
 
 impl LauncherMachine {
     pub fn new() -> Self {
+        Self::with_config(Some(AgentConfig::default_for(
+            ProviderKind::Gemini,
+            String::new(),
+        )))
+    }
+
+    pub fn with_config(agent_config: Option<AgentConfig>) -> Self {
+        let mode = agent_config
+            .as_ref()
+            .map(|c| c.intent_mode)
+            .unwrap_or(IntentMode::Automatic);
         Self {
             phase: LauncherPhase::Hidden,
-            mode: IntentMode::Automatic,
+            mode,
             context: ActiveContext::default(),
             pop_results: Vec::new(),
+            agent_config,
             orb_pos: (0.94, 0.5), // normalized right-edge default, freely draggable
             next_task_seq: 1,
+        }
+    }
+
+    /// Complete the 3-step onboarding wizard and immediately resume any pending intent.
+    pub fn on_onboarding_complete(&mut self, config: AgentConfig) -> Option<LauncherEffect> {
+        self.mode = config.intent_mode;
+        self.agent_config = Some(config);
+        let pending = match self.phase.clone() {
+            LauncherPhase::Onboarding { pending_intent, .. } => pending_intent,
+            _ => None,
+        };
+        if let Some(intent) = pending {
+            self.submit_intent(intent, false)
+        } else {
+            self.phase = LauncherPhase::Compact {
+                query: String::new(),
+                enter_action: None,
+            };
+            None
         }
     }
 
@@ -224,6 +262,13 @@ impl LauncherMachine {
     }
 
     fn submit_intent(&mut self, intent: ParsedIntent, confirmed: bool) -> Option<LauncherEffect> {
+        if self.agent_config.is_none() {
+            self.phase = LauncherPhase::Onboarding {
+                step: OnboardingStep::ChooseProvider,
+                pending_intent: Some(intent),
+            };
+            return None;
+        }
         if intent.requires_confirm && !confirmed {
             let scope = format!(
                 "confirm:{}@{}",
@@ -309,5 +354,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn first_intent_without_config_triggers_onboarding_then_resumes() {
+        let mut m = LauncherMachine::with_config(None);
+        m.on_super_tap();
+        m.on_query_changed("is the build on @builder done?".into(), vec![]);
+
+        // First Enter opens 3-step onboarding with the pending intent preserved
+        assert_eq!(m.on_enter(), None);
+        assert!(matches!(
+            m.phase,
+            LauncherPhase::Onboarding {
+                step: OnboardingStep::ChooseProvider,
+                pending_intent: Some(_)
+            }
+        ));
+
+        // Finishing onboarding immediately dispatches the pending intent
+        let cfg = AgentConfig::default_for(ProviderKind::Gemini, "test-key".into());
+        let effect = m.on_onboarding_complete(cfg).expect("should resume pending intent");
+        assert!(matches!(effect, LauncherEffect::DispatchIntent { .. }));
+        assert!(matches!(m.phase, LauncherPhase::Running { .. }));
     }
 }
