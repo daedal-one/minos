@@ -5,38 +5,49 @@ let
   system = pkgs.stdenv.hostPlatform.system;
 
   uiPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
-  uiTypelibs = lib.makeSearchPath "lib/girepository-1.0" [
-    pkgs.gtk4
-    pkgs.libadwaita
-    pkgs.pango.out
-    pkgs.gdk-pixbuf
-    pkgs.graphene
-    pkgs.glib.out
-  ];
 
-  minosOmnibar = pkgs.writeShellApplication {
+  mkMinosUi =
+    { name, script, extraPath }:
+    pkgs.stdenvNoCC.mkDerivation {
+      pname = name;
+      version = "0.1.0";
+      dontUnpack = true;
+      nativeBuildInputs = [
+        pkgs.wrapGAppsHook4
+        pkgs.gobject-introspection
+      ];
+      buildInputs = [
+        pkgs.gtk4
+        pkgs.libadwaita
+        pkgs.gsettings-desktop-schemas
+        uiPython
+      ];
+      installPhase = ''
+        mkdir -p $out/bin
+        printf '#!%s\n' "${uiPython}/bin/python3" > $out/bin/${name}
+        tail -n +2 ${script} >> $out/bin/${name}
+        chmod +x $out/bin/${name}
+      '';
+      preFixup = ''
+        gappsWrapperArgs+=(--prefix PATH : "${lib.makeBinPath extraPath}")
+      '';
+    };
+
+  minosOmnibar = mkMinosUi {
     name = "minos-omnibar";
-    runtimeInputs = [
-      uiPython
+    script = "${self}/ui/minos-omnibar.py";
+    extraPath = [
       self.packages.${system}.minos-launcher
       self.packages.${system}.uxp-mcp-bridge
     ];
-    text = ''
-      export GI_TYPELIB_PATH="${uiTypelibs}''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
-      exec ${uiPython}/bin/python3 ${self}/ui/minos-omnibar.py "$@"
-    '';
   };
 
-  minosUxpTrust = pkgs.writeShellApplication {
+  minosUxpTrust = mkMinosUi {
     name = "minos-uxp-trust";
-    runtimeInputs = [
-      uiPython
+    script = "${self}/ui/minos-uxp-tray.py";
+    extraPath = [
       self.packages.${system}.uxp-mcp-bridge
     ];
-    text = ''
-      export GI_TYPELIB_PATH="${uiTypelibs}''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
-      exec ${uiPython}/bin/python3 ${self}/ui/minos-uxp-tray.py "$@"
-    '';
   };
 
   # Visible in COSMIC app library / launcher + auto-launched on first login for AI onboarding
