@@ -71,6 +71,13 @@
           inherit system;
           modules = [ (import ./nixos/profiles/distd-boot.nix { inherit self; }) ];
         };
+
+      mkDesktopVm =
+        system:
+        nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [ (import ./nixos/profiles/desktop-vm.nix { inherit self; }) ];
+        };
     in
     {
       nixosModules = {
@@ -81,17 +88,21 @@
       nixosConfigurations = {
         minos-distd-aarch64 = mkDistdBoot "aarch64-linux";
         minos-distd-x86_64 = mkDistdBoot "x86_64-linux";
+        minos-desktop-aarch64 = mkDesktopVm "aarch64-linux";
+        minos-desktop-x86_64 = mkDesktopVm "x86_64-linux";
       };
 
       packages = forAllSystems (pkgs:
         let
           system = pkgs.stdenv.hostPlatform.system;
           boot = (mkDistdBoot system).config;
+          desktop = (mkDesktopVm system).config;
         in
         {
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
           minos-launcher = mkCrate pkgs "minos-launcher";
           cosmic-applet-uxp = mkCrate pkgs "cosmic-applet-uxp";
+          desktop-vm = desktop.system.build.vm;
           boot-system = boot.system.build.toplevel;
           boot-artifacts = pkgs.linkFarm "minos-distd-boot-artifacts" [
             {
