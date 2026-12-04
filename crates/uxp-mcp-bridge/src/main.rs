@@ -56,7 +56,7 @@ fn main() -> io::Result<()> {
                 ToolDomain::Comms,
                 ToolDomain::Craft,
             ],
-            allowed_peers: vec!["local".into()],
+            allowed_peers: vec!["*".into()],
             allowed_tools: vec!["*".into()],
             rid_prefixes: vec!["ux://me/home".into()],
             expires_at_unix: unix_now() + 3600,

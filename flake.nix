@@ -64,6 +64,13 @@
           cargoBuildFlags = [ "-p" name ];
           cargoTestFlags = [ "-p" name ];
         };
+
+      mkDistdBoot =
+        system:
+        nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [ (import ./nixos/profiles/distd-boot.nix { inherit self; }) ];
+        };
     in
     {
       nixosModules = {
@@ -71,12 +78,47 @@
         minos = self.nixosModules.default;
       };
 
-      packages = forAllSystems (pkgs: {
-        uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
-        minos-launcher = mkCrate pkgs "minos-launcher";
-        cosmic-applet-uxp = mkCrate pkgs "cosmic-applet-uxp";
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.uxp-mcp-bridge;
-      });
+      nixosConfigurations = {
+        minos-distd-aarch64 = mkDistdBoot "aarch64-linux";
+        minos-distd-x86_64 = mkDistdBoot "x86_64-linux";
+      };
+
+      packages = forAllSystems (pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          boot = (mkDistdBoot system).config;
+        in
+        {
+          uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
+          minos-launcher = mkCrate pkgs "minos-launcher";
+          cosmic-applet-uxp = mkCrate pkgs "cosmic-applet-uxp";
+          boot-system = boot.system.build.toplevel;
+          boot-artifacts = pkgs.linkFarm "minos-distd-boot-artifacts" [
+            {
+              name = "kernel";
+              path = "${boot.boot.kernelPackages.kernel}/${boot.system.boot.loader.kernelFile}";
+            }
+            {
+              name = "initrd";
+              path = "${boot.system.build.initialRamdisk}/${boot.system.boot.loader.initrdFile}";
+            }
+            {
+              name = "system";
+              path = boot.system.build.toplevel;
+            }
+            {
+              name = "boot.json";
+              path = pkgs.writeText "boot.json" (
+                builtins.toJSON {
+                  inherit system;
+                  init = "${boot.system.build.toplevel}/init";
+                  kernelParams = boot.boot.kernelParams;
+                }
+              );
+            }
+          ];
+          default = self.packages.${system}.uxp-mcp-bridge;
+        });
 
       checks = forAllSystems (pkgs: {
         minos-boot = import ./nixos/tests/minos-boot.nix {
