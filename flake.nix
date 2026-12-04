@@ -4,26 +4,26 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # Curated upstream ArtCraft (storytold) flakes — pinned individually for zero-patch tracking
+    # Curated upstream ArtCraft (storytold) sources — pinned individually for zero-patch tracking
     photocraft = {
       url = "github:storytold/photocraft";
-      inputs.nixpkgs.follows = "nixpkgs";
+      flake = false;
     };
     vectorcraft = {
       url = "github:storytold/vectorcraft";
-      inputs.nixpkgs.follows = "nixpkgs";
+      flake = false;
     };
     wordcraft = {
       url = "github:storytold/wordcraft";
-      inputs.nixpkgs.follows = "nixpkgs";
+      flake = false;
     };
     pdfcraft = {
       url = "github:storytold/pdfcraft";
-      inputs.nixpkgs.follows = "nixpkgs";
+      flake = false;
     };
     craft-ai-integrations = {
       url = "github:storytold/craft-ai-integrations";
-      inputs.nixpkgs.follows = "nixpkgs";
+      flake = false;
     };
   };
 

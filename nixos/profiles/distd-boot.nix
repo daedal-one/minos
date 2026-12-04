@@ -15,7 +15,6 @@ in
   networking.hostName = "minos-distd-vm";
   networking.useDHCP = false;
   boot.loader.grub.enable = false;
-  boot.initrd.systemd.enable = true;
   boot.initrd.availableKernelModules = [ "virtio_pci" "virtio_mmio" "virtiofs" ];
   boot.kernelParams = [
     "console=${if pkgs.stdenv.hostPlatform.isAarch64 then "ttyAMA0" else "ttyS0"}"
@@ -73,13 +72,13 @@ in
       test "$(${pkgs.util-linux}/bin/findmnt --direction backward --first-only -rn -o SOURCE /nix/store)" = snix
       test -L /run/current-system
 
-      # Verify all three MinOS binaries exist in the transported closure
-      command -v uxp-mcp-bridge
-      command -v minos-launcher
-      command -v cosmic-applet-uxp
+      # Verify all three MinOS binaries exist in the transported system profile
+      test -x /run/current-system/sw/bin/uxp-mcp-bridge
+      test -x /run/current-system/sw/bin/minos-launcher
+      test -x /run/current-system/sw/bin/cosmic-applet-uxp
 
       # Exercise live MCP JSON-RPC over a simulated /uxp fabric tree
-      mkdir -p /tmp/uxp/dev/builder/ipc/proc /tmp/uxp/dev/watch/sys
+      ${pkgs.coreutils}/bin/mkdir -p /tmp/uxp/dev/builder/ipc/proc /tmp/uxp/dev/watch/sys
       echo "92%" > /tmp/uxp/dev/watch/sys/battery
       echo "running (80%)" > /tmp/uxp/dev/builder/ipc/proc/minos-build
 
@@ -87,12 +86,13 @@ in
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fabric.proc.list","arguments":{"_minos":{"peer":"builder"}}}}' \
-      | UXP_ROOT=/tmp/uxp MINOS_DEV_LEASE=1 ${self.packages.${system}.uxp-mcp-bridge}/bin/uxp-mcp-bridge \
-      | tee /tmp/mcp-out.jsonl
+      | UXP_ROOT=/tmp/uxp MINOS_DEV_LEASE=1 /run/current-system/sw/bin/uxp-mcp-bridge \
+      | ${pkgs.coreutils}/bin/tee /tmp/mcp-out.jsonl
 
       ${pkgs.gnugrep}/bin/grep -q '"name":"fabric.proc.list"' /tmp/mcp-out.jsonl
       ${pkgs.gnugrep}/bin/grep -q 'minos-build' /tmp/mcp-out.jsonl
 
+      ${pkgs.hello}/bin/hello
       echo MINOS_DISTD_BOOT_OK
       echo DISTD_SNIX_BOOT_OK
       ${pkgs.systemd}/bin/systemctl --no-block poweroff

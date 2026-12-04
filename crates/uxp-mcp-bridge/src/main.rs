@@ -17,7 +17,7 @@ fn main() -> io::Result<()> {
         .init();
 
     let uxp_root = PathBuf::from(env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
-    let default_lease_id = env::var("MINOS_LEASE_ID").ok();
+    let mut default_lease_id = env::var("MINOS_LEASE_ID").ok();
 
     let policy = Arc::new(PolicyEngine::new());
 
@@ -46,6 +46,7 @@ fn main() -> io::Result<()> {
         let lease_id = default_lease_id
             .clone()
             .unwrap_or_else(|| "dev-session".into());
+        default_lease_id = Some(lease_id.clone());
         policy.grant_lease(CapabilityLease {
             lease_id,
             principal: "local-dev".into(),

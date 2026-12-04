@@ -2,12 +2,20 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.craftApps;
-  system = pkgs.stdenv.hostPlatform.system;
+  mkCraftApp =
+    name: src:
+    pkgs.rustPlatform.buildRustPackage {
+      pname = name;
+      version = "unstable";
+      inherit src;
+      cargoLock.lockFile = "${src}/Cargo.lock";
+      doCheck = false;
+    };
   selected = {
-    photocraft = craftInputs.photocraft.packages.${system}.default;
-    vectorcraft = craftInputs.vectorcraft.packages.${system}.default;
-    wordcraft = craftInputs.wordcraft.packages.${system}.default;
-    pdfcraft = craftInputs.pdfcraft.packages.${system}.default;
+    photocraft = mkCraftApp "photocraft" craftInputs.photocraft;
+    vectorcraft = mkCraftApp "vectorcraft" craftInputs.vectorcraft;
+    wordcraft = mkCraftApp "wordcraft" craftInputs.wordcraft;
+    pdfcraft = mkCraftApp "pdfcraft" craftInputs.pdfcraft;
   };
 in
 {

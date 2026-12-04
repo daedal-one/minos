@@ -16,14 +16,15 @@ mkdir -p "$distd_snix_repo/.lab"
 run=$(mktemp -d "$distd_snix_repo/.lab/boot-run-minos-XXXXXX")
 echo "Preparing MinOS distd boot artifacts in: $run"
 
-# Copy MinOS repo into the Nix container and build .#boot-artifacts
+# Stream MinOS source (excluding target/ and .git/) into the Nix container and build .#boot-artifacts
 docker --context "$context" exec "$container" sh -c 'rm -rf /tmp/minos-build && mkdir -p /tmp/minos-build'
-docker --context "$context" cp "$minos_repo/." "$container:/tmp/minos-build/"
+COPYFILE_DISABLE=1 tar -C "$minos_repo" --no-xattrs --exclude=./target --exclude=./.git -cf - . \
+    | docker --context "$context" exec -i "$container" tar -C /tmp/minos-build -xf -
 
 if ! docker --context "$context" exec "$container" sh -c '
     set -eu
     cd /tmp/minos-build
-    nix --extra-experimental-features "nix-command flakes" build .#boot-artifacts --out-link /tmp/minos-boot-artifacts
+    nix --extra-experimental-features "nix-command flakes" build path:/tmp/minos-build#boot-artifacts --out-link /tmp/minos-boot-artifacts
 ' > "$run/nix-build.log" 2>&1; then
     tail -80 "$run/nix-build.log" >&2
     exit 1
