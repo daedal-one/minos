@@ -53,6 +53,17 @@
           craft-ai-integrations
           ;
       };
+
+      mkCrate =
+        pkgs: name:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = name;
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" name ];
+          cargoTestFlags = [ "-p" name ];
+        };
     in
     {
       nixosModules = {
@@ -61,12 +72,15 @@
       };
 
       packages = forAllSystems (pkgs: {
-        uxp-mcp-bridge = pkgs.rustPlatform.buildRustPackage {
-          pname = "uxp-mcp-bridge";
-          version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          buildAndTestSubdir = "crates/uxp-mcp-bridge";
+        uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
+        minos-launcher = mkCrate pkgs "minos-launcher";
+        cosmic-applet-uxp = mkCrate pkgs "cosmic-applet-uxp";
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.uxp-mcp-bridge;
+      });
+
+      checks = forAllSystems (pkgs: {
+        minos-boot = import ./nixos/tests/minos-boot.nix {
+          inherit pkgs self;
         };
       });
 
