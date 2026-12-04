@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Enable on Linux/COSMIC builds where libcosmic applet deps are available.
+cosmic-ui = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -11,4 +16,3 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
-# libcosmic will be pinned here once targeting the Linux/COSMIC devShell
