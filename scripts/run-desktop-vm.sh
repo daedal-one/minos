@@ -44,7 +44,7 @@ exec qemu-system-aarch64 \
     -kernel "$vm_dir/kernel" \
     -initrd "$vm_dir/initrd" \
     -append "$cmdline" \
-    -drive "file=$vm_dir/disk.img,if=virtio,format=raw" \
+    -drive "file=$vm_dir/disk.img,if=virtio,format=raw,readonly=on" \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
     -device virtio-gpu-pci,xres=1440,yres=900 \
