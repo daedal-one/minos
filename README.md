@@ -27,7 +27,8 @@ minos/
 ├── nixos/
 │   └── modules/               # Declarative NixOS modules (COSMIC, UXP, Craft apps, MinOS UX)
 └── docs/
+    ├── system-architecture.md # Disk layout, XFS/OverlayFS/EROFS/FUSE stack, UKI boot, updates & threat model
     └── ux-architecture.md     # Unified launcher/HUD, voice-first model, and UXP trust UX
 ```
 
-See [docs/ux-architecture.md](docs/ux-architecture.md) for the UX and system design.
+See [docs/system-architecture.md](docs/system-architecture.md) for the storage, boot, update, and security design, and [docs/ux-architecture.md](docs/ux-architecture.md) for the UX and AI bridge design.
