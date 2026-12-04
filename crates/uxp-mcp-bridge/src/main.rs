@@ -1,59 +1,58 @@
-//! Agent-agnostic, capability-gated MCP gateway over UXP (`ipc/mcp`).
-//!
-//! Projects all UXP-enabled capabilities across the user's fabric into a uniform
-//! MCP tool surface:
-//!   - `sys.*`    — local & remote device controls (brightness, volume, media, DND)
-//!   - `fabric.*` — cross-device monitoring (running jobs, battery, active apps)
-//!   - `pim.*` / `comms.*` — calendar, timers, messages, calls (e.g. via `uxp-android`)
-//!   - `craft.*`  — ArtCraft native apps (`PhotoCraft`, `VectorCraft`, `WordCraft`, `PdfCraft`)
-//!
-//! Every tool call is authorized against a UXP holder-bound capability lease.
+use std::env;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use uxp_mcp_bridge::mcp::McpServer;
+use uxp_mcp_bridge::policy::{CapabilityLease, PolicyEngine, ToolDomain, unix_now};
+use uxp_mcp_bridge::providers::{
+    ProviderRegistry, craft::CraftProvider, fabric::FabricProvider, pim_comms::PimCommsProvider,
+    sys::SysProvider,
+};
 
-use serde::{Deserialize, Serialize};
+fn main() -> io::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ToolDomain {
-    /// Local & remote device controls (brightness, volume, media, DND).
-    Sys,
-    /// Read-only cross-device state & job monitoring across UXP peers.
-    Fabric,
-    /// Calendar, reminders, timers, contacts.
-    Pim,
-    /// Telephony & messaging (e.g. routed to `uxp-android` peer).
-    Comms,
-    /// Native MCP-enabled apps (ArtCraft suite, etc.).
-    Craft,
-}
+    let uxp_root = PathBuf::from(env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
+    let default_lease_id = env::var("MINOS_LEASE_ID").ok();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConsentTier {
-    /// Safe read-only or reversible local control; executes without modal prompt.
-    Immediate,
-    /// Destructive, scope-expanding, or outbound action (e.g. placing a call, sending a message).
-    RequireConfirm,
-}
+    let policy = Arc::new(PolicyEngine::new());
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapabilityLease {
-    pub lease_id: String,
-    pub principal: String,
-    pub allowed_domains: Vec<ToolDomain>,
-    pub allowed_peers: Vec<String>,
-    pub allowed_tools: Vec<String>,
-    pub rid_prefixes: Vec<String>,
-    pub expires_at_unix: u64,
-    pub remaining_calls: Option<u32>,
-}
+    // Dev convenience: if MINOS_DEV_LEASE=1 is set, bootstrap a local read/control lease.
+    if env::var("MINOS_DEV_LEASE").as_deref() == Ok("1") {
+        let lease_id = default_lease_id
+            .clone()
+            .unwrap_or_else(|| "dev-session".into());
+        policy.grant_lease(CapabilityLease {
+            lease_id,
+            principal: "local-dev".into(),
+            allowed_domains: vec![
+                ToolDomain::Sys,
+                ToolDomain::Fabric,
+                ToolDomain::Pim,
+                ToolDomain::Comms,
+                ToolDomain::Craft,
+            ],
+            allowed_peers: vec!["local".into()],
+            allowed_tools: vec!["*".into()],
+            rid_prefixes: vec!["ux://me/home".into()],
+            expires_at_unix: unix_now() + 3600,
+            remaining_calls: None,
+        });
+    }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ScopeDecision {
-    Allow,
-    RequireConsent { missing_scope: String },
-    Deny { reason: String },
-}
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(SysProvider::new(&uxp_root)));
+    registry.register(Arc::new(FabricProvider::new(&uxp_root)));
+    registry.register(Arc::new(PimCommsProvider::new(&uxp_root)));
+    registry.register(Arc::new(CraftProvider::default()));
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
-    tracing::info!("uxp-mcp-bridge initialized (skeleton)");
+    let server = McpServer::new(policy, Arc::new(registry), default_lease_id);
+    tracing::info!(?uxp_root, "uxp-mcp-bridge serving MCP over stdio");
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    server.serve_stdio(stdin.lock(), stdout.lock())
 }
