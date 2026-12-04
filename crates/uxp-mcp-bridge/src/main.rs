@@ -2,6 +2,7 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use uxp_mcp_bridge::control::spawn_control_server;
 use uxp_mcp_bridge::mcp::McpServer;
 use uxp_mcp_bridge::policy::{CapabilityLease, PolicyEngine, ToolDomain, unix_now};
 use uxp_mcp_bridge::providers::{
@@ -19,6 +20,26 @@ fn main() -> io::Result<()> {
     let default_lease_id = env::var("MINOS_LEASE_ID").ok();
 
     let policy = Arc::new(PolicyEngine::new());
+
+    // Bind live control socket for cosmic-applet-uxp and minos-launcher when configured.
+    let control_sock = env::var("MINOS_CONTROL_SOCK").ok().or_else(|| {
+        env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .map(|dir| format!("{dir}/minos/uxp-mcp-bridge.sock"))
+    });
+    let _control_handle = match control_sock {
+        Some(path) => match spawn_control_server(&path, Arc::clone(&policy)) {
+            Ok(h) => {
+                tracing::info!(path = %h.path().display(), "control socket listening");
+                Some(h)
+            }
+            Err(e) => {
+                tracing::warn!(%path, error = %e, "failed to bind control socket");
+                None
+            }
+        },
+        None => None,
+    };
 
     // Dev convenience: if MINOS_DEV_LEASE=1 is set, bootstrap a local read/control lease.
     if env::var("MINOS_DEV_LEASE").as_deref() == Ok("1") {
