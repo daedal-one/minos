@@ -1,4 +1,5 @@
 /target
+/.vm
 result
 result-*
 .DS_Store
