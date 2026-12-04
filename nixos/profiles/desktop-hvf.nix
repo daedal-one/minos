@@ -18,7 +18,7 @@ in
     "virtio_blk"
     "virtio_net"
     "virtio_gpu"
-    "ext4"
+    "squashfs"
   ];
   boot.kernelParams = [
     "console=ttyAMA0"
@@ -26,9 +26,20 @@ in
   ];
 
   fileSystems."/" = {
+    device = "none";
+    fsType = "tmpfs";
+    options = [ "mode=0755" ];
+    neededForBoot = true;
+  };
+  fileSystems."/nix/store" = {
     device = "/dev/vda";
-    fsType = "ext4";
-    autoResize = true;
+    fsType = "squashfs";
+    options = [ "ro" ];
+    neededForBoot = true;
+  };
+  boot.initrd.systemd.tmpfiles.settings."10-minos-root"."/sysroot/etc/os-release".f = {
+    mode = "0644";
+    argument = "ID=minos";
   };
 
   # Full COSMIC desktop + MinOS UXP + binaries

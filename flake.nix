@@ -106,16 +106,20 @@
           boot = (mkDistdBoot system).config;
           desktop = (mkDesktopVm system).config;
           hvf = (mkDesktopHvf system).config;
-          hvfDisk = import "${nixpkgs}/nixos/lib/make-disk-image.nix" {
-            inherit pkgs;
-            lib = nixpkgs.lib;
-            config = hvf;
-            format = "qcow2";
-            partitionTableType = "none";
-            diskSize = "auto";
-            additionalSpace = "2048M";
-            installBootLoader = false;
-          };
+          hvfClosure = pkgs.closureInfo { rootPaths = [ hvf.system.build.toplevel ]; };
+          # Pack /nix/store paths directly into a read-only squashfs image (zero cp -a, ~20s build!)
+          hvfDisk = pkgs.runCommand "minos-hvf-store-squashfs" {
+            nativeBuildInputs = [ pkgs.squashfsTools ];
+          } ''
+            mkdir -p "$out"
+            mksquashfs $(cat ${hvfClosure}/store-paths) "$out/nixos.img" \
+              -keep-as-directory \
+              -all-root \
+              -comp zstd \
+              -Xcompression-level 3 \
+              -processors 4 \
+              -no-progress
+          '';
         in
         {
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
@@ -132,13 +136,13 @@
               path = "${hvf.system.build.initialRamdisk}/${hvf.system.boot.loader.initrdFile}";
             }
             {
-              name = "disk.qcow2";
-              path = "${hvfDisk}/nixos.qcow2";
+              name = "disk.img";
+              path = "${hvfDisk}/nixos.img";
             }
             {
               name = "cmdline";
               path = pkgs.writeText "cmdline" (
-                "init=${hvf.system.build.toplevel}/init root=/dev/vda rw "
+                "init=${hvf.system.build.toplevel}/init "
                 + builtins.concatStringsSep " " hvf.boot.kernelParams
               );
             }

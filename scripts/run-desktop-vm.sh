@@ -27,11 +27,11 @@ if [ "${MINOS_SKIP_BUILD:-0}" != "1" ]; then
         nix --extra-experimental-features "nix-command flakes" build path:/tmp/minos-build#desktop-hvf-artifacts --out-link /tmp/minos-desktop-hvf
     '
 
-    echo "Exporting kernel, initrd, disk.qcow2, and cmdline to $vm_dir..."
-    for f in kernel initrd cmdline disk.qcow2; do
+    echo "Exporting kernel, initrd, disk.img, and cmdline to $vm_dir..."
+    for f in kernel initrd cmdline disk.img; do
         docker --context "$context" cp -L "$container:/tmp/minos-desktop-hvf/$f" "$vm_dir/$f"
     done
-    chmod u+w "$vm_dir/disk.qcow2"
+    chmod u+w "$vm_dir/disk.img"
 fi
 
 cmdline=$(cat "$vm_dir/cmdline")
@@ -44,7 +44,7 @@ exec qemu-system-aarch64 \
     -kernel "$vm_dir/kernel" \
     -initrd "$vm_dir/initrd" \
     -append "$cmdline" \
-    -drive "file=$vm_dir/disk.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$vm_dir/disk.img,if=virtio,format=raw" \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
     -device virtio-gpu-pci,xres=1440,yres=900 \
