@@ -60,9 +60,47 @@
           pname = name;
           version = "0.1.0";
           src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
           cargoBuildFlags = [ "-p" name ];
           cargoTestFlags = [ "-p" name ];
+        };
+
+      mkCosmicCrate =
+        pkgs: name:
+        let
+          runtimeLibs = with pkgs; [
+            wayland
+            libxkbcommon
+            vulkan-loader
+            libGL
+            fontconfig
+            freetype
+            expat
+          ];
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = name;
+          version = "0.1.0";
+          src = ./.;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            cmake
+            makeWrapper
+          ];
+          buildInputs = runtimeLibs;
+          cargoBuildFlags = [ "-p" name "--features" "cosmic-ui" ];
+          cargoTestFlags = [ "-p" name ];
+          postFixup = ''
+            wrapProgram "$out/bin/${name}" \
+              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
+          '';
         };
 
       mkDistdBoot =
@@ -123,8 +161,8 @@
         in
         {
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
-          minos-launcher = mkCrate pkgs "minos-launcher";
-          cosmic-applet-uxp = mkCrate pkgs "cosmic-applet-uxp";
+          minos-launcher = mkCosmicCrate pkgs "minos-launcher";
+          cosmic-applet-uxp = mkCosmicCrate pkgs "cosmic-applet-uxp";
           desktop-vm = desktop.system.build.vm;
           desktop-hvf-artifacts = pkgs.linkFarm "minos-desktop-hvf-artifacts" [
             {

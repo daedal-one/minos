@@ -24,7 +24,7 @@ if [ "${MINOS_SKIP_BUILD:-0}" != "1" ]; then
     docker --context "$context" exec "$container" sh -c '
         set -eu
         cd /tmp/minos-build
-        nix --extra-experimental-features "nix-command flakes" build path:/tmp/minos-build#desktop-hvf-artifacts --out-link /tmp/minos-desktop-hvf
+        nix --extra-experimental-features "nix-command flakes" build --impure path:/tmp/minos-build#desktop-hvf-artifacts --out-link /tmp/minos-desktop-hvf
     '
 
     echo "Exporting kernel, initrd, disk.img, and cmdline to $vm_dir..."

@@ -6,8 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-# Enable on Linux/COSMIC builds where libcosmic + Wayland layer-shell deps are available.
-cosmic-ui = []
+cosmic-ui = ["dep:cosmic"]
 
 [dependencies]
 serde.workspace = true
@@ -18,3 +17,16 @@ tracing-subscriber.workspace = true
 thiserror.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
+
+[dependencies.cosmic]
+package = "libcosmic"
+git = "https://github.com/pop-os/libcosmic"
+default-features = false
+features = [
+    "dbus-config",
+    "multi-window",
+    "tokio",
+    "wayland",
+    "winit",
+]
+optional = true

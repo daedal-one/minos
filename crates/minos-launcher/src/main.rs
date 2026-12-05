@@ -21,14 +21,25 @@ async fn main() {
         return;
     }
 
-    let cfg_path = AgentConfig::default_path();
-    let config = AgentConfig::load_from(&cfg_path).ok().flatten();
-    let machine = LauncherMachine::with_config(config);
-    tracing::info!(
-        phase = ?machine.phase,
-        configured = machine.agent_config.is_some(),
-        "minos-launcher initialized"
-    );
+    #[cfg(feature = "cosmic-ui")]
+    {
+        if let Err(e) = minos_launcher::cosmic_app::run() {
+            tracing::error!(error = %e, "minos-launcher UI exited with error");
+        }
+        return;
+    }
+
+    #[cfg(not(feature = "cosmic-ui"))]
+    {
+        let cfg_path = AgentConfig::default_path();
+        let config = AgentConfig::load_from(&cfg_path).ok().flatten();
+        let machine = LauncherMachine::with_config(config);
+        tracing::info!(
+            phase = ?machine.phase,
+            configured = machine.agent_config.is_some(),
+            "minos-launcher initialized (headless)"
+        );
+    }
 }
 
 async fn run_cli_onboarding() {

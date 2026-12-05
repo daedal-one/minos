@@ -6,8 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-# Enable on Linux/COSMIC builds where libcosmic applet deps are available.
-cosmic-ui = []
+cosmic-ui = ["dep:cosmic"]
 
 [dependencies]
 serde.workspace = true
@@ -16,3 +15,18 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
+
+[dependencies.cosmic]
+package = "libcosmic"
+git = "https://github.com/pop-os/libcosmic"
+default-features = false
+features = [
+    "applet",
+    "applet-token",
+    "dbus-config",
+    "multi-window",
+    "tokio",
+    "wayland",
+    "winit",
+]
+optional = true

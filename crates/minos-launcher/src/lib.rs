@@ -1,4 +1,6 @@
 pub mod agent;
+#[cfg(feature = "cosmic-ui")]
+pub mod cosmic_app;
 pub mod intent;
 pub mod llm;
 pub mod pop_ipc;
