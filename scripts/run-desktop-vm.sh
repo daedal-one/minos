@@ -35,8 +35,40 @@ if [ "${MINOS_SKIP_BUILD:-0}" != "1" ]; then
 fi
 
 cmdline=$(cat "$vm_dir/cmdline")
-echo "Launching MinOS COSMIC natively with Apple Silicon HVF (login: minos / minos)..."
-exec qemu-system-aarch64 \
+
+# UXP clipboard bridge (ipc/clip/current): QEMU -display cocoa has no SPICE clipboard, so a
+# tiny host peer serves the macOS pasteboard on 127.0.0.1:7390 (the guest's 10.0.2.2) and the
+# shared session token reaches the guest through QEMU fw_cfg. Disable with MINOS_CLIPBOARD=0.
+clip_args=""
+clipd_pid=""
+if [ "${MINOS_CLIPBOARD:-1}" = "1" ]; then
+    clipd=${UXP_CLIPD:-"$vm_dir/tools/bin/uxp-clipd"}
+    if [ ! -x "$clipd" ]; then
+        echo "Building the macOS uxp-clipd host peer..."
+        cargo install --quiet --locked --path "$minos_repo/crates/uxp-clipd" --root "$vm_dir/tools"
+    fi
+    token_file=$("$clipd" token)
+    if nc -z 127.0.0.1 7390 2>/dev/null; then
+        echo "uxp-clipd host peer already listening on 127.0.0.1:7390; reusing it."
+    else
+        mkdir -p "$vm_dir/uxp"
+        "$clipd" host --uxp-root "$vm_dir/uxp" 2>>"$vm_dir/uxp-clipd.log" &
+        clipd_pid=$!
+        echo "uxp-clipd host peer started (pid $clipd_pid, log $vm_dir/uxp-clipd.log)."
+    fi
+    clip_args="-fw_cfg name=opt/minos/uxp-clip-token,file=$token_file"
+fi
+cleanup() { [ -n "$clipd_pid" ] && kill "$clipd_pid" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
+# 2560x1600 renders at 1280x800 logical points on a 2x Retina Mac with 1:1 pointer mapping
+# (avoid `zoom-to-fit=on` with `usb-tablet`, which causes spurious clicks / dismissing popups).
+xres=${MINOS_XRES:-2560}
+yres=${MINOS_YRES:-1600}
+
+echo "Launching MinOS COSMIC natively with Apple Silicon HVF (${xres}x${yres}, login: minos / minos)..."
+# shellcheck disable=SC2086 # clip_args is intentionally word-split
+qemu-system-aarch64 \
     -machine virt,accel=hvf,highmem=on \
     -cpu host \
     -smp 4 \
@@ -47,9 +79,10 @@ exec qemu-system-aarch64 \
     -drive "file=$vm_dir/disk.img,if=virtio,format=raw,readonly=on" \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
-    -device virtio-gpu-pci,xres=1440,yres=900 \
+    -device "virtio-gpu-pci,xres=${xres},yres=${yres}" \
     -device qemu-xhci \
     -device usb-kbd \
     -device usb-tablet \
+    $clip_args \
     -display cocoa \
-    -serial mon:stdio
+    -serial "${MINOS_SERIAL:-mon:stdio}"
