@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/minos-logo.svg" alt="MinOS logo" width="160" />
+</p>
+
 # MinOS
 
 A COSMIC-based, UXP-native, AI-native Linux desktop distribution.
