@@ -35,15 +35,16 @@
     "pdfcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796398925,
-        "narHash": "sha256-e83mUNNhn00EhGYo7fyqpk2Y0zBYAFwZYHNGPZeQ5Dg=",
-        "owner": "storytold",
+        "lastModified": 1796645927,
+        "narHash": "sha256-yZzxhIQdVkuiShZdct7qB5o2at8XuP0oH8uoqwEeZ7o=",
+        "owner": "daedal-one",
         "repo": "pdfcraft",
-        "rev": "bfc45e43840fdcea05793c94691f02bcbe006a9d",
+        "rev": "6bc75ad3281bf9b13290056171ad859b633094ed",
         "type": "github"
       },
       "original": {
-        "owner": "storytold",
+        "owner": "daedal-one",
+        "ref": "cosmic-minos",
         "repo": "pdfcraft",
         "type": "github"
       }
@@ -51,15 +52,16 @@
     "photocraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796397436,
-        "narHash": "sha256-YL3QJTaw6rjQHKT8dqzVQhsKi3PiHCv5jUnu2qqGV4I=",
-        "owner": "storytold",
+        "lastModified": 1796645103,
+        "narHash": "sha256-CN4e9r8H4kpxMcCdcQfWfbG0UwClGKCsiB2wqiLivBY=",
+        "owner": "daedal-one",
         "repo": "photocraft",
-        "rev": "515325a32057c8e5fd8e08625ed3b63a7f48202a",
+        "rev": "89d336b725f7870769b2b57fff00a383f717079c",
         "type": "github"
       },
       "original": {
-        "owner": "storytold",
+        "owner": "daedal-one",
+        "ref": "cosmic-minos",
         "repo": "photocraft",
         "type": "github"
       }
@@ -77,15 +79,16 @@
     "vectorcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796400738,
-        "narHash": "sha256-XEcRi0tk1mPns5akd5QT0aOuhn5KGfIdTsn9iKRdgKM=",
-        "owner": "storytold",
+        "lastModified": 1796643390,
+        "narHash": "sha256-/UjQZQRqqvvjh+THLjU6yxT0dx/A9WSZJ1owjVqmoFc=",
+        "owner": "daedal-one",
         "repo": "vectorcraft",
-        "rev": "ddff0adfbf8718d1244cac1451796bf637e17301",
+        "rev": "ae7db9b5910b48953b5148bd59feee9892aad1f0",
         "type": "github"
       },
       "original": {
-        "owner": "storytold",
+        "owner": "daedal-one",
+        "ref": "cosmic-minos",
         "repo": "vectorcraft",
         "type": "github"
       }
@@ -93,15 +96,16 @@
     "wordcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796398314,
-        "narHash": "sha256-ooz5BcjwmOacR2d17fRMva3FXEvpRQ7WhBhZKvDDFUM=",
-        "owner": "storytold",
+        "lastModified": 1796645406,
+        "narHash": "sha256-WwtPbgiCLpR1ZXctzpHo8K0RUdap5n1UaGgt2R/PcOg=",
+        "owner": "daedal-one",
         "repo": "wordcraft",
-        "rev": "3cef779801eab4ef3585d36f4ffff794618b92af",
+        "rev": "8a6ec6489dcb439de33e661f2c1e703f7d21c042",
         "type": "github"
       },
       "original": {
-        "owner": "storytold",
+        "owner": "daedal-one",
+        "ref": "cosmic-minos",
         "repo": "wordcraft",
         "type": "github"
       }

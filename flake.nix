@@ -4,21 +4,21 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # Curated upstream ArtCraft (storytold) sources — pinned individually for zero-patch tracking
+    # Clean COSMIC-themed ArtCraft forks (daedal-one) — pinned individually
     photocraft = {
-      url = "github:storytold/photocraft";
+      url = "github:daedal-one/photocraft/cosmic-minos";
       flake = false;
     };
     vectorcraft = {
-      url = "github:storytold/vectorcraft";
+      url = "github:daedal-one/vectorcraft/cosmic-minos";
       flake = false;
     };
     wordcraft = {
-      url = "github:storytold/wordcraft";
+      url = "github:daedal-one/wordcraft/cosmic-minos";
       flake = false;
     };
     pdfcraft = {
-      url = "github:storytold/pdfcraft";
+      url = "github:daedal-one/pdfcraft/cosmic-minos";
       flake = false;
     };
     craft-ai-integrations = {
