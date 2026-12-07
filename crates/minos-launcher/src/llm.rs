@@ -266,20 +266,35 @@ impl LlmClient {
     pub fn parse_response(&self, payload: &Value) -> Result<LlmReply, LlmError> {
         match self.config.provider {
             ProviderKind::Gemini => {
-                let parts = payload["candidates"][0]["content"]["parts"]
-                    .as_array()
-                    .ok_or_else(|| LlmError::Parse("missing candidates[0].content.parts".into()))?;
+                let candidate = &payload["candidates"][0];
+                let Some(parts) = candidate["content"]["parts"].as_array() else {
+                    let reason = candidate["finishReason"]
+                        .as_str()
+                        .or_else(|| payload["promptFeedback"]["blockReason"].as_str())
+                        .unwrap_or("empty response");
+                    return Err(LlmError::Parse(format!(
+                        "Gemini returned no content parts ({reason})"
+                    )));
+                };
                 let mut calls = Vec::new();
                 let mut text_parts = Vec::new();
                 for (idx, p) in parts.iter().enumerate() {
-                    if let Some(fc) = p.get("functionCall") {
-                        calls.push(ToolCall {
-                            id: format!("gemini-call-{idx}"),
-                            name: fc["name"].as_str().unwrap_or_default().into(),
-                            arguments: fc.get("args").cloned().unwrap_or_else(|| json!({})),
-                        });
+                    if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if let Some(fc) = p.get("functionCall").filter(|v| v.is_object()) {
+                        let name = fc["name"].as_str().unwrap_or_default();
+                        if !name.is_empty() {
+                            calls.push(ToolCall {
+                                id: format!("gemini-call-{idx}"),
+                                name: name.into(),
+                                arguments: fc.get("args").cloned().unwrap_or_else(|| json!({})),
+                            });
+                        }
                     } else if let Some(t) = p.get("text").and_then(Value::as_str) {
-                        text_parts.push(t.to_string());
+                        if !t.is_empty() {
+                            text_parts.push(t.to_string());
+                        }
                     }
                 }
                 if !calls.is_empty() {
@@ -472,5 +487,23 @@ mod tests {
             }))
             .unwrap();
         assert!(matches!(o_reply, LlmReply::ToolCalls { calls, .. } if calls[0].name == "comms.telephony.dial"));
+    }
+
+    #[test]
+    fn gemini_parser_skips_thought_parts_and_null_function_call() {
+        let gemini = LlmClient::new(AgentConfig::default_for(ProviderKind::Gemini, "k".into()));
+        let reply = gemini
+            .parse_response(&json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "thought": true, "text": "internal reasoning..." },
+                            { "text": "Here are your apps.", "functionCall": null }
+                        ]
+                    }
+                }]
+            }))
+            .unwrap();
+        assert_eq!(reply, LlmReply::Text("Here are your apps.".into()));
     }
 }

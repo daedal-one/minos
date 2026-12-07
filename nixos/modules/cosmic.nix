@@ -4,14 +4,50 @@ let
   cfg = config.minos.cosmic;
   system = pkgs.stdenv.hostPlatform.system;
 
+  # Copy of a cached store path minus `paths` (relative to the output), with its
+  # self-references rewritten to the copy. Same name, so it can stand in for the original
+  # via system.replaceDependencies without rebuilding it or anything that depends on it.
+  pruned =
+    pkg: paths:
+    pkgs.runCommand pkg.name { } ''
+      cp -a ${pkg} $out
+      chmod -R u+w $out
+      ${lib.concatMapStringsSep "\n" (p: ''rm -rf "$out/${p}"'') paths}
+      grep -rlF --null ${pkg} $out | xargs -0r sed -i "s|${pkg}|$out|g"
+      find $out -type l | while read -r l; do
+        t=$(readlink "$l")
+        case "$t" in ${pkg}*) ln -sfn "$out''${t#${pkg}}" "$l" ;; esac
+      done
+    '';
+
+  # COSMIC's system-wide shortcut actions with the Launcher action (Super) pointed at the
+  # MinOS HUD instead of cosmic-launcher. A user override in ~/.config/cosmic still wins.
+  shortcutsDir = "share/cosmic/com.system76.CosmicSettings.Shortcuts/v1";
+  minosSystemActions = pkgs.runCommand "minos-cosmic-system-actions" { } ''
+    src=${pkgs.cosmic-settings-daemon}/${shortcutsDir}/system_actions
+    mkdir -p $out/${shortcutsDir}
+    grep -q 'Launcher: "cosmic-launcher"' $src
+    sed 's|Launcher: "cosmic-launcher"|Launcher: "${self.packages.${system}.minos-launcher}/bin/minos-launcher"|' \
+      $src > $out/${shortcutsDir}/system_actions
+  '';
+
   # Pure-Rust libcosmic desktop entries — zero Python, GTK, or Qt dependencies
   minosLauncherDesktop = pkgs.makeDesktopItem {
     name = "com.minos.Launcher";
     desktopName = "MinOS AI";
-    comment = "Unified MinOS launcher, 3-step AI onboarding, and UXP action bar";
+    comment = "Unified MinOS launcher and UXP action bar";
     exec = "${self.packages.${system}.minos-launcher}/bin/minos-launcher";
     icon = "system-search-symbolic";
     categories = [ "System" "Utility" ];
+  };
+
+  minosSettingsDesktop = pkgs.makeDesktopItem {
+    name = "com.minos.Settings";
+    desktopName = "MinOS AI & UXP Settings";
+    comment = "Configure AI provider, API key, trust defaults, and UXP device identity";
+    exec = "${self.packages.${system}.minos-launcher}/bin/minos-launcher --settings";
+    icon = "preferences-system-symbolic";
+    categories = [ "Settings" "System" ];
   };
 
   # Zero-patch COSMIC panel applet discovery via standard XDG desktop entry
@@ -36,9 +72,90 @@ in
       default = true;
       description = "Install pure-Rust libcosmic minos-launcher without patching cosmic-comp.";
     };
+    pureRust = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Keep Qt, GTK and Python out of the system closure. Turns off the upstream COSMIC
+        defaults that pull them in: Qt theming (qt5ct/qt6ct), the GTK portal and
+        nm-applet, gvfs (GNOME Online Accounts, samba), udisks (xfsprogs), Orca and
+        speech-dispatcher, system76-scheduler (bcc), switcheroo-control, geoclue,
+        gnome-keyring and the nixos-rebuild tools; stubs Orca in cosmic-greeter and drops
+        gstreamer's Python doc script. Costs: no screen reader, no network/trash mounts in
+        cosmic-files, no Secret Service keyring, and GTK/Qt apps are unthemed.
+      '';
+    };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf cfg.enable (lib.mkMerge [
+  (lib.mkIf cfg.pureRust {
+    environment.cosmic.excludePackages = with pkgs; [
+      networkmanagerapplet
+      orca
+    ];
+    qt.enable = lib.mkForce false;
+    xdg.portal.extraPortals = lib.mkForce [ pkgs.xdg-desktop-portal-cosmic ];
+    # gnome-keyring links GTK 3 (gcr prompts); nothing in MinOS uses the Secret Service.
+    services.gnome.gnome-keyring.enable = lib.mkForce false;
+    services.orca.enable = lib.mkForce false;
+    services.speechd.enable = lib.mkForce false;
+    services.gvfs.enable = lib.mkForce false;
+    services.udisks2.enable = lib.mkForce false;
+    services.system76-scheduler.enable = lib.mkForce false;
+    services.switcherooControl.enable = lib.mkForce false;
+    # geoclue's demo agent links GTK 3; location is only used for night-light timing.
+    services.geoclue2.enable = lib.mkForce false;
+    # Runtime references options can't switch off: cosmic-greeter hard-codes Orca's path;
+    # gstreamer, flatpak and mesa ship Python helper scripts; flatpak's icon-cache trigger
+    # and geoclue's (disabled) daemon/demo reference GTK 3. Rewrite them in place
+    # (same-length store names) instead of rebuilding everything that depends on them.
+    system.replaceDependencies.replacements = [
+      {
+        oldDependency = pkgs.mesa.out;
+        newDependency = pruned pkgs.mesa.out [
+          "bin/mesa-overlay-control.py"
+          "bin/mesa-screenshot-control.py"
+        ];
+      }
+      {
+        # The portal links libgeoclue only; the daemon is off (services.geoclue2).
+        oldDependency = pkgs.geoclue2.out;
+        newDependency = pruned pkgs.geoclue2.out [ "libexec" ];
+      }
+      {
+        oldDependency = pkgs.orca;
+        newDependency = pkgs.runCommand "orca-${pkgs.orca.version}" { } ''
+          mkdir -p $out/bin
+          printf '#!/bin/sh\n# Orca is not part of the pure-Rust MinOS image.\nexit 0\n' > $out/bin/orca
+          chmod +x $out/bin/orca
+        '';
+      }
+      {
+        oldDependency = pkgs.gst_all_1.gstreamer.out;
+        newDependency = (pkgs.gst_all_1.gstreamer.overrideAttrs (old: {
+          postFixup = (old.postFixup or "") + ''
+            rm -f $out/libexec/gstreamer-1.0/gst-plugins-doc-cache-generator
+          '';
+        })).out;
+      }
+      {
+        # xdg-desktop-portal links libflatpak; drop flatpak's Python debug helpers.
+        oldDependency = pkgs.flatpak.out;
+        newDependency = (pkgs.flatpak.overrideAttrs (old: {
+          # Before fixup, so no wrapper or debug-info links point at them.
+          postInstall = (old.postInstall or "") + ''
+            rm -f $out/bin/flatpak-bisect $out/bin/flatpak-coredumpctl
+            rm -f $out/share/flatpak/triggers/gtk-icon-cache.trigger
+          '';
+        })).out;
+      }
+    ];
+    # Xwayland pulls GTK 3 through libdecor; MinOS apps (COSMIC, Craft/egui) are Wayland-native.
+    services.desktopManager.cosmic.xwayland.enable = lib.mkForce false;
+    # Immutable squashfs store: images are rebuilt from the flake, never in place.
+    system.disableInstallerTools = true;
+  })
+  {
     services.desktopManager.cosmic.enable = true;
     services.displayManager.cosmic-greeter.enable = true;
 
@@ -47,7 +164,7 @@ in
       [Desktop Entry]
       Type=Application
       Name=MinOS AI
-      Exec=${self.packages.${system}.minos-launcher}/bin/minos-launcher
+      Exec=${self.packages.${system}.minos-launcher}/bin/minos-launcher --background
       OnlyShowIn=COSMIC;
       X-GNOME-Autostart-enabled=true
     '';
@@ -62,6 +179,9 @@ in
       ++ lib.optionals cfg.replaceLauncher [
         self.packages.${system}.minos-launcher
         minosLauncherDesktop
+        minosSettingsDesktop
+        (lib.hiPrio minosSystemActions)
       ];
-  };
+  }
+  ]);
 }

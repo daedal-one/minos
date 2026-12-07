@@ -1,29 +1,45 @@
 use minos_launcher::agent::{AgentOutcome, run_intent};
 use minos_launcher::intent::{ActiveContext, EnterAction, IntentMode, resolve_enter_action};
 use minos_launcher::llm::{AgentConfig, LlmClient, ProviderKind};
+#[cfg(not(feature = "cosmic-ui"))]
 use minos_launcher::state::LauncherMachine;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-#[tokio::main]
-async fn main() {
+// Not `#[tokio::main]`: libcosmic/iced starts its own tokio executor, and tokio panics when a
+// runtime is started inside another ("Cannot start a runtime from within a runtime"). Only the
+// CLI paths get a runtime of their own.
+fn main() {
     tracing_subscriber::fmt::init();
     let args: Vec<String> = std::env::args().collect();
 
+    let cli_runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    };
+
     if args.iter().any(|a| a == "--setup") {
-        run_cli_onboarding().await;
+        cli_runtime().block_on(run_cli_onboarding());
         return;
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--ask") {
         let query = args[pos + 1..].join(" ");
-        run_cli_ask(&query).await;
+        cli_runtime().block_on(run_cli_ask(&query));
         return;
     }
 
     #[cfg(feature = "cosmic-ui")]
     {
-        if let Err(e) = minos_launcher::cosmic_app::run() {
+        let settings = args.iter().any(|a| a == "--settings");
+        let flags = minos_launcher::cosmic_app::LaunchFlags {
+            background: args.iter().any(|a| a == "--background"),
+            settings,
+            action: settings.then(|| "settings".into()),
+        };
+        if let Err(e) = minos_launcher::cosmic_app::run(flags) {
             tracing::error!(error = %e, "minos-launcher UI exited with error");
         }
         return;

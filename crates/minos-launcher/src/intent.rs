@@ -81,19 +81,24 @@ pub fn resolve_enter_action(
         tokens.peer.is_some() || tokens.app.is_some() || !tokens.rids.is_empty();
     let word_count = tokens.clean_text.split_whitespace().count();
 
-    // If not forced as an intent, and there are no power-user tokens, and it's a short
-    // app/file lookup matching pop-launcher (and not a direct system/assistant command),
-    // prefer instant pop-launcher activation.
+    let is_pop_prefix = body.starts_with('=')
+        || body.starts_with("t:")
+        || body.starts_with("find ")
+        || body.starts_with("recent ");
+
+    // If not forced as an intent, and there are no power-user tokens, and it's either a
+    // pop-launcher plugin prefix (`= 2+2`, `t: cmd`, `find ...`) or a short app/window lookup
+    // matching pop-launcher (and not a direct system/assistant command), prefer instant
+    // pop-launcher activation.
     if !explicit_prefix
         && !has_power_tokens
-        && word_count <= 2
-        && !looks_like_direct_command(&tokens.clean_text)
+        && (is_pop_prefix || (word_count <= 2 && !looks_like_direct_command(&tokens.clean_text)))
     {
         if let Some(top) = pop_results.first() {
             return Some(EnterAction::PopLauncherItem {
                 id: top.id,
                 label: top.name.clone(),
-                enter_hint: format!("↵ Launch {}", top.name),
+                enter_hint: format!("↵ {}", top.name),
             });
         }
     }
@@ -163,6 +168,8 @@ fn looks_like_direct_command(text: &str) -> bool {
         "timer ",
         "calendar",
         "battery",
+        "open ",
+        "launch ",
     ];
     starters.iter().any(|s| lower.starts_with(s))
 }
@@ -288,6 +295,42 @@ fn classify_intent(raw: &str, tokens: ExtractedTokens, ctx: &ActiveContext) -> P
             rids: vec![],
             domain: IntentDomain::Sys,
             suggested_tool: Some("sys.dnd.set".into()),
+            requires_confirm: false,
+            enter_hint: hint,
+        };
+    }
+    if lower.contains("installed app")
+        || lower.contains("list app")
+        || lower.contains("what app")
+        || lower.contains("which app")
+        || lower.contains("my apps")
+        || lower == "apps"
+    {
+        let peer = tokens.peer.unwrap_or_else(|| "local".into());
+        let hint = format!("↵ List installed apps ({peer})");
+        return ParsedIntent {
+            raw_query: raw.into(),
+            clean_text: tokens.clean_text,
+            target_peer: peer,
+            pinned_app: None,
+            rids: vec![],
+            domain: IntentDomain::Sys,
+            suggested_tool: Some("sys.apps.list".into()),
+            requires_confirm: false,
+            enter_hint: hint,
+        };
+    }
+    if lower.starts_with("open ") || lower.starts_with("launch ") {
+        let peer = tokens.peer.unwrap_or_else(|| "local".into());
+        let hint = format!("↵ Open app ({peer})");
+        return ParsedIntent {
+            raw_query: raw.into(),
+            clean_text: tokens.clean_text,
+            target_peer: peer,
+            pinned_app: None,
+            rids: vec![],
+            domain: IntentDomain::Sys,
+            suggested_tool: Some("sys.apps.launch".into()),
             requires_confirm: false,
             enter_hint: hint,
         };
@@ -471,6 +514,21 @@ mod tests {
                 assert_eq!(i.domain, IntentDomain::Fabric);
                 assert_eq!(i.target_peer, "builder");
                 assert_eq!(i.suggested_tool.as_deref(), Some("fabric.proc.list"));
+            }
+            _ => panic!("expected RunIntent"),
+        }
+
+        let apps = resolve_enter_action(
+            "What installed apps do we have?",
+            &[],
+            &ActiveContext::default(),
+            IntentMode::Automatic,
+        )
+        .unwrap();
+        match apps {
+            EnterAction::RunIntent(i) => {
+                assert_eq!(i.domain, IntentDomain::Sys);
+                assert_eq!(i.suggested_tool.as_deref(), Some("sys.apps.list"));
             }
             _ => panic!("expected RunIntent"),
         }

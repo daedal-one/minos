@@ -13,6 +13,7 @@ use crate::intent::{IntentDomain, ParsedIntent};
 use crate::llm::{AgentConfig, LlmClient, LlmReply, ToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use uxp_mcp_bridge::control::{ControlClient, ControlRequest, ControlTransport};
@@ -35,11 +36,16 @@ pub enum AgentOutcome {
     },
 }
 
-const SYSTEM_PROMPT: &str = "\
+const SYSTEM_PROMPT_WITH_TOOLS: &str = "\
 You are MinOS, a calm, capability-scoped personal OS assistant running on a UXP cross-device fabric. \
-Use the provided MCP tools for local/remote device controls (sys.*), cross-device monitoring (fabric.*), \
-calendar/timers/calls/messages (pim.*, comms.*), and native ArtCraft apps (craft.*). \
-For general knowledge questions, answer concisely without calling tools.";
+Use the provided MCP tools for local/remote device controls and installed apps (sys.*), \
+cross-device monitoring (fabric.*), calendar/timers/calls/messages (pim.*, comms.*), \
+and native ArtCraft apps (craft.*). \
+For general knowledge questions that do not need device data, answer concisely without calling tools.";
+
+const SYSTEM_PROMPT_QA: &str = "\
+You are MinOS, a calm personal OS assistant. \
+Answer the user concisely and clearly in plain text. Do not attempt to invoke any tools.";
 
 pub async fn run_intent(
     config: &AgentConfig,
@@ -49,39 +55,94 @@ pub async fn run_intent(
 ) -> Result<AgentOutcome, String> {
     let client = LlmClient::new(config.clone());
 
-    // General Q&A runs with zero UXP capabilities minted.
-    if intent.domain == IntentDomain::General {
-        return match client
-            .complete(SYSTEM_PROMPT, &intent.clean_text, &[])
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            LlmReply::Text(t) => Ok(AgentOutcome::Answered(t)),
-            LlmReply::ToolCalls { assistant_text, .. } => Ok(AgentOutcome::Answered(
-                assistant_text.unwrap_or_else(|| "Done.".into()),
-            )),
-        };
-    }
+    // Fetch live MCP tool declarations (read-only; mints zero capabilities unless a tool is called).
+    // For General queries, gracefully fall back to pure Q&A if uxp-mcp-bridge isn't reachable.
+    let tools = match fetch_mcp_tools(control_sock) {
+        Ok(t) => t,
+        Err(_) if intent.domain == IntentDomain::General => Vec::new(),
+        Err(e) => return Err(e),
+    };
 
-    let tools = fetch_mcp_tools()?;
-    let prompt = format!(
-        "Target peer: {}\nPinned app: {:?}\nScoped RIDs: {:?}\nRequest: {}",
-        intent.target_peer, intent.pinned_app, intent.rids, intent.clean_text
-    );
+    let (system_prompt, prompt) = if tools.is_empty() {
+        (SYSTEM_PROMPT_QA, intent.clean_text.clone())
+    } else if intent.domain == IntentDomain::General {
+        (SYSTEM_PROMPT_WITH_TOOLS, intent.clean_text.clone())
+    } else {
+        let p = format!(
+            "Target peer: {}\nPinned app: {:?}\nScoped RIDs: {:?}\nRequest: {}",
+            intent.target_peer, intent.pinned_app, intent.rids, intent.clean_text
+        );
+        (SYSTEM_PROMPT_WITH_TOOLS, p)
+    };
 
     let reply = client
-        .complete(SYSTEM_PROMPT, &prompt, &tools)
+        .complete(system_prompt, &prompt, &tools)
         .await
         .map_err(|e| e.to_string())?;
 
     match reply {
-        LlmReply::Text(t) => Ok(AgentOutcome::Answered(t)),
-        LlmReply::ToolCalls { calls, .. } => {
-            let Some(call) = calls.into_iter().next() else {
-                return Ok(AgentOutcome::Answered("No action taken.".into()));
-            };
-            execute_tool_call(intent, &call, confirmed, control_sock)
+        LlmReply::Text(t) => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                Err("The assistant returned an empty response.".into())
+            } else {
+                Ok(AgentOutcome::Answered(trimmed.to_string()))
+            }
         }
+        LlmReply::ToolCalls {
+            assistant_text,
+            calls,
+        } => {
+            if tools.is_empty() {
+                return match assistant_text.filter(|s| !s.trim().is_empty()) {
+                    Some(t) => Ok(AgentOutcome::Answered(t)),
+                    None => Err("No tools available to complete this request.".into()),
+                };
+            }
+            let Some(call) = calls.into_iter().next() else {
+                return match assistant_text.filter(|s| !s.trim().is_empty()) {
+                    Some(t) => Ok(AgentOutcome::Answered(t)),
+                    None => Ok(AgentOutcome::Answered("No action taken.".into())),
+                };
+            };
+            let outcome = execute_tool_call(intent, &call, confirmed, control_sock)?;
+            maybe_summarize(&client, &intent.clean_text, outcome).await
+        }
+    }
+}
+
+/// Re-run a previously consent-gated tool call after the user confirms, then summarize the result.
+pub async fn confirm_tool_call(
+    config: &AgentConfig,
+    intent: &ParsedIntent,
+    call: &ToolCall,
+    control_sock: &Path,
+) -> Result<AgentOutcome, String> {
+    let client = LlmClient::new(config.clone());
+    let outcome = execute_tool_call(intent, call, true, control_sock)?;
+    maybe_summarize(&client, &intent.clean_text, outcome).await
+}
+
+async fn maybe_summarize(
+    client: &LlmClient,
+    user_query: &str,
+    outcome: AgentOutcome,
+) -> Result<AgentOutcome, String> {
+    match outcome {
+        AgentOutcome::ExecutedTool { tool, peer, result } => {
+            let prompt = format!(
+                "The user asked: {user_query}\n\
+                 Tool `{tool}` on `@{peer}` returned:\n{result}\n\n\
+                 Summarize the result concisely for the user in plain text."
+            );
+            match client.complete(SYSTEM_PROMPT_QA, &prompt, &[]).await {
+                Ok(LlmReply::Text(t)) if !t.trim().is_empty() => {
+                    Ok(AgentOutcome::Answered(t.trim().to_string()))
+                }
+                _ => Ok(AgentOutcome::ExecutedTool { tool, peer, result }),
+            }
+        }
+        other => Ok(other),
     }
 }
 
@@ -126,7 +187,8 @@ pub fn execute_tool_call(
         );
     }
 
-    let resp = call_mcp_stdio(
+    let resp = call_mcp(
+        control_sock,
         &lease_id,
         json!({
             "jsonrpc": "2.0",
@@ -162,6 +224,9 @@ pub fn execute_tool_call(
         .as_str()
         .unwrap_or("{}")
         .to_string();
+    if resp["result"]["isError"].as_bool() == Some(true) {
+        return Err(format!("{} (@{}): {text}", call.name, intent.target_peer));
+    }
     Ok(AgentOutcome::ExecutedTool {
         tool: call.name.clone(),
         peer: intent.target_peer.clone(),
@@ -169,8 +234,9 @@ pub fn execute_tool_call(
     })
 }
 
-fn fetch_mcp_tools() -> Result<Vec<ToolDefinition>, String> {
-    let resp = call_mcp_stdio(
+fn fetch_mcp_tools(control_sock: &Path) -> Result<Vec<ToolDefinition>, String> {
+    let resp = call_mcp(
+        control_sock,
         "dev-session",
         json!({
             "jsonrpc": "2.0",
@@ -192,8 +258,27 @@ fn fetch_mcp_tools() -> Result<Vec<ToolDefinition>, String> {
         .collect())
 }
 
+/// Prefer the running `uxp-mcp-bridge --daemon` MCP socket so leases & panic-revoke are enforced
+/// by the shared daemon; fall back to spawning a one-shot stdio bridge in dev/CLI environments.
+fn call_mcp(control_sock: &Path, lease_id: &str, request: Value) -> Result<Value, String> {
+    let mcp_sock = control_sock.with_extension("mcp.sock");
+    if mcp_sock.exists() {
+        if let Ok(mut stream) = UnixStream::connect(&mcp_sock) {
+            writeln!(stream, "{request}").map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            return serde_json::from_str(line.trim())
+                .map_err(|e| format!("invalid MCP JSON from daemon: {e}"));
+        }
+    }
+    call_mcp_stdio(lease_id, request)
+}
+
 fn call_mcp_stdio(lease_id: &str, request: Value) -> Result<Value, String> {
     let mut child = Command::new("uxp-mcp-bridge")
+        .env("MINOS_NO_CONTROL_SOCK", "1")
         .env("MINOS_DEV_LEASE", "1")
         .env("MINOS_LEASE_ID", lease_id)
         .stdin(Stdio::piped())

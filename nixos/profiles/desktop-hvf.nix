@@ -20,6 +20,8 @@ in
     "virtio_gpu"
     "squashfs"
   ];
+  # QEMU fw_cfg carries the clipboard session token from the macOS runner.
+  boot.initrd.kernelModules = [ "qemu_fw_cfg" ];
   boot.kernelParams = [
     "console=ttyAMA0"
     "console=tty1"
@@ -44,8 +46,21 @@ in
 
   # Full COSMIC desktop + MinOS UXP + binaries
   minos.cosmic.enable = true;
+  # No Qt/GTK/Python anywhere in the image (see the option for what that turns off).
+  minos.cosmic.pureRust = true;
   minos.uxp.enable = true;
-  minos.craftApps.enable = lib.mkDefault false;
+  # Host <-> VM clipboard over UXP ipc/clip/current (start `uxp-clipd host` on macOS;
+  # scripts/run-desktop-vm.sh does it and passes the token via fw_cfg).
+  minos.uxp.clipboard.enable = true;
+  # ArtCraft apps from nixpkgs' prebuilt packages (set source = "flake-pinned" to compile
+  # the COSMIC-themed daedal-one forks pinned in flake.nix instead).
+  minos.craftApps.enable = lib.mkDefault true;
+  minos.craftApps.apps = lib.mkDefault [
+    "pdfcraft"
+    "vectorcraft"
+    "photocraft"
+    "wordcraft"
+  ];
 
   # Hardware-independent Wayland/Mesa flags for virtio-gpu inside QEMU HVF
   environment.sessionVariables = {
@@ -65,8 +80,10 @@ in
   # Seed a simulated /uxp fabric tree on boot so cosmic-applet-uxp & uxp-mcp-bridge have live peers
   systemd.tmpfiles.rules = [
     "d /uxp 0755 minos users -"
+    "d /uxp/home/pim 0755 minos users -"
     "d /uxp/dev 0755 minos users -"
     "d /uxp/dev/local/sys 0755 minos users -"
+    "d /uxp/dev/local/ipc/clip 0755 minos users -"
     "d /uxp/dev/builder/ipc/proc 0755 minos users -"
     "d /uxp/dev/builder/fs/os 0755 minos users -"
     "d /uxp/dev/watch/sys 0755 minos users -"
@@ -75,12 +92,15 @@ in
     "f /uxp/dev/builder/fs/os/current 0644 minos users - 43"
     "f /uxp/dev/watch/sys/battery 0644 minos users - 91%"
     "f /uxp/dev/builder/ipc/proc/minos-build 0644 minos users - running (82%)"
+    # `d` only chowns the leaf directory, leaving intermediate dirs like /uxp/dev/local/ipc owned by root.
+    "Z /uxp 0755 minos users -"
   ];
 
   environment.systemPackages = with pkgs; [
     self.packages.${system}.uxp-mcp-bridge
     self.packages.${system}.minos-launcher
     self.packages.${system}.cosmic-applet-uxp
+    self.packages.${system}.uxp-clipd
     jq
   ];
 
