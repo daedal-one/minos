@@ -247,6 +247,7 @@ pub struct DesktopApp {
     pub name: String,
     pub comment: String,
     pub exec: String,
+    pub icon: Option<String>,
 }
 
 pub fn launch_desktop_app(app: &DesktopApp) -> Result<(), String> {
@@ -334,6 +335,7 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
     let mut name = None;
     let mut comment = String::new();
     let mut exec = None;
+    let mut icon = None;
     let mut no_display = false;
     let mut hidden = false;
 
@@ -360,6 +362,12 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
             "Name" => name = Some(v.trim().to_string()),
             "Comment" => comment = v.trim().to_string(),
             "Exec" => exec = Some(v.trim().to_string()),
+            "Icon" => {
+                let val = v.trim();
+                if !val.is_empty() {
+                    icon = Some(val.to_string());
+                }
+            }
             "NoDisplay" => no_display = v.trim().eq_ignore_ascii_case("true"),
             "Hidden" => hidden = v.trim().eq_ignore_ascii_case("true"),
             _ => {}
@@ -376,6 +384,7 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
         name,
         comment,
         exec,
+        icon,
     })
 }
 

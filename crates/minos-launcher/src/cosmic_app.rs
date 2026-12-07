@@ -15,11 +15,12 @@ use crate::agent::{AgentOutcome, confirm_tool_call, run_intent};
 use crate::intent::{ActiveContext, EnterAction, IntentMode, ParsedIntent, resolve_enter_action};
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::orb::{ORB_SURFACE, OrbCanvas, OrbEvent, OrbPosition, OrbStatus};
-use crate::pop_ipc::{PopActionOutcome, PopLauncherBridge, SearchResult};
+use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{EnrolInvite, FabricMembership, UxpIdentity};
 use cosmic::Element;
 use cosmic::app::{Core, Settings, Task};
 use cosmic::dbus_activation::Details as DbusDetails;
+use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::event;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
@@ -27,11 +28,14 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 };
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_margin,
+    set_size,
 };
 use cosmic::iced::widget::Canvas;
 use cosmic::iced::{Alignment, Event, Length, Limits, Size, Subscription, window};
 use cosmic::theme;
-use cosmic::widget::{Id as WidgetId, button, checkbox, column, container, row, scrollable, text, text_input};
+use cosmic::widget::{
+    Id as WidgetId, button, checkbox, column, container, icon, row, scrollable, text, text_input,
+};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use uxp_mcp_bridge::providers::sys::{DesktopApp, discover_desktop_apps, launch_desktop_app};
@@ -124,6 +128,7 @@ pub enum Message {
     OpenSettings,
     CloseSettings,
     WindowCloseRequested(window::Id),
+    SurfaceUnfocused(window::Id),
     SelectProvider(ProviderKind),
     ApiKeyChanged(String),
     ModelChanged(String),
@@ -291,7 +296,7 @@ impl cosmic::Application for MinosApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::new();
+        let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
         if self.orb_surface.is_some() && self.orb_status.animated() {
             subs.push(
                 cosmic::iced::time::every(Duration::from_millis(33))
@@ -299,13 +304,14 @@ impl cosmic::Application for MinosApp {
             );
         }
         if self.launcher_surface.is_some() {
-            subs.push(event::listen_with(|ev, _status, _window| match ev {
+            subs.push(event::listen_with(|ev, _status, win_id| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => match key {
                     Key::Named(Named::ArrowDown) => Some(Message::SelectNext),
                     Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
                     Key::Named(Named::Escape) => Some(Message::EscapePressed),
                     _ => None,
                 },
+                Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(win_id)),
                 _ => None,
             }));
         }
@@ -333,6 +339,11 @@ impl cosmic::Application for MinosApp {
                 if Some(id) == self.orb_surface {
                     self.orb_surface = None;
                     return destroy_layer_surface(id);
+                }
+            }
+            Message::SurfaceUnfocused(id) => {
+                if Some(id) == self.launcher_surface {
+                    return self.hide_launcher();
                 }
             }
             Message::SettingsNext => self.page = SettingsPage::Uxp,
@@ -431,17 +442,18 @@ impl cosmic::Application for MinosApp {
                 if trimmed.is_empty() || trimmed.starts_with('>') {
                     self.pop_results.clear();
                     self.refresh_enter_hint();
-                    return Task::none();
+                    return self.sync_launcher_height();
                 }
 
                 self.pop_results = match_installed_apps(&self.installed_apps, &q);
                 self.refresh_enter_hint();
+                let resize = self.sync_launcher_height();
 
                 if let Some(bridge) = self.pop_bridge.clone() {
                     let mut rx = bridge.subscribe_results();
                     let _ = rx.borrow_and_update();
                     if bridge.search(&q).is_ok() {
-                        return cosmic::task::future(async move {
+                        let fetch = cosmic::task::future(async move {
                             let items = tokio::time::timeout(
                                 Duration::from_millis(250),
                                 rx.changed(),
@@ -453,8 +465,10 @@ impl cosmic::Application for MinosApp {
                             .unwrap_or_default();
                             cosmic::Action::App(Message::PopResults(seq, items))
                         });
+                        return Task::batch([resize, fetch]);
                     }
                 }
+                return resize;
             }
             Message::PopResults(seq, items) => {
                 if seq == self.search_seq && !items.is_empty() {
@@ -463,25 +477,16 @@ impl cosmic::Application for MinosApp {
                         self.selected_index = 0;
                     }
                     self.refresh_enter_hint();
+                    return self.sync_launcher_height();
                 }
             }
             Message::PopAction(outcome) => match outcome {
                 Some(PopActionOutcome::Filled(text)) => {
                     return self.update(Message::QueryChanged(text));
                 }
-                Some(PopActionOutcome::Launched(name)) => {
-                    self.output_text = format!("✓ Launched {name}");
-                    self.query.clear();
-                    self.pop_results.clear();
-                    self.selected_index = 0;
-                    self.enter_hint = "↵ Type an app, command, or question".into();
-                    return self.hide_launcher();
-                }
-                Some(PopActionOutcome::Closed) | None => {
-                    self.query.clear();
-                    self.pop_results.clear();
-                    self.selected_index = 0;
-                    self.enter_hint = "↵ Type an app, command, or question".into();
+                Some(PopActionOutcome::Launched(_))
+                | Some(PopActionOutcome::Closed)
+                | None => {
                     return self.hide_launcher();
                 }
             },
@@ -616,6 +621,7 @@ impl cosmic::Application for MinosApp {
                 self.output_text.clear();
                 self.pending_consent = None;
                 self.enter_hint = "↵ Type an app, command, or question".into();
+                return self.sync_launcher_height();
             }
             Message::MinimizeToOrb => return self.show_orb(),
             Message::ExpandFromOrb => return self.hide_orb_and_show_launcher(),
@@ -695,6 +701,23 @@ impl MinosApp {
         };
     }
 
+    fn desired_launcher_height(&self) -> u32 {
+        if !self.output_text.is_empty() {
+            460
+        } else if !self.pop_results.is_empty() {
+            (108 + (self.pop_results.len() as u32) * 56).min(460)
+        } else {
+            144
+        }
+    }
+
+    fn sync_launcher_height(&self) -> Task<Message> {
+        let Some(id) = self.launcher_surface else {
+            return Task::none();
+        };
+        set_size(id, Some(LAUNCHER_WIDTH), Some(self.desired_launcher_height()))
+    }
+
     /// Open the floating COSMIC-style layer-shell Launcher HUD and focus its search input.
     fn show_launcher(&mut self) -> Task<Message> {
         if self.launcher_surface.is_some() {
@@ -703,10 +726,11 @@ impl MinosApp {
         let id = window::Id::unique();
         self.launcher_surface = Some(id);
         let w = LAUNCHER_WIDTH as f32;
+        let h = self.desired_launcher_height();
         let create = get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Top,
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
             input_zone: None,
             anchor: Anchor::TOP,
             output: IcedOutput::Active,
@@ -717,12 +741,12 @@ impl MinosApp {
                 bottom: 0,
                 left: 0,
             },
-            size: Some((Some(LAUNCHER_WIDTH), Some(440))),
+            size: Some((Some(LAUNCHER_WIDTH), Some(h))),
             exclusive_zone: 0,
             size_limits: Limits::NONE
                 .min_width(w)
                 .max_width(w)
-                .min_height(140.0)
+                .min_height(120.0)
                 .max_height(560.0),
         });
         let focus = text_input::focus(self.query_input_id.clone());
@@ -733,6 +757,14 @@ impl MinosApp {
         let Some(id) = self.launcher_surface.take() else {
             return Task::none();
         };
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.query.clear();
+        self.pop_results.clear();
+        self.selected_index = 0;
+        self.enter_hint = "↵ Type an app, command, or question".into();
+        if !self.working && self.pending_consent.is_none() {
+            self.output_text.clear();
+        }
         destroy_layer_surface(id)
     }
 
@@ -837,10 +869,12 @@ impl MinosApp {
         self.orb_anim_start = Instant::now();
         self.output_text = format!("⚡ Working on: {}…", intent.clean_text);
         let sock = control_socket_path();
-        cosmic::task::future(async move {
+        let resize = self.sync_launcher_height();
+        let run = cosmic::task::future(async move {
             let res = run_intent(&cfg, &intent, false, &sock).await;
             cosmic::Action::App(Message::IntentOutcome(intent, res))
-        })
+        });
+        Task::batch([resize, run])
     }
 
     fn activate_pop_item(&mut self, id: u32) -> Task<Message> {
@@ -870,17 +904,10 @@ impl MinosApp {
             return Task::none();
         };
         match launch_desktop_app(app) {
-            Ok(()) => {
-                self.output_text = format!("✓ Launched {}", app.name);
-                self.query.clear();
-                self.pop_results.clear();
-                self.selected_index = 0;
-                self.enter_hint = "↵ Type an app, command, or question".into();
-                self.hide_launcher()
-            }
+            Ok(()) => self.hide_launcher(),
             Err(e) => {
                 self.output_text = format!("Error: {e}");
-                Task::none()
+                self.sync_launcher_height()
             }
         }
     }
@@ -919,24 +946,41 @@ impl MinosApp {
             );
             let mut list = column::with_capacity(self.pop_results.len()).spacing(4);
             for (idx, item) in self.pop_results.iter().enumerate() {
-                let label = if item.description.is_empty()
-                    || item.description.eq_ignore_ascii_case(&item.name)
+                let icon_name = item
+                    .icon
+                    .as_ref()
+                    .map(IconSource::as_name)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("application-x-executable");
+                let app_icon = icon::from_name(icon_name).size(28);
+
+                let mut text_col = column::with_capacity(2).spacing(2).width(Length::Fill).push(
+                    text::body(truncate_chars(&item.name, 52)).wrapping(Wrapping::None),
+                );
+                if !item.description.is_empty()
+                    && !item.description.eq_ignore_ascii_case(&item.name)
                 {
-                    item.name.clone()
-                } else {
-                    format!("{}  —  {}", item.name, item.description)
-                };
-                let btn: Element<'_, Message> = if prefer_pop && idx == self.selected_index {
-                    button::suggested(label)
-                        .on_press(Message::ActivatePopItem(item.id))
-                        .width(Length::Fill)
-                        .into()
-                } else {
-                    button::standard(label)
-                        .on_press(Message::ActivatePopItem(item.id))
-                        .width(Length::Fill)
-                        .into()
-                };
+                    text_col = text_col.push(
+                        text::caption(truncate_chars(&item.description, 72))
+                            .wrapping(Wrapping::None),
+                    );
+                }
+
+                let row_content = row::with_capacity(2)
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .push(app_icon)
+                    .push(text_col);
+
+                let btn = button::custom(row_content)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(52.0))
+                    .padding([6, 12])
+                    .class(theme::Button::ListItem([8.0; 4]))
+                    .selected(prefer_pop && idx == self.selected_index)
+                    .on_press(Message::ActivatePopItem(item.id));
                 list = list.push(btn);
             }
             col = col.push(list);
@@ -1211,9 +1255,19 @@ fn match_installed_apps(apps: &[DesktopApp], query: &str) -> Vec<SearchResult> {
             id: idx as u32,
             name: app.name.clone(),
             description: app.comment.clone(),
-            icon: None,
+            icon: app.icon.clone().map(IconSource::Plain),
         })
         .collect()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
 }
 
 fn sample_btn(sample: &'static str) -> Element<'static, Message> {
