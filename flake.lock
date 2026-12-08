@@ -35,11 +35,11 @@
     "pdfcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796645927,
-        "narHash": "sha256-yZzxhIQdVkuiShZdct7qB5o2at8XuP0oH8uoqwEeZ7o=",
+        "lastModified": 1796767887,
+        "narHash": "sha256-Szk6s/pQdx5m+kO2ENC7GlGrM4wH6rZrShlJ7qDujfg=",
         "owner": "daedal-one",
         "repo": "pdfcraft",
-        "rev": "6bc75ad3281bf9b13290056171ad859b633094ed",
+        "rev": "1caa2b7694b6db9ae87d5a00df2b8147e4315e95",
         "type": "github"
       },
       "original": {
