@@ -77,23 +77,35 @@ in
   };
   security.sudo.wheelNeedsPassword = false;
 
-  # Seed a simulated /uxp fabric tree on boot so cosmic-applet-uxp & uxp-mcp-bridge have live peers
+  # QEMU virt has no ACPI/DMI or switchable graphics; system76-power exits with os error 2.
+  services.system76-power.enable = lib.mkForce false;
+
+  # Seed a simulated /uxp fabric tree on boot so cosmic-applet-uxp & uxp-mcp-bridge have live peers.
+  # Every parent directory is listed explicitly so systemd-tmpfiles never creates root-owned
+  # intermediate dirs under minos-owned /uxp (which triggers "unsafe path transition").
   systemd.tmpfiles.rules = [
     "d /uxp 0755 minos users -"
+    "d /uxp/home 0755 minos users -"
     "d /uxp/home/pim 0755 minos users -"
     "d /uxp/dev 0755 minos users -"
+    "d /uxp/dev/local 0755 minos users -"
     "d /uxp/dev/local/sys 0755 minos users -"
+    "d /uxp/dev/local/ipc 0755 minos users -"
     "d /uxp/dev/local/ipc/clip 0755 minos users -"
+    "d /uxp/dev/builder 0755 minos users -"
+    "d /uxp/dev/builder/ipc 0755 minos users -"
     "d /uxp/dev/builder/ipc/proc 0755 minos users -"
+    "d /uxp/dev/builder/fs 0755 minos users -"
     "d /uxp/dev/builder/fs/os 0755 minos users -"
+    "d /uxp/dev/watch 0755 minos users -"
     "d /uxp/dev/watch/sys 0755 minos users -"
+    "d /uxp/dev/phone 0755 minos users -"
+    "d /uxp/dev/phone/ipc 0755 minos users -"
     "d /uxp/dev/phone/ipc/telephony 0755 minos users -"
     "f /uxp/dev/local/sys/os_generation 0644 minos users - 42"
     "f /uxp/dev/builder/fs/os/current 0644 minos users - 43"
     "f /uxp/dev/watch/sys/battery 0644 minos users - 91%"
     "f /uxp/dev/builder/ipc/proc/minos-build 0644 minos users - running (82%)"
-    # `d` only chowns the leaf directory, leaving intermediate dirs like /uxp/dev/local/ipc owned by root.
-    "Z /uxp 0755 minos users -"
   ];
 
   environment.systemPackages = with pkgs; [
