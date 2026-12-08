@@ -128,6 +128,7 @@ pub enum Message {
     OpenSettings,
     CloseSettings,
     WindowCloseRequested(window::Id),
+    SurfaceFocused(window::Id),
     SurfaceUnfocused(window::Id),
     SelectProvider(ProviderKind),
     ApiKeyChanged(String),
@@ -311,6 +312,7 @@ impl cosmic::Application for MinosApp {
                     Key::Named(Named::Escape) => Some(Message::EscapePressed),
                     _ => None,
                 },
+                Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(win_id)),
                 Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(win_id)),
                 _ => None,
             }));
@@ -339,6 +341,11 @@ impl cosmic::Application for MinosApp {
                 if Some(id) == self.orb_surface {
                     self.orb_surface = None;
                     return destroy_layer_surface(id);
+                }
+            }
+            Message::SurfaceFocused(id) => {
+                if Some(id) == self.launcher_surface {
+                    return text_input::focus(self.query_input_id.clone());
                 }
             }
             Message::SurfaceUnfocused(id) => {
@@ -513,7 +520,8 @@ impl cosmic::Application for MinosApp {
                 return self.hide_launcher();
             }
             Message::FillSample(s) => {
-                return self.update(Message::QueryChanged(s));
+                let t = self.update(Message::QueryChanged(s));
+                return Task::batch([t, text_input::focus(self.query_input_id.clone())]);
             }
             Message::ActivatePopItem(id) => {
                 return self.activate_pop_item(id);
@@ -750,7 +758,7 @@ impl MinosApp {
                 .max_height(560.0),
         });
         let focus = text_input::focus(self.query_input_id.clone());
-        Task::batch([create, focus])
+        create.chain(focus)
     }
 
     fn hide_launcher(&mut self) -> Task<Message> {
