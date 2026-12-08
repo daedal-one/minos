@@ -53,6 +53,16 @@ pub async fn run_intent(
     confirmed: bool,
     control_sock: &Path,
 ) -> Result<AgentOutcome, String> {
+    run_intent_with_history(config, intent, None, confirmed, control_sock).await
+}
+
+pub async fn run_intent_with_history(
+    config: &AgentConfig,
+    intent: &ParsedIntent,
+    history_context: Option<&str>,
+    confirmed: bool,
+    control_sock: &Path,
+) -> Result<AgentOutcome, String> {
     let client = LlmClient::new(config.clone());
 
     // Fetch live MCP tool declarations (read-only; mints zero capabilities unless a tool is called).
@@ -63,16 +73,22 @@ pub async fn run_intent(
         Err(e) => return Err(e),
     };
 
-    let (system_prompt, prompt) = if tools.is_empty() {
-        (SYSTEM_PROMPT_QA, intent.clean_text.clone())
-    } else if intent.domain == IntentDomain::General {
-        (SYSTEM_PROMPT_WITH_TOOLS, intent.clean_text.clone())
+    let base_prompt = if tools.is_empty() || intent.domain == IntentDomain::General {
+        intent.clean_text.clone()
     } else {
-        let p = format!(
+        format!(
             "Target peer: {}\nPinned app: {:?}\nScoped RIDs: {:?}\nRequest: {}",
             intent.target_peer, intent.pinned_app, intent.rids, intent.clean_text
-        );
-        (SYSTEM_PROMPT_WITH_TOOLS, p)
+        )
+    };
+    let prompt = match history_context {
+        Some(ctx) if !ctx.trim().is_empty() => format!("{ctx}\nCurrent request: {base_prompt}"),
+        _ => base_prompt,
+    };
+    let system_prompt = if tools.is_empty() {
+        SYSTEM_PROMPT_QA
+    } else {
+        SYSTEM_PROMPT_WITH_TOOLS
     };
 
     let reply = client

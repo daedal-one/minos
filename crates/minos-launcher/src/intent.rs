@@ -53,6 +53,55 @@ pub struct ActiveContext {
     pub focused_rid: Option<String>,
 }
 
+/// Whether this intent is a fast, single-shot local/UXP device action that should execute
+/// inline inside the transient launcher (later backed by a local fine-tuned decision model),
+/// rather than promoting to the right-side conversational Assistant drawer.
+pub fn is_quick_inline_intent(intent: &ParsedIntent) -> bool {
+    match intent.domain {
+        IntentDomain::Comms | IntentDomain::Pim => true,
+        IntentDomain::Sys => intent.suggested_tool.as_deref() != Some("sys.apps.list"),
+        IntentDomain::General | IntentDomain::Fabric | IntentDomain::Craft { .. } => false,
+    }
+}
+
+/// Crisp right-aligned `Enter` badge label for the highlighted AI/UXP row.
+pub fn action_verb_badge(intent: &ParsedIntent) -> &'static str {
+    if intent.requires_confirm {
+        "↵ Confirm"
+    } else if is_quick_inline_intent(intent) {
+        "↵ Run"
+    } else {
+        "↵ Chat"
+    }
+}
+
+/// Suppress noisy fuzzy `pop-launcher` matches when the user is clearly typing a
+/// natural-language question, a UXP command, or using power-user tokens (`@peer`, `!app`, `>`).
+pub fn should_suppress_pop_results(raw_query: &str, intent: &ParsedIntent) -> bool {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('=')
+        || trimmed.starts_with("t:")
+        || trimmed.starts_with("find ")
+        || trimmed.starts_with("recent ")
+    {
+        return false;
+    }
+    if trimmed.starts_with('>') || trimmed.ends_with('?') {
+        return true;
+    }
+    if intent.pinned_app.is_some()
+        || !intent.rids.is_empty()
+        || intent.target_peer != "local"
+        || intent.domain != IntentDomain::General
+    {
+        return true;
+    }
+    intent.clean_text.split_whitespace().count() > 2
+}
+
 /// Resolve the primary `EnterAction` for a query given current `pop-launcher` matches.
 pub fn resolve_enter_action(
     raw_query: &str,

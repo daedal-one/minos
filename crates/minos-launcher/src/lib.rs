@@ -1,9 +1,13 @@
 pub mod agent;
+pub mod chat;
 #[cfg(feature = "cosmic-ui")]
 pub mod cosmic_app;
 pub mod intent;
 pub mod llm;
+#[cfg(feature = "cosmic-ui")]
+pub mod orb;
 pub mod pop_ipc;
 pub mod state;
 pub mod ui;
+pub mod uxp_identity;
 pub mod voice;
