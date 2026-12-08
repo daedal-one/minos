@@ -100,7 +100,11 @@ impl AppletModel {
     }
 
     /// Sync active leases & master toggle from `uxp-mcp-bridge`, plus peers & OS gen from `/uxp`.
-    pub fn refresh<C: ControlTransport>(&mut self, control: &C, uxp_root: &Path) -> std::io::Result<()> {
+    pub fn refresh<C: ControlTransport>(
+        &mut self,
+        control: &C,
+        uxp_root: &Path,
+    ) -> std::io::Result<()> {
         let status = control.status()?;
         self.ai_master_enabled = status.ai_master_enabled;
         self.active_leases = status.active_leases;
@@ -116,11 +120,17 @@ impl AppletModel {
                 self.active_leases.clear();
                 Ok(count)
             }
-            other => Err(std::io::Error::other(format!("unexpected response: {other:?}"))),
+            other => Err(std::io::Error::other(format!(
+                "unexpected response: {other:?}"
+            ))),
         }
     }
 
-    pub fn revoke_lease<C: ControlTransport>(&mut self, control: &C, lease_id: &str) -> std::io::Result<bool> {
+    pub fn revoke_lease<C: ControlTransport>(
+        &mut self,
+        control: &C,
+        lease_id: &str,
+    ) -> std::io::Result<bool> {
         match control.send(&ControlRequest::RevokeLease {
             lease_id: lease_id.into(),
         })? {
@@ -128,7 +138,9 @@ impl AppletModel {
                 self.active_leases.retain(|l| l.lease_id != lease_id);
                 Ok(count > 0)
             }
-            other => Err(std::io::Error::other(format!("unexpected response: {other:?}"))),
+            other => Err(std::io::Error::other(format!(
+                "unexpected response: {other:?}"
+            ))),
         }
     }
 
@@ -180,22 +192,22 @@ impl AppletModel {
         let mut peers = Vec::new();
         if let Ok(entries) = fs::read_dir(&dev_dir) {
             for entry in entries.flatten() {
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    if let Some(name) = entry.file_name().to_str() {
-                        let sys = entry.path().join("sys");
-                        let battery = fs::read_to_string(sys.join("battery"))
-                            .ok()
-                            .map(|s| s.trim().to_string());
-                        let activity = fs::read_to_string(sys.join("activity"))
-                            .ok()
-                            .map(|s| s.trim().to_string());
-                        peers.push(FabricPeerInfo {
-                            is_default_compute: name == self.default_compute_peer,
-                            name: name.to_string(),
-                            battery,
-                            activity,
-                        });
-                    }
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    let sys = entry.path().join("sys");
+                    let battery = fs::read_to_string(sys.join("battery"))
+                        .ok()
+                        .map(|s| s.trim().to_string());
+                    let activity = fs::read_to_string(sys.join("activity"))
+                        .ok()
+                        .map(|s| s.trim().to_string());
+                    peers.push(FabricPeerInfo {
+                        is_default_compute: name == self.default_compute_peer,
+                        name: name.to_string(),
+                        battery,
+                        activity,
+                    });
                 }
             }
         }

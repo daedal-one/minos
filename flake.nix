@@ -54,12 +54,22 @@
           ;
       };
 
+      # Only what cargo needs: edits to nixos/, scripts/ or docs/ must not rebuild the crates.
+      crateSrc = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./crates
+        ];
+      };
+
       mkCrate =
         pkgs: name:
         pkgs.rustPlatform.buildRustPackage {
           pname = name;
           version = "0.1.0";
-          src = ./.;
+          src = crateSrc;
           cargoLock = {
             lockFile = ./Cargo.lock;
             allowBuiltinFetchGit = true;
@@ -84,7 +94,7 @@
         pkgs.rustPlatform.buildRustPackage {
           pname = name;
           version = "0.1.0";
-          src = ./.;
+          src = crateSrc;
           cargoLock = {
             lockFile = ./Cargo.lock;
             allowBuiltinFetchGit = true;
@@ -161,6 +171,10 @@
         in
         {
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
+          uxp-clipd = mkCrate pkgs "uxp-clipd";
+          # ArtCraft apps built from the storytold revisions pinned in flake.lock (the HVF
+          # profile defaults to nixpkgs' prebuilt ones; see minos.craftApps.source).
+          inherit (hvf.minos.craftApps.flakePinnedPackages) pdfcraft vectorcraft photocraft wordcraft;
           minos-launcher = mkCosmicCrate pkgs "minos-launcher";
           cosmic-applet-uxp = mkCosmicCrate pkgs "cosmic-applet-uxp";
           desktop-vm = desktop.system.build.vm;
@@ -228,6 +242,7 @@
             clippy
             rustfmt
             pkg-config
+            cmake
             wayland
             libxkbcommon
             pipewire

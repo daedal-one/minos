@@ -1,0 +1,478 @@
+//! UXP device identity for MinOS onboarding.
+//!
+//! Follows the UXP spec (`uxp-spec/spec/00-introduction.md`, `02-naming.md`,
+//! `03-identity.md`):
+//!
+//! * device key: Ed25519; `KID(k) = trunc_16(BLAKE3(k))`
+//! * `DeviceID = "d-" ‖ b32(KID(device key))`, `FabricID = "f-" ‖ b32(KID(root key))`
+//! * `pop = Sign(device key, "uxp-enrol" ‖ fabric-id ‖ pubkey)` for `op-device-add`
+//! * joining uses an `uxp-enrol:` invitation (base64url, unpadded, CBOR `enrol-invite`)
+//!
+//! The device seed is stored in `~/.config/minos/uxp-identity.json` with mode `0600`.
+//! A standalone fabric's root key goes to a *separate* `uxp-fabric-root.json` (`0600`)
+//! so the user can move it offline, as the spec requires.
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    #[error("i/o: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid identity file: {0}")]
+    Format(String),
+    #[error("invalid enrolment invitation: {0}")]
+    Invite(String),
+    #[error("randomness unavailable: {0}")]
+    Rng(String),
+}
+
+pub type Kid = [u8; 16];
+
+pub fn kid(pubkey: &[u8; 32]) -> Kid {
+    let h = blake3::hash(pubkey);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.as_bytes()[..16]);
+    out
+}
+
+/// RFC 4648 §6 base32, lowercase, no padding.
+pub fn b32(data: &[u8]) -> String {
+    const ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &b in data {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHA[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHA[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+pub fn device_id(pubkey: &[u8; 32]) -> String {
+    format!("d-{}", b32(&kid(pubkey)))
+}
+
+pub fn fabric_id_string(fabric_kid: &Kid) -> String {
+    format!("f-{}", b32(fabric_kid))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn random_key() -> Result<SigningKey, IdentityError> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| IdentityError::Rng(e.to_string()))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn enrol_pop(key: &SigningKey, fabric_kid: &Kid) -> [u8; 64] {
+    let pubkey = key.verifying_key().to_bytes();
+    let mut msg = Vec::with_capacity(9 + 16 + 32);
+    msg.extend_from_slice(b"uxp-enrol");
+    msg.extend_from_slice(fabric_kid);
+    msg.extend_from_slice(&pubkey);
+    key.sign(&msg).to_bytes()
+}
+
+fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data.as_bytes())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)
+    }
+}
+
+/// A UDP/QUIC endpoint from an invitation (`quic-ep` in `07-discovery.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicEndpoint {
+    pub alpn: Vec<String>,
+    pub addr: String,
+    pub port: u16,
+}
+
+/// Decoded `uxp-enrol:` invitation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolInvite {
+    pub fabric_kid: Kid,
+    pub admin_pubkey: [u8; 32],
+    pub endpoints: Vec<QuicEndpoint>,
+    pub secret: [u8; 16],
+    pub expires_at: u64,
+}
+
+impl EnrolInvite {
+    pub fn parse(uri: &str) -> Result<Self, IdentityError> {
+        use ciborium::Value;
+        let bad = |m: &str| IdentityError::Invite(m.into());
+        let body = uri
+            .trim()
+            .strip_prefix("uxp-enrol:")
+            .ok_or_else(|| bad("must start with 'uxp-enrol:'"))?;
+        let raw = B64
+            .decode(body.trim_end_matches('='))
+            .map_err(|e| IdentityError::Invite(format!("base64url: {e}")))?;
+        let v: Value = ciborium::from_reader(raw.as_slice())
+            .map_err(|e| IdentityError::Invite(format!("cbor: {e}")))?;
+        let Value::Map(entries) = v else {
+            return Err(bad("not a CBOR map"));
+        };
+        let get = |k: i64| {
+            entries.iter().find_map(|(key, val)| match key {
+                Value::Integer(i) if i128::from(*i) == i128::from(k) => Some(val),
+                _ => None,
+            })
+        };
+        let bytes = |k: i64, len: usize, what: &str| -> Result<Vec<u8>, IdentityError> {
+            match get(k) {
+                Some(Value::Bytes(b)) if b.len() == len => Ok(b.clone()),
+                _ => Err(IdentityError::Invite(format!("missing/invalid {what}"))),
+            }
+        };
+        let uint = |val: Option<&Value>| match val {
+            Some(Value::Integer(i)) => u64::try_from(i128::from(*i)).ok(),
+            _ => None,
+        };
+
+        if uint(get(1)) != Some(1) {
+            return Err(bad("unsupported invitation version"));
+        }
+        let fabric_kid: Kid = bytes(2, 16, "fabric-id")?.try_into().expect("len checked");
+        let admin_pubkey: [u8; 32] = bytes(3, 32, "admin pubkey")?.try_into().expect("len checked");
+        VerifyingKey::from_bytes(&admin_pubkey).map_err(|_| bad("admin pubkey is not a valid Ed25519 point"))?;
+        let secret: [u8; 16] = bytes(5, 16, "one-time secret")?.try_into().expect("len checked");
+        let expires_at = uint(get(6)).ok_or_else(|| bad("missing expiry"))?;
+
+        let mut endpoints = Vec::new();
+        if let Some(Value::Array(eps)) = get(4) {
+            for ep in eps {
+                let Value::Map(m) = ep else { continue };
+                let field = |k: i64| {
+                    m.iter().find_map(|(key, val)| match key {
+                        Value::Integer(i) if i128::from(*i) == i128::from(k) => Some(val),
+                        _ => None,
+                    })
+                };
+                let alpn = match field(1) {
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|x| x.as_text().map(str::to_string))
+                        .collect(),
+                    _ => vec![],
+                };
+                let addr = field(2).and_then(|x| x.as_text()).map(str::to_string);
+                let port = uint(field(3)).and_then(|p| u16::try_from(p).ok());
+                if let (Some(addr), Some(port)) = (addr, port) {
+                    endpoints.push(QuicEndpoint { alpn, addr, port });
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            return Err(bad("invitation lists no reachable endpoint"));
+        }
+        Ok(Self {
+            fabric_kid,
+            admin_pubkey,
+            endpoints,
+            secret,
+            expires_at,
+        })
+    }
+
+    pub fn is_expired(&self, now: u64) -> bool {
+        now >= self.expires_at
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FabricMembership {
+    /// This device created its own fabric and is its first admin device.
+    Standalone {
+        fabric_id: String,
+        root_public_key: String,
+    },
+    /// Waiting for the UXP daemon to complete ENROL against the pinned admin device.
+    PendingEnrol {
+        fabric_id: String,
+        admin_public_key: String,
+        admin_device_id: String,
+        endpoints: Vec<QuicEndpoint>,
+        /// One-time invitation secret (base64url); single use, consumed by ENROL.
+        invite_secret: String,
+        invite_expires_at: u64,
+    },
+}
+
+impl FabricMembership {
+    pub fn fabric_id(&self) -> &str {
+        match self {
+            Self::Standalone { fabric_id, .. } | Self::PendingEnrol { fabric_id, .. } => fabric_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UxpIdentity {
+    pub version: u32,
+    pub device_name: String,
+    pub device_id: String,
+    pub public_key: String,
+    /// 32-byte Ed25519 seed (base64url). Never leaves this device.
+    secret_key: String,
+    /// `pop` signature for `op-device-add` in this fabric (base64url).
+    pub enrol_pop: String,
+    pub role: String,
+    pub fabric: FabricMembership,
+    pub created_at: u64,
+}
+
+impl UxpIdentity {
+    pub fn default_path() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        PathBuf::from(home).join(".config/minos/uxp-identity.json")
+    }
+
+    pub fn root_key_path_for(identity_path: &Path) -> PathBuf {
+        identity_path.with_file_name("uxp-fabric-root.json")
+    }
+
+    pub fn default_device_name() -> String {
+        fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "minos".into())
+    }
+
+    /// Create a new device key and a standalone fabric (genesis root key written separately).
+    pub fn create_standalone(device_name: &str, identity_path: &Path) -> Result<Self, IdentityError> {
+        let device = random_key()?;
+        let root = random_key()?;
+        let root_pub = root.verifying_key().to_bytes();
+        let fabric_kid = kid(&root_pub);
+
+        let root_file = serde_json::json!({
+            "warning": "UXP fabric ROOT key. Move this file offline (or into hardware) once enrolment is done.",
+            "fabric_id": fabric_id_string(&fabric_kid),
+            "public_key": B64.encode(root_pub),
+            "secret_key": B64.encode(root.to_bytes()),
+            "created_at": now_unix(),
+        });
+        write_private(
+            &Self::root_key_path_for(identity_path),
+            &serde_json::to_string_pretty(&root_file).map_err(|e| IdentityError::Format(e.to_string()))?,
+        )?;
+
+        Ok(Self::assemble(
+            device_name,
+            device,
+            &fabric_kid,
+            FabricMembership::Standalone {
+                fabric_id: fabric_id_string(&fabric_kid),
+                root_public_key: B64.encode(root_pub),
+            },
+        ))
+    }
+
+    /// Create a new device key bound to an invitation; ENROL is completed by the UXP daemon.
+    pub fn create_joining(device_name: &str, invite: &EnrolInvite) -> Result<Self, IdentityError> {
+        if invite.is_expired(now_unix()) {
+            return Err(IdentityError::Invite("invitation has expired; ask for a new one".into()));
+        }
+        let device = random_key()?;
+        Ok(Self::assemble(
+            device_name,
+            device,
+            &invite.fabric_kid,
+            FabricMembership::PendingEnrol {
+                fabric_id: fabric_id_string(&invite.fabric_kid),
+                admin_public_key: B64.encode(invite.admin_pubkey),
+                admin_device_id: device_id(&invite.admin_pubkey),
+                endpoints: invite.endpoints.clone(),
+                invite_secret: B64.encode(invite.secret),
+                invite_expires_at: invite.expires_at,
+            },
+        ))
+    }
+
+    fn assemble(device_name: &str, device: SigningKey, fabric_kid: &Kid, fabric: FabricMembership) -> Self {
+        let pubkey = device.verifying_key().to_bytes();
+        Self {
+            version: 1,
+            device_name: device_name.trim().to_string(),
+            device_id: device_id(&pubkey),
+            public_key: B64.encode(pubkey),
+            secret_key: B64.encode(device.to_bytes()),
+            enrol_pop: B64.encode(enrol_pop(&device, fabric_kid)),
+            role: "full".into(),
+            fabric,
+            created_at: now_unix(),
+        }
+    }
+
+    pub fn signing_key(&self) -> Result<SigningKey, IdentityError> {
+        let seed: [u8; 32] = B64
+            .decode(&self.secret_key)
+            .map_err(|e| IdentityError::Format(e.to_string()))?
+            .try_into()
+            .map_err(|_| IdentityError::Format("secret key must be 32 bytes".into()))?;
+        Ok(SigningKey::from_bytes(&seed))
+    }
+
+    pub fn load_from(path: &Path) -> Result<Option<Self>, IdentityError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let id: Self = serde_json::from_str(&fs::read_to_string(path)?)
+            .map_err(|e| IdentityError::Format(e.to_string()))?;
+        // Self-check: the stored key must match the advertised DeviceID.
+        let pk = id.signing_key()?.verifying_key().to_bytes();
+        if device_id(&pk) != id.device_id {
+            return Err(IdentityError::Format("device_id does not match key".into()));
+        }
+        Ok(Some(id))
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), IdentityError> {
+        let data = serde_json::to_string_pretty(self).map_err(|e| IdentityError::Format(e.to_string()))?;
+        write_private(path, &data)?;
+        Ok(())
+    }
+
+    /// Short, human-checkable form of the DeviceID for the UI.
+    pub fn short_device_id(&self) -> String {
+        self.device_id.chars().take(12).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b32_matches_rfc4648_vectors() {
+        assert_eq!(b32(b""), "");
+        assert_eq!(b32(b"f"), "my");
+        assert_eq!(b32(b"fo"), "mzxq");
+        assert_eq!(b32(b"foobar"), "mzxw6ytboi");
+    }
+
+    #[test]
+    fn device_id_is_26_char_kid() {
+        let id = device_id(&[7u8; 32]);
+        assert!(id.starts_with("d-"));
+        assert_eq!(id.len(), 2 + 26);
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("minos-uxp-id-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn standalone_roundtrip_is_private_and_verifiable() {
+        let dir = tmpdir("standalone");
+        let path = dir.join("uxp-identity.json");
+        let id = UxpIdentity::create_standalone("minos-desktop", &path).unwrap();
+        id.save_to(&path).unwrap();
+        let loaded = UxpIdentity::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded, id);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [path.clone(), UxpIdentity::root_key_path_for(&path)] {
+                assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+
+        // pop verifies under the device key.
+        let FabricMembership::Standalone { root_public_key, .. } = &id.fabric else {
+            panic!("expected standalone");
+        };
+        let root: [u8; 32] = B64.decode(root_public_key).unwrap().try_into().unwrap();
+        let vk = id.signing_key().unwrap().verifying_key();
+        let mut msg = b"uxp-enrol".to_vec();
+        msg.extend_from_slice(&kid(&root));
+        msg.extend_from_slice(&vk.to_bytes());
+        let sig = ed25519_dalek::Signature::from_bytes(
+            &B64.decode(&id.enrol_pop).unwrap().try_into().unwrap(),
+        );
+        vk.verify_strict(&msg, &sig).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn make_invite(exp: u64) -> String {
+        use ciborium::Value;
+        let admin = SigningKey::from_bytes(&[3u8; 32]).verifying_key().to_bytes();
+        let ep = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Array(vec![Value::Text("uxp/1".into())])),
+            (Value::Integer(2.into()), Value::Text("10.0.2.2".into())),
+            (Value::Integer(3.into()), Value::Integer(7443.into())),
+        ]);
+        let invite = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Integer(1.into())),
+            (Value::Integer(2.into()), Value::Bytes(vec![9u8; 16])),
+            (Value::Integer(3.into()), Value::Bytes(admin.to_vec())),
+            (Value::Integer(4.into()), Value::Array(vec![ep])),
+            (Value::Integer(5.into()), Value::Bytes(vec![1u8; 16])),
+            (Value::Integer(6.into()), Value::Integer(exp.into())),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&invite, &mut buf).unwrap();
+        format!("uxp-enrol:{}", B64.encode(buf))
+    }
+
+    #[test]
+    fn parses_spec_invite_and_creates_pending_identity() {
+        let inv = EnrolInvite::parse(&make_invite(now_unix() + 600)).unwrap();
+        assert_eq!(inv.endpoints[0].addr, "10.0.2.2");
+        assert_eq!(inv.endpoints[0].port, 7443);
+        let id = UxpIdentity::create_joining("vm", &inv).unwrap();
+        assert_eq!(id.fabric.fabric_id(), fabric_id_string(&[9u8; 16]));
+        assert!(matches!(id.fabric, FabricMembership::PendingEnrol { .. }));
+    }
+
+    #[test]
+    fn rejects_expired_and_malformed_invites() {
+        let inv = EnrolInvite::parse(&make_invite(1)).unwrap();
+        assert!(UxpIdentity::create_joining("vm", &inv).is_err());
+        assert!(EnrolInvite::parse("uxp-enrol:!!!").is_err());
+        assert!(EnrolInvite::parse("https://example.org").is_err());
+    }
+}

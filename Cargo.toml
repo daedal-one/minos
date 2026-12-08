@@ -4,6 +4,7 @@ members = [
     "crates/uxp-mcp-bridge",
     "crates/cosmic-applet-uxp",
     "crates/minos-launcher",
+    "crates/uxp-clipd",
 ]
 
 [workspace.package]

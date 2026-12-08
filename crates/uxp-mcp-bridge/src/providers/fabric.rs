@@ -67,10 +67,10 @@ impl ToolProvider for FabricProvider {
                 if dev_dir.exists() {
                     for entry in fs::read_dir(&dev_dir)? {
                         let entry = entry?;
-                        if entry.file_type()?.is_dir() {
-                            if let Some(name) = entry.file_name().to_str() {
-                                peers.push(name.to_string());
-                            }
+                        if entry.file_type()?.is_dir()
+                            && let Some(name) = entry.file_name().to_str()
+                        {
+                            peers.push(name.to_string());
                         }
                     }
                 }
