@@ -78,7 +78,7 @@ in
   security.sudo.wheelNeedsPassword = false;
 
   # QEMU virt has no ACPI/DMI or switchable graphics; system76-power exits with os error 2.
-  services.system76-power.enable = lib.mkForce false;
+  hardware.system76.power-daemon.enable = lib.mkForce false;
 
   # Seed a simulated /uxp fabric tree on boot so cosmic-applet-uxp & uxp-mcp-bridge have live peers.
   # Every parent directory is listed explicitly so systemd-tmpfiles never creates root-owned
