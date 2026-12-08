@@ -3,14 +3,15 @@
 //! 1. **Launcher Overlay** (`launcher_surface`): borderless `wlr-layer-shell` overlay
 //!    (`Layer::Top`, `Anchor::TOP`, `KeyboardInteractivity::Exclusive`) with a single
 //!    unified selectable action list where Row 0 (highlighted with a right-aligned `↵`
-//!    action badge) is always what `Enter` does. Irrelevant fuzzy `pop-launcher` matches
-//!    are suppressed on natural-language / UXP intents. Quick device/UXP actions run inline.
+//!    action badge) is always what `Enter` does. When AI is disabled in Settings, behaves
+//!    as a pure `pop-launcher` COSMIC Launcher.
 //! 2. **Right-Side Assistant Drawer** (`drawer_surface`): `wlr-layer-shell` companion panel
 //!    (`Layer::Top`, `Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM`, `420 px` wide,
-//!    `KeyboardInteractivity::OnDemand`) with push-aside (`exclusive_zone`) + Float toggle,
-//!    multi-turn chat history, and an inline past-conversation selector (`~/.local/share/minos/chats.json`).
-//! 3. **Working Orb** (`orb_surface`): transparent, draggable `wlr-layer-shell` overlay
-//!    (`Layer::Overlay`, `Anchor::TOP | Anchor::RIGHT`, `KeyboardInteractivity::None`).
+//!    push-aside via `exclusive_zone`, `KeyboardInteractivity::OnDemand`) with multi-turn
+//!    chat history and an inline past-conversation selector (`~/.local/share/minos/chats.json`).
+//! 3. **Right-Edge Handle Bar** (`edge_tab_surface`): minimal pill anchored vertically
+//!    centered on the right screen edge (`Anchor::RIGHT`, `14 × 84 px`) to reveal the
+//!    chat drawer whenever AI is enabled and the drawer is hidden.
 //! 4. **MinOS AI & UXP Settings** (`settings_window`): normal decorated XDG toplevel window.
 
 use crate::agent::{AgentOutcome, confirm_tool_call, run_intent_with_history};
@@ -20,7 +21,6 @@ use crate::intent::{
     is_quick_inline_intent, resolve_enter_action, should_suppress_pop_results,
 };
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
-use crate::orb::{ORB_SURFACE, OrbCanvas, OrbEvent, OrbPosition, OrbStatus};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{EnrolInvite, FabricMembership, UxpIdentity};
 use cosmic::Element;
@@ -34,16 +34,14 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 };
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
-    set_exclusive_zone, set_margin,
 };
-use cosmic::iced::widget::Canvas;
 use cosmic::iced::{Alignment, Event, Length, Limits, Size, Subscription, window};
 use cosmic::theme;
 use cosmic::widget::{
     Id as WidgetId, button, checkbox, column, container, icon, row, scrollable, text, text_input,
 };
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uxp_mcp_bridge::providers::sys::{DesktopApp, discover_desktop_apps, launch_desktop_app};
 
 const APP_ID: &str = "com.minos.Launcher";
@@ -51,7 +49,8 @@ const LAUNCHER_WIDTH: u32 = 680;
 const LAUNCHER_HEIGHT: u32 = 480;
 const DRAWER_WIDTH: u32 = 420;
 const DRAWER_EXCLUSIVE_ZONE: i32 = 432;
-const ORB_PERIOD: Duration = Duration::from_millis(2400);
+const EDGE_TAB_WIDTH: u32 = 16;
+const EDGE_TAB_HEIGHT: u32 = 88;
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchFlags {
@@ -113,11 +112,12 @@ pub struct MinosApp {
     // Surfaces
     launcher_surface: Option<window::Id>,
     drawer_surface: Option<window::Id>,
-    orb_surface: Option<window::Id>,
+    edge_tab_surface: Option<window::Id>,
     settings_window: Option<window::Id>,
     query_input_id: WidgetId,
     chat_input_id: WidgetId,
     // Settings / Onboarding state
+    ai_enabled: bool,
     provider: ProviderKind,
     api_key: String,
     model_name: String,
@@ -145,14 +145,7 @@ pub struct MinosApp {
     // Right-Side Assistant Drawer state
     chat_store: ChatStore,
     chat_input: String,
-    drawer_docked: bool,
     show_history: bool,
-    orb_return_to_drawer: bool,
-    // WorkingOrb state
-    orb_pos: OrbPosition,
-    orb_status: OrbStatus,
-    orb_anim_start: Instant,
-    orb_phase: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +155,7 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     SurfaceFocused(window::Id),
     SurfaceUnfocused(window::Id),
+    ToggleAiEnabled(bool),
     SelectProvider(ProviderKind),
     ApiKeyChanged(String),
     ModelChanged(String),
@@ -194,25 +188,13 @@ pub enum Message {
     ClearInline,
     // Right-Side Assistant Drawer
     OpenDrawer,
-    CloseDrawer,
-    ToggleDrawerDocked,
+    HideDrawer,
     ToggleHistory,
     NewChat,
     SelectChat(String),
     DeleteChat(String),
     ChatInputChanged(String),
     SubmitChat,
-    // Working Orb
-    MinimizeToOrb(bool),
-    ExpandFromOrb,
-    Orb(OrbEvent),
-    OrbAnimateTick,
-}
-
-impl From<OrbEvent> for Message {
-    fn from(e: OrbEvent) -> Self {
-        Message::Orb(e)
-    }
 }
 
 impl cosmic::Application for MinosApp {
@@ -236,25 +218,33 @@ impl cosmic::Application for MinosApp {
         let uxp_identity = UxpIdentity::load_from(&UxpIdentity::default_path())
             .ok()
             .flatten();
-        let is_configured = cfg.is_some() && uxp_identity.is_some();
 
-        let (provider, api_key, model_name, auto_intent, confirm_comms, voice_offload) = match cfg {
-            Some(c) => (
-                c.provider,
-                c.api_key,
-                c.model,
-                c.intent_mode == IntentMode::Automatic,
-                c.always_confirm_comms,
-                c.voice_auto_offload,
-            ),
-            None => (
-                ProviderKind::Gemini,
-                String::new(),
-                ProviderKind::Gemini.default_model().into(),
-                true,
-                true,
-                true,
-            ),
+        let (ai_enabled, provider, api_key, model_name, auto_intent, confirm_comms, voice_offload) =
+            match &cfg {
+                Some(c) => (
+                    c.ai_enabled,
+                    c.provider,
+                    c.api_key.clone(),
+                    c.model.clone(),
+                    c.intent_mode == IntentMode::Automatic,
+                    c.always_confirm_comms,
+                    c.voice_auto_offload,
+                ),
+                None => (
+                    true,
+                    ProviderKind::Gemini,
+                    String::new(),
+                    ProviderKind::Gemini.default_model().into(),
+                    true,
+                    true,
+                    true,
+                ),
+            };
+
+        let is_configured = match &cfg {
+            Some(c) if !c.ai_enabled => true,
+            Some(_) => uxp_identity.is_some(),
+            None => false,
         };
 
         let page = if !is_configured && !api_key.is_empty() {
@@ -271,10 +261,11 @@ impl cosmic::Application for MinosApp {
             core,
             launcher_surface: None,
             drawer_surface: None,
-            orb_surface: None,
+            edge_tab_surface: None,
             settings_window: None,
             query_input_id: WidgetId::unique(),
             chat_input_id: WidgetId::unique(),
+            ai_enabled,
             provider,
             api_key,
             model_name,
@@ -303,23 +294,19 @@ impl cosmic::Application for MinosApp {
             search_seq: 0,
             chat_store: ChatStore::load_from(&ChatStore::default_path()),
             chat_input: String::new(),
-            drawer_docked: true,
             show_history: false,
-            orb_return_to_drawer: false,
-            orb_pos: OrbPosition::default(),
-            orb_status: OrbStatus::Done,
-            orb_anim_start: Instant::now(),
-            orb_phase: 0.0,
         };
 
-        let task = if flags.settings || !is_configured {
-            app.open_settings_window()
+        let mut tasks = Vec::new();
+        if app.ai_enabled {
+            tasks.push(app.show_edge_tab());
+        }
+        if flags.settings || !is_configured {
+            tasks.push(app.open_settings_window());
         } else if !flags.background {
-            app.show_launcher()
-        } else {
-            Task::none()
-        };
-        (app, task)
+            tasks.push(app.show_launcher());
+        }
+        (app, Task::batch(tasks))
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -331,12 +318,9 @@ impl cosmic::Application for MinosApp {
             if action == "settings" {
                 return self.open_settings_window();
             }
-            if action == "chat" {
+            if action == "chat" && self.ai_enabled {
                 return self.show_drawer();
             }
-        }
-        if self.orb_surface.is_some() {
-            return self.expand_from_orb();
         }
         if self.launcher_surface.is_some() {
             self.hide_launcher()
@@ -348,12 +332,6 @@ impl cosmic::Application for MinosApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
-        if self.orb_surface.is_some() && self.orb_status.animated() {
-            subs.push(
-                cosmic::iced::time::every(Duration::from_millis(33))
-                    .map(|_| Message::OrbAnimateTick),
-            );
-        }
         if self.launcher_surface.is_some() || self.drawer_surface.is_some() {
             subs.push(event::listen_with(|ev, _status, win_id| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
@@ -390,10 +368,6 @@ impl cosmic::Application for MinosApp {
                 if Some(id) == self.drawer_surface {
                     return self.hide_drawer();
                 }
-                if Some(id) == self.orb_surface {
-                    self.orb_surface = None;
-                    return destroy_layer_surface(id);
-                }
             }
             Message::SurfaceFocused(id) => {
                 if Some(id) == self.launcher_surface {
@@ -404,11 +378,12 @@ impl cosmic::Application for MinosApp {
                 }
             }
             Message::SurfaceUnfocused(id) => {
-                // Transient launcher closes on click-outside (1-to-1 with COSMIC Launcher).
-                // Right-side Assistant drawer stays pinned so you can work alongside it.
                 if Some(id) == self.launcher_surface {
                     return self.hide_launcher();
                 }
+            }
+            Message::ToggleAiEnabled(v) => {
+                self.ai_enabled = v;
             }
             Message::SettingsNext => self.page = SettingsPage::Uxp,
             Message::SettingsBack => self.page = SettingsPage::Ai,
@@ -469,12 +444,14 @@ impl cosmic::Application for MinosApp {
             }
             Message::TestConnectionResult(msg) => self.test_status = msg,
             Message::SaveSettings => {
-                if self.uxp_identity.is_none() {
+                if self.ai_enabled && self.uxp_identity.is_none() {
+                    self.page = SettingsPage::Uxp;
                     self.uxp_status =
                         "Create this device's UXP identity first (standalone or join).".into();
                     return Task::none();
                 }
                 let mut cfg = AgentConfig::default_for(self.provider, self.api_key.trim().into());
+                cfg.ai_enabled = self.ai_enabled;
                 if !self.model_name.trim().is_empty() {
                     cfg.model = self.model_name.trim().into();
                 }
@@ -487,10 +464,22 @@ impl cosmic::Application for MinosApp {
                 cfg.voice_auto_offload = self.voice_offload;
                 let _ = cfg.save_to(&AgentConfig::default_path());
 
-                let mut tasks = vec![self.close_settings_window(), self.show_launcher()];
-                if let Some(q) = self.pending_query.take() {
-                    self.query = q;
-                    tasks.push(self.update(Message::SubmitQuery));
+                let mut tasks = vec![self.close_settings_window()];
+                if self.ai_enabled {
+                    if self.drawer_surface.is_none() {
+                        tasks.push(self.show_edge_tab());
+                    }
+                    tasks.push(self.show_launcher());
+                    if let Some(q) = self.pending_query.take() {
+                        self.query = q;
+                        tasks.push(self.update(Message::SubmitQuery));
+                    }
+                } else {
+                    self.pending_query = None;
+                    self.inline_status.clear();
+                    self.pending_consent = None;
+                    tasks.push(self.hide_drawer_without_tab());
+                    tasks.push(self.hide_edge_tab());
                 }
                 return Task::batch(tasks);
             }
@@ -506,11 +495,12 @@ impl cosmic::Application for MinosApp {
                     return Task::none();
                 }
 
-                // Suppress irrelevant fuzzy pop-launcher matches on natural-language / UXP intents.
-                if let Some(intent) = self.classify_current_query() {
-                    if should_suppress_pop_results(&q, &intent) {
-                        self.pop_results.clear();
-                        return Task::none();
+                if self.ai_enabled {
+                    if let Some(intent) = self.classify_current_query() {
+                        if should_suppress_pop_results(&q, &intent) {
+                            self.pop_results.clear();
+                            return Task::none();
+                        }
                     }
                 }
 
@@ -537,13 +527,14 @@ impl cosmic::Application for MinosApp {
             }
             Message::PopResults(seq, items) => {
                 if seq == self.search_seq {
-                    let suppress = self
-                        .classify_current_query()
-                        .is_some_and(|i| should_suppress_pop_results(&self.query, &i));
+                    let suppress = self.ai_enabled
+                        && self
+                            .classify_current_query()
+                            .is_some_and(|i| should_suppress_pop_results(&self.query, &i));
                     if suppress {
                         self.pop_results.clear();
                     } else {
-                        self.pop_results = items.into_iter().take(5).collect();
+                        self.pop_results = items.into_iter().take(6).collect();
                     }
                     let count = self.build_unified_rows().len();
                     if count == 0 || self.selected_index >= count {
@@ -595,7 +586,7 @@ impl cosmic::Application for MinosApp {
                 return Task::batch([t, text_input::focus(self.query_input_id.clone())]);
             }
             Message::ForceAskAi => {
-                if self.launcher_surface.is_some() {
+                if self.ai_enabled && self.launcher_surface.is_some() {
                     if let Some(intent) = self.classify_current_query() {
                         return self.route_intent_from_launcher(intent, true);
                     }
@@ -615,7 +606,6 @@ impl cosmic::Application for MinosApp {
                 match outcome {
                     Ok(AgentOutcome::Answered(a)) => {
                         self.pending_consent = None;
-                        self.orb_status = OrbStatus::Done;
                         match target {
                             DispatchTarget::InlineLauncher => {
                                 self.inline_status = a;
@@ -632,7 +622,6 @@ impl cosmic::Application for MinosApp {
                     }
                     Ok(AgentOutcome::ExecutedTool { tool, peer, result }) => {
                         self.pending_consent = None;
-                        self.orb_status = OrbStatus::Done;
                         match target {
                             DispatchTarget::InlineLauncher => {
                                 self.inline_status = format!("✓ {tool} (@{peer})\n{result}");
@@ -664,7 +653,6 @@ impl cosmic::Application for MinosApp {
                             peer,
                             target,
                         });
-                        self.orb_status = OrbStatus::NeedsConsent;
                         match target {
                             DispatchTarget::InlineLauncher => self.inline_status = msg,
                             DispatchTarget::ChatDrawer => {
@@ -674,7 +662,6 @@ impl cosmic::Application for MinosApp {
                     }
                     Err(e) => {
                         self.pending_consent = None;
-                        self.orb_status = OrbStatus::Failed;
                         match target {
                             DispatchTarget::InlineLauncher => {
                                 self.inline_status = format!("Error: {e}");
@@ -703,8 +690,6 @@ impl cosmic::Application for MinosApp {
                     return Task::none();
                 };
                 self.working = true;
-                self.orb_status = OrbStatus::Working;
-                self.orb_anim_start = Instant::now();
                 if pending.target == DispatchTarget::InlineLauncher {
                     self.inline_status =
                         format!("⚡ Running {} on @{}…", pending.tool, pending.peer);
@@ -723,7 +708,6 @@ impl cosmic::Application for MinosApp {
                     .take()
                     .map(|p| p.target)
                     .unwrap_or(DispatchTarget::InlineLauncher);
-                self.orb_status = OrbStatus::Done;
                 match target {
                     DispatchTarget::InlineLauncher => self.inline_status = "Cancelled.".into(),
                     DispatchTarget::ChatDrawer => {
@@ -741,22 +725,14 @@ impl cosmic::Application for MinosApp {
             }
             // Right-Side Assistant Drawer
             Message::OpenDrawer => {
+                if !self.ai_enabled {
+                    return Task::none();
+                }
                 let hide = self.hide_launcher();
                 let show = self.show_drawer();
                 return Task::batch([hide, show]);
             }
-            Message::CloseDrawer => return self.hide_drawer(),
-            Message::ToggleDrawerDocked => {
-                self.drawer_docked = !self.drawer_docked;
-                if let Some(id) = self.drawer_surface {
-                    let zone = if self.drawer_docked {
-                        DRAWER_EXCLUSIVE_ZONE
-                    } else {
-                        0
-                    };
-                    return set_exclusive_zone(id, zone);
-                }
-            }
+            Message::HideDrawer => return self.hide_drawer(),
             Message::ToggleHistory => self.show_history = !self.show_history,
             Message::NewChat => {
                 self.chat_store.start_new("New conversation");
@@ -775,7 +751,7 @@ impl cosmic::Application for MinosApp {
             }
             Message::ChatInputChanged(s) => self.chat_input = s,
             Message::SubmitChat => {
-                if self.working {
+                if !self.ai_enabled || self.working {
                     return Task::none();
                 }
                 let q = self.chat_input.trim().to_string();
@@ -790,29 +766,6 @@ impl cosmic::Application for MinosApp {
                 };
                 return self.dispatch_to_chat_drawer(intent, false);
             }
-            // Working Orb
-            Message::MinimizeToOrb(from_drawer) => {
-                self.orb_return_to_drawer = from_drawer;
-                return self.show_orb();
-            }
-            Message::ExpandFromOrb => return self.expand_from_orb(),
-            Message::Orb(OrbEvent::Drag(delta)) => {
-                let Some(id) = self.orb_surface else {
-                    return Task::none();
-                };
-                self.orb_pos.apply(delta, None);
-                let (top, right) = self.orb_pos.margins();
-                return set_margin(id, top, right, 0, 0);
-            }
-            Message::Orb(OrbEvent::Released { click }) => {
-                if click {
-                    return self.expand_from_orb();
-                }
-            }
-            Message::OrbAnimateTick => {
-                let t = self.orb_anim_start.elapsed().as_secs_f32();
-                self.orb_phase = (t / ORB_PERIOD.as_secs_f32()).fract();
-            }
         }
         Task::none()
     }
@@ -822,15 +775,8 @@ impl cosmic::Application for MinosApp {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
-        if Some(id) == self.orb_surface {
-            let size = Length::Fixed(ORB_SURFACE as f32);
-            return Canvas::new(OrbCanvas {
-                status: self.orb_status,
-                phase: self.orb_phase,
-            })
-            .width(size)
-            .height(size)
-            .into();
+        if Some(id) == self.edge_tab_surface {
+            return self.view_edge_tab();
         }
         if Some(id) == self.launcher_surface {
             return self.view_launcher_overlay();
@@ -865,10 +811,17 @@ impl MinosApp {
         }
     }
 
-    /// Build the single unified selectable row list for the launcher overlay.
-    /// Row 0 is ALWAYS what pressing `Enter` will execute.
     fn build_unified_rows(&self) -> Vec<UnifiedRow> {
         let trimmed = self.query.trim();
+        if !self.ai_enabled {
+            return self
+                .pop_results
+                .iter()
+                .cloned()
+                .map(UnifiedRow::PopItem)
+                .collect();
+        }
+
         if trimmed.is_empty() {
             return vec![UnifiedRow::OpenAssistant];
         }
@@ -924,6 +877,9 @@ impl MinosApp {
             UnifiedRow::PopItem(item) => self.activate_pop_item(item.id),
             UnifiedRow::AiAction { intent, .. } => self.route_intent_from_launcher(intent, false),
             UnifiedRow::OpenAssistant => {
+                if !self.ai_enabled {
+                    return Task::none();
+                }
                 let hide = self.hide_launcher();
                 let show = self.show_drawer();
                 Task::batch([hide, show])
@@ -936,6 +892,9 @@ impl MinosApp {
         intent: ParsedIntent,
         force_chat: bool,
     ) -> Task<Message> {
+        if !self.ai_enabled {
+            return Task::none();
+        }
         if !force_chat && is_quick_inline_intent(&intent) {
             self.dispatch_inline_launcher(intent)
         } else {
@@ -953,8 +912,6 @@ impl MinosApp {
         };
         self.working = true;
         self.pending_consent = None;
-        self.orb_status = OrbStatus::Working;
-        self.orb_anim_start = Instant::now();
         self.inline_status = format!("⚡ {}…", intent.clean_text);
         let sock = control_socket_path();
         cosmic::task::future(async move {
@@ -996,8 +953,6 @@ impl MinosApp {
 
         self.working = true;
         self.pending_consent = None;
-        self.orb_status = OrbStatus::Working;
-        self.orb_anim_start = Instant::now();
 
         let hide = if start_new_if_from_launcher {
             self.hide_launcher()
@@ -1065,18 +1020,56 @@ impl MinosApp {
         destroy_layer_surface(id)
     }
 
+    fn show_edge_tab(&mut self) -> Task<Message> {
+        if !self.ai_enabled || self.edge_tab_surface.is_some() || self.drawer_surface.is_some() {
+            return Task::none();
+        }
+        let id = window::Id::unique();
+        self.edge_tab_surface = Some(id);
+        let w = EDGE_TAB_WIDTH as f32;
+        let h = EDGE_TAB_HEIGHT as f32;
+        get_layer_surface(SctkLayerSurfaceSettings {
+            id,
+            layer: Layer::Top,
+            keyboard_interactivity: KeyboardInteractivity::None,
+            input_zone: None,
+            anchor: Anchor::RIGHT,
+            output: IcedOutput::Active,
+            namespace: "minos-assistant-handle".into(),
+            margin: IcedMargin {
+                top: 0,
+                right: 2,
+                bottom: 0,
+                left: 0,
+            },
+            size: Some((Some(EDGE_TAB_WIDTH), Some(EDGE_TAB_HEIGHT))),
+            exclusive_zone: 0,
+            size_limits: Limits::NONE
+                .min_width(w)
+                .max_width(w)
+                .min_height(h)
+                .max_height(h),
+        })
+    }
+
+    fn hide_edge_tab(&mut self) -> Task<Message> {
+        let Some(id) = self.edge_tab_surface.take() else {
+            return Task::none();
+        };
+        destroy_layer_surface(id)
+    }
+
     fn show_drawer(&mut self) -> Task<Message> {
+        if !self.ai_enabled {
+            return Task::none();
+        }
+        let hide_tab = self.hide_edge_tab();
         if self.drawer_surface.is_some() {
-            return text_input::focus(self.chat_input_id.clone());
+            return Task::batch([hide_tab, text_input::focus(self.chat_input_id.clone())]);
         }
         let id = window::Id::unique();
         self.drawer_surface = Some(id);
         let w = DRAWER_WIDTH as f32;
-        let zone = if self.drawer_docked {
-            DRAWER_EXCLUSIVE_ZONE
-        } else {
-            0
-        };
         let create = get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Top,
@@ -1092,13 +1085,26 @@ impl MinosApp {
                 left: 0,
             },
             size: Some((Some(DRAWER_WIDTH), None)),
-            exclusive_zone: zone,
+            exclusive_zone: DRAWER_EXCLUSIVE_ZONE,
             size_limits: Limits::NONE.min_width(w).max_width(w),
         });
-        create.chain(text_input::focus(self.chat_input_id.clone()))
+        Task::batch([
+            hide_tab,
+            create.chain(text_input::focus(self.chat_input_id.clone())),
+        ])
     }
 
     fn hide_drawer(&mut self) -> Task<Message> {
+        let hide = self.hide_drawer_without_tab();
+        let tab = if self.ai_enabled {
+            self.show_edge_tab()
+        } else {
+            Task::none()
+        };
+        Task::batch([hide, tab])
+    }
+
+    fn hide_drawer_without_tab(&mut self) -> Task<Message> {
         let Some(id) = self.drawer_surface.take() else {
             return Task::none();
         };
@@ -1106,60 +1112,12 @@ impl MinosApp {
         destroy_layer_surface(id)
     }
 
-    fn show_orb(&mut self) -> Task<Message> {
-        let mut tasks = vec![self.hide_launcher(), self.hide_drawer()];
-        if self.orb_surface.is_some() {
-            return Task::batch(tasks);
-        }
-        let id = window::Id::unique();
-        self.orb_surface = Some(id);
-        self.orb_anim_start = Instant::now();
-        let (top, right) = self.orb_pos.margins();
-        let s = ORB_SURFACE as f32;
-        tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
-            id,
-            layer: Layer::Overlay,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            input_zone: None,
-            anchor: Anchor::TOP | Anchor::RIGHT,
-            output: IcedOutput::Active,
-            namespace: "minos-working-orb".into(),
-            margin: IcedMargin {
-                top,
-                right,
-                bottom: 0,
-                left: 0,
-            },
-            size: Some((Some(ORB_SURFACE), Some(ORB_SURFACE))),
-            exclusive_zone: 0,
-            size_limits: Limits::NONE
-                .min_width(s)
-                .min_height(s)
-                .max_width(s)
-                .max_height(s),
-        }));
-        Task::batch(tasks)
-    }
-
-    fn expand_from_orb(&mut self) -> Task<Message> {
-        let mut tasks = Vec::new();
-        if let Some(id) = self.orb_surface.take() {
-            tasks.push(destroy_layer_surface(id));
-        }
-        if self.orb_return_to_drawer {
-            tasks.push(self.show_drawer());
-        } else {
-            tasks.push(self.show_launcher());
-        }
-        Task::batch(tasks)
-    }
-
     fn open_settings_window(&mut self) -> Task<Message> {
         if let Some(id) = self.settings_window {
             return window::gain_focus(id);
         }
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(660.0, 620.0),
+            size: Size::new(660.0, 640.0),
             resizable: true,
             decorations: true,
             exit_on_close_request: false,
@@ -1211,18 +1169,35 @@ impl MinosApp {
         }
     }
 
+    fn view_edge_tab(&self) -> Element<'_, Message> {
+        let grip = container(text::caption("‹"))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
+        button::custom(grip)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(0)
+            .class(theme::Button::Standard)
+            .on_press(Message::OpenDrawer)
+            .into()
+    }
+
     fn view_launcher_overlay(&self) -> Element<'_, Message> {
+        let placeholder = if self.ai_enabled {
+            "Search apps, commands, @peer, or ask MinOS…"
+        } else {
+            "Search apps, windows, files, = calc…"
+        };
         let top = row::with_capacity(2)
             .spacing(8)
             .align_y(Alignment::Center)
             .push(
-                text_input::search_input(
-                    "Search apps, commands, @peer, or ask MinOS…",
-                    &self.query,
-                )
-                .id(self.query_input_id.clone())
-                .on_input(Message::QueryChanged)
-                .on_submit(|_| Message::SubmitQuery),
+                text_input::search_input(placeholder, &self.query)
+                    .id(self.query_input_id.clone())
+                    .on_input(Message::QueryChanged)
+                    .on_submit(|_| Message::SubmitQuery),
             )
             .push(
                 button::icon(icon::from_name("preferences-system-symbolic"))
@@ -1322,7 +1297,7 @@ impl MinosApp {
             col = col.push(list);
         }
 
-        if self.query.trim().is_empty() && self.inline_status.is_empty() {
+        if self.ai_enabled && self.query.trim().is_empty() && self.inline_status.is_empty() {
             let samples = row::with_capacity(4)
                 .spacing(6)
                 .push(sample_btn("brightness 70%"))
@@ -1354,14 +1329,7 @@ impl MinosApp {
                     col = col.push(consent_row);
                 }
             }
-            let actions = row::with_capacity(2)
-                .spacing(8)
-                .push(
-                    button::standard("Minimize to Orb")
-                        .on_press(Message::MinimizeToOrb(false)),
-                )
-                .push(button::text("Clear").on_press(Message::ClearInline));
-            col = col.push(actions);
+            col = col.push(button::text("Clear").on_press(Message::ClearInline));
         }
 
         container(col)
@@ -1372,16 +1340,18 @@ impl MinosApp {
     }
 
     fn view_chat_drawer(&self) -> Element<'_, Message> {
-        let dock_label = if self.drawer_docked { "Push" } else { "Float" };
-        let header = row::with_capacity(6)
-            .spacing(6)
+        let header = row::with_capacity(4)
+            .spacing(8)
             .align_y(Alignment::Center)
-            .push(text::title4("✦ MinOS").width(Length::Fill))
+            .width(Length::Fill)
+            .push(
+                text::title4("✦ MinOS")
+                    .wrapping(Wrapping::None)
+                    .width(Length::Fill),
+            )
             .push(button::standard("History").on_press(Message::ToggleHistory))
             .push(button::standard("+ New").on_press(Message::NewChat))
-            .push(button::standard(dock_label).on_press(Message::ToggleDrawerDocked))
-            .push(button::standard("Orb").on_press(Message::MinimizeToOrb(true)))
-            .push(button::text("✕").on_press(Message::CloseDrawer));
+            .push(button::standard("Hide ›").on_press(Message::HideDrawer));
 
         let body: Element<'_, Message> = if self.show_history {
             let mut list = column::with_capacity(self.chat_store.conversations.len() + 1)
@@ -1521,6 +1491,30 @@ impl MinosApp {
     }
 
     fn view_ai_settings(&self) -> Element<'_, Message> {
+        let mut col = column::with_capacity(16)
+            .spacing(12)
+            .padding(24)
+            .push(text::title2("MinOS AI & UXP Settings · 1 of 2"))
+            .push(
+                checkbox(self.ai_enabled)
+                    .label("Enable MinOS AI assistant, right-side chat drawer & smart intents")
+                    .on_toggle(Message::ToggleAiEnabled),
+            );
+
+        if !self.ai_enabled {
+            return col
+                .push(text::caption(
+                    "AI features are disabled. The launcher will run purely as a fast COSMIC app/window/file/calculator launcher, and the right-side chat panel is hidden.",
+                ))
+                .push(
+                    row::with_capacity(2)
+                        .spacing(8)
+                        .push(button::text("Close").on_press(Message::CloseSettings))
+                        .push(button::suggested("Save").on_press(Message::SaveSettings)),
+                )
+                .into();
+        }
+
         let providers = row::with_capacity(3)
             .spacing(8)
             .push(provider_btn(
@@ -1539,10 +1533,7 @@ impl MinosApp {
                 self.provider,
             ));
 
-        column::with_capacity(14)
-            .spacing(12)
-            .padding(24)
-            .push(text::title2("MinOS AI & UXP Settings · 1 of 2"))
+        col = col
             .push(text::caption(
                 "Your API key stays private (0600) in ~/.config/minos/agent.json. Every device action is gated by UXP capability leases.",
             ))
@@ -1587,8 +1578,8 @@ impl MinosApp {
                         button::suggested("Next · This Device & Fabric")
                             .on_press(Message::SettingsNext),
                     ),
-            )
-            .into()
+            );
+        col.into()
     }
 
     fn view_uxp_settings(&self) -> Element<'_, Message> {

@@ -52,9 +52,9 @@ in
   # Host <-> VM clipboard over UXP ipc/clip/current (start `uxp-clipd host` on macOS;
   # scripts/run-desktop-vm.sh does it and passes the token via fw_cfg).
   minos.uxp.clipboard.enable = true;
-  # ArtCraft apps from nixpkgs' prebuilt packages (set source = "flake-pinned" to compile
-  # the COSMIC-themed daedal-one forks pinned in flake.nix instead).
+  # Build the COSMIC-themed ArtCraft forks (daedal-one/*/cosmic-minos) pinned in flake.nix.
   minos.craftApps.enable = lib.mkDefault true;
+  minos.craftApps.source = lib.mkDefault "flake-pinned";
   minos.craftApps.apps = lib.mkDefault [
     "pdfcraft"
     "vectorcraft"

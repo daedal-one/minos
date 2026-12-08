@@ -43,8 +43,14 @@ impl ProviderKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
+    #[serde(default = "default_true")]
+    pub ai_enabled: bool,
     pub provider: ProviderKind,
     pub api_key: String,
     pub model: String,
@@ -57,6 +63,7 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub fn default_for(provider: ProviderKind, api_key: String) -> Self {
         Self {
+            ai_enabled: true,
             provider,
             api_key,
             model: provider.default_model().into(),
