@@ -28,7 +28,6 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 };
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_margin,
-    set_size,
 };
 use cosmic::iced::widget::Canvas;
 use cosmic::iced::{Alignment, Event, Length, Limits, Size, Subscription, window};
@@ -449,18 +448,15 @@ impl cosmic::Application for MinosApp {
                 if trimmed.is_empty() || trimmed.starts_with('>') {
                     self.pop_results.clear();
                     self.refresh_enter_hint();
-                    return self.sync_launcher_height();
+                    return Task::none();
                 }
 
-                self.pop_results = match_installed_apps(&self.installed_apps, &q);
-                self.refresh_enter_hint();
-                let resize = self.sync_launcher_height();
-
                 if let Some(bridge) = self.pop_bridge.clone() {
+                    self.refresh_enter_hint();
                     let mut rx = bridge.subscribe_results();
                     let _ = rx.borrow_and_update();
                     if bridge.search(&q).is_ok() {
-                        let fetch = cosmic::task::future(async move {
+                        return cosmic::task::future(async move {
                             let items = tokio::time::timeout(
                                 Duration::from_millis(250),
                                 rx.changed(),
@@ -472,19 +468,19 @@ impl cosmic::Application for MinosApp {
                             .unwrap_or_default();
                             cosmic::Action::App(Message::PopResults(seq, items))
                         });
-                        return Task::batch([resize, fetch]);
                     }
+                } else {
+                    self.pop_results = match_installed_apps(&self.installed_apps, &q);
+                    self.refresh_enter_hint();
                 }
-                return resize;
             }
             Message::PopResults(seq, items) => {
-                if seq == self.search_seq && !items.is_empty() {
+                if seq == self.search_seq {
                     self.pop_results = items.into_iter().take(6).collect();
                     if self.selected_index >= self.pop_results.len() {
                         self.selected_index = 0;
                     }
                     self.refresh_enter_hint();
-                    return self.sync_launcher_height();
                 }
             }
             Message::PopAction(outcome) => match outcome {
@@ -709,21 +705,10 @@ impl MinosApp {
         };
     }
 
-    fn desired_launcher_height(&self) -> u32 {
-        if !self.output_text.is_empty() {
-            460
-        } else if !self.pop_results.is_empty() {
-            (108 + (self.pop_results.len() as u32) * 56).min(460)
-        } else {
-            144
-        }
-    }
-
     fn sync_launcher_height(&self) -> Task<Message> {
-        let Some(id) = self.launcher_surface else {
-            return Task::none();
-        };
-        set_size(id, Some(LAUNCHER_WIDTH), Some(self.desired_launcher_height()))
+        // Keep the transparent layer-shell buffer at a fixed height so Wayland never
+        // reallocates/flashes while typing; the visible Dialog card shrinks to content.
+        Task::none()
     }
 
     /// Open the floating COSMIC-style layer-shell Launcher HUD and focus its search input.
@@ -734,7 +719,7 @@ impl MinosApp {
         let id = window::Id::unique();
         self.launcher_surface = Some(id);
         let w = LAUNCHER_WIDTH as f32;
-        let h = self.desired_launcher_height();
+        let h: u32 = 480;
         let create = get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Top,
@@ -754,8 +739,8 @@ impl MinosApp {
             size_limits: Limits::NONE
                 .min_width(w)
                 .max_width(w)
-                .min_height(120.0)
-                .max_height(560.0),
+                .min_height(h as f32)
+                .max_height(h as f32),
         });
         let focus = text_input::focus(self.query_input_id.clone());
         create.chain(focus)
@@ -1033,7 +1018,7 @@ impl MinosApp {
         container(col)
             .class(theme::Container::Dialog(false))
             .width(Length::Fill)
-            .height(Length::Fill)
+            .height(Length::Shrink)
             .into()
     }
 
