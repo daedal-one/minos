@@ -118,10 +118,8 @@ let
 
         unused=$( (grep -A1 '^\[\[patch\.unused\]\]' Cargo.lock || true) | sed -n 's/^name = "\(.*\)"$/\1/p' | sort -u )
         for n in $unused; do
-          if ! grep -A1 '^\[\[package\]\]' Cargo.lock | grep -qx "name = \"$n\""; then
-            echo "craft-apps: dropping unused [patch] entry for $n"
-            sed -i "/^$n = { git/d" Cargo.toml
-          fi
+          echo "craft-apps: dropping unused [patch] entry for $n"
+          sed -i "/^\[patch\./,\$ { /^$n = { git/d; }" Cargo.toml
         done
         if [ -n "$unused" ]; then
           # [[patch.unused]] blocks always trail the [[package]] list.
