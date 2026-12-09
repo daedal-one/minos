@@ -116,7 +116,7 @@ let
           sed -i 's/set_startup_update_check(!is_nightly())/set_startup_update_check(false)/' "$main"
         fi
 
-        unused=$(grep -A1 '^\[\[patch\.unused\]\]' Cargo.lock | sed -n 's/^name = "\(.*\)"$/\1/p' | sort -u)
+        unused=$( (grep -A1 '^\[\[patch\.unused\]\]' Cargo.lock || true) | sed -n 's/^name = "\(.*\)"$/\1/p' | sort -u )
         for n in $unused; do
           if ! grep -A1 '^\[\[package\]\]' Cargo.lock | grep -qx "name = \"$n\""; then
             echo "craft-apps: dropping unused [patch] entry for $n"
