@@ -41,6 +41,7 @@ let
       # (importCargoLock vendors by name-version and collides); fetchCargoVendor keeps each
       # git source separate but needs a fixed-output hash.
       cargoHash ? null,
+      extraPreBuild ? "",
     }:
     let
       i18n = craftI18nFor src;
@@ -126,7 +127,7 @@ let
           sed -i '/^\[\[patch\.unused\]\]/,$d' Cargo.lock
           sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' Cargo.lock
         fi
-      '';
+      '' + extraPreBuild;
 
       postInstall = ''
         pkg=packaging/linux
@@ -161,7 +162,21 @@ let
   flakePinned = {
     photocraft = mkCraftApp "photocraft" craftInputs.photocraft { };
     vectorcraft = mkCraftApp "vectorcraft" craftInputs.vectorcraft { };
-    wordcraft = mkCraftApp "wordcraft" craftInputs.wordcraft { };
+    wordcraft =
+      let
+        harfbuzzSrc = builtins.fetchGit {
+          url = "https://github.com/storytold/harfbuzz.git";
+          rev = "f32ed1e548eaa8852bff47e49a90629a013a2faa";
+          allRefs = true;
+        };
+      in
+      mkCraftApp "wordcraft" craftInputs.wordcraft {
+        # harfbuzz-subset-sys/build.rs compiles ../../src/harfbuzz-subset.cc relative to its
+        # vendored crate dir (/build/cargo-vendor-dir/harfbuzz-subset-sys-*), resolving to /build/src.
+        extraPreBuild = ''
+          ln -sfn "${harfbuzzSrc}/src" "$NIX_BUILD_TOP/src"
+        '';
+      };
     # Cargo.lock has winprint 0.2.1 from two storytold/winprint.rs revisions.
     pdfcraft = mkCraftApp "pdfcraft" craftInputs.pdfcraft {
       cargoHash = "sha256-NSsh1XTjFWzCQmJBB+BiuFfJ+Yy+8Bv+9cZpd5V4uEo=";
