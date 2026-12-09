@@ -35,11 +35,11 @@
     "pdfcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796767887,
-        "narHash": "sha256-Szk6s/pQdx5m+kO2ENC7GlGrM4wH6rZrShlJ7qDujfg=",
+        "lastModified": 1796813467,
+        "narHash": "sha256-YRMFCbNE8PEpUbQ34SmSmC8rj1r38tJ+hUqkNF72RBQ=",
         "owner": "daedal-one",
         "repo": "pdfcraft",
-        "rev": "1caa2b7694b6db9ae87d5a00df2b8147e4315e95",
+        "rev": "820a6f44398f73d70516413350ecf74d91496658",
         "type": "github"
       },
       "original": {
@@ -52,11 +52,11 @@
     "photocraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796645103,
-        "narHash": "sha256-CN4e9r8H4kpxMcCdcQfWfbG0UwClGKCsiB2wqiLivBY=",
+        "lastModified": 1796813970,
+        "narHash": "sha256-GzaQvGQliPAJ3lblKMsHIMSmPrBH2EXATc0aQgacP+c=",
         "owner": "daedal-one",
         "repo": "photocraft",
-        "rev": "89d336b725f7870769b2b57fff00a383f717079c",
+        "rev": "b9bd3955f029ccba5a85b049dd054d23d1db3869",
         "type": "github"
       },
       "original": {
@@ -79,11 +79,11 @@
     "vectorcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796643390,
-        "narHash": "sha256-/UjQZQRqqvvjh+THLjU6yxT0dx/A9WSZJ1owjVqmoFc=",
+        "lastModified": 1796812546,
+        "narHash": "sha256-k4pySVqjcKfC0ePs8NnDJApERFO18x/N7TaP7dp0/3M=",
         "owner": "daedal-one",
         "repo": "vectorcraft",
-        "rev": "ae7db9b5910b48953b5148bd59feee9892aad1f0",
+        "rev": "64d1059b821ccdc8d07467b1f67ba9fc17c3a45a",
         "type": "github"
       },
       "original": {
@@ -96,11 +96,11 @@
     "wordcraft": {
       "flake": false,
       "locked": {
-        "lastModified": 1796645406,
-        "narHash": "sha256-WwtPbgiCLpR1ZXctzpHo8K0RUdap5n1UaGgt2R/PcOg=",
+        "lastModified": 1796814019,
+        "narHash": "sha256-x0X2VZVcfrP4oUXVObKrGKDiUIJTZsVj9gBk5HKKJ10=",
         "owner": "daedal-one",
         "repo": "wordcraft",
-        "rev": "8a6ec6489dcb439de33e661f2c1e703f7d21c042",
+        "rev": "00cafeef89dfaca472cb41ebb6759283d3b249ce",
         "type": "github"
       },
       "original": {
