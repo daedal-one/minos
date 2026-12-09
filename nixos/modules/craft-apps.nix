@@ -89,8 +89,10 @@ let
 
       env = {
         CARGO_NET_OFFLINE = "true";
-        # Disable fat LTO + single-CGU release builds so 8 GiB builders don't OOM during
-        # linking/codegen of the large egui/wgpu crates (and builds finish in minutes).
+      }
+      # Disable fat LTO + single-CGU on aarch64 (faster & avoids OOM under 8 GiB / qemu-user),
+      # while keeping upstream fat LTO enabled on x86_64.
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
         CARGO_PROFILE_RELEASE_LTO = "false";
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "8";
       }
