@@ -162,6 +162,15 @@ pub struct HudAction {
 }
 
 impl HudAction {
+    /// Full menu progression shown as the primary row title (e.g. `Edit › Move to…`).
+    pub fn progression_title(&self) -> String {
+        if self.path.is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} › {}", self.path.join(" › "), self.label)
+        }
+    }
+
     /// Breadcrumb subtitle such as `Filter › Blur · Ctrl+Shift+B`.
     pub fn subtitle(&self) -> String {
         let mut parts = Vec::new();
@@ -555,12 +564,31 @@ pub fn builtin_cosmic_hud_actions(cosmic_app: &str) -> Vec<HudAction> {
             mk("player.stop", "Stop Playback", &["COSMIC Player", "Playback"], "cosmic.player.control", json!({"action": "stop"})),
         ],
         "settings" => vec![
-            mk("settings.dark", "Switch to Dark Mode", &["COSMIC Settings", "Appearance"], "cosmic.settings.theme", json!({"mode": "dark"})),
-            mk("settings.light", "Switch to Light Mode", &["COSMIC Settings", "Appearance"], "cosmic.settings.theme", json!({"mode": "light"})),
-            mk("settings.display", "Open Display Settings", &["COSMIC Settings"], "cosmic.settings.open", json!({"page": "display"})),
-            mk("settings.sound", "Open Sound Settings", &["COSMIC Settings"], "cosmic.settings.open", json!({"page": "sound"})),
-            mk("settings.network", "Open Network Settings", &["COSMIC Settings"], "cosmic.settings.open", json!({"page": "network"})),
-            mk("settings.shortcuts", "Open Keyboard Shortcuts", &["COSMIC Settings"], "cosmic.settings.open", json!({"page": "keyboard"})),
+            mk("settings.dark", "Switch to Dark Mode", &["Desktop", "Appearance"], "cosmic.settings.theme", json!({"mode": "dark"})),
+            mk("settings.light", "Switch to Light Mode", &["Desktop", "Appearance"], "cosmic.settings.theme", json!({"mode": "light"})),
+            mk("settings.appearance", "Appearance & Theme", &["Desktop"], "cosmic.settings.open", json!({"page": "appearance"})),
+            mk("settings.wallpaper", "Wallpaper", &["Desktop"], "cosmic.settings.open", json!({"page": "wallpaper"})),
+            mk("settings.dock", "Dock", &["Desktop"], "cosmic.settings.open", json!({"page": "dock"})),
+            mk("settings.panel", "Panel", &["Desktop"], "cosmic.settings.open", json!({"page": "panel"})),
+            mk("settings.workspaces", "Workspaces", &["Desktop"], "cosmic.settings.open", json!({"page": "workspaces"})),
+            mk("settings.window_management", "Window Management", &["Desktop"], "cosmic.settings.open", json!({"page": "window-management"})),
+            mk("settings.notifications", "Notifications", &["Desktop"], "cosmic.settings.open", json!({"page": "notifications"})),
+            mk("settings.display", "Displays", &["Displays & Input"], "cosmic.settings.open", json!({"page": "display"})),
+            mk("settings.sound", "Sound & Audio", &["System"], "cosmic.settings.open", json!({"page": "sound"})),
+            mk("settings.power", "Power & Battery", &["System"], "cosmic.settings.open", json!({"page": "power"})),
+            mk("settings.network", "Network & Wi-Fi", &["Network & Wireless"], "cosmic.settings.open", json!({"page": "network"})),
+            mk("settings.vpn", "VPN", &["Network & Wireless"], "cosmic.settings.open", json!({"page": "vpn"})),
+            mk("settings.bluetooth", "Bluetooth", &["Network & Wireless"], "cosmic.settings.open", json!({"page": "bluetooth"})),
+            mk("settings.keyboard", "Keyboard & Shortcuts", &["Input Devices"], "cosmic.settings.open", json!({"page": "keyboard"})),
+            mk("settings.mouse", "Mouse", &["Input Devices"], "cosmic.settings.open", json!({"page": "mouse"})),
+            mk("settings.touchpad", "Touchpad", &["Input Devices"], "cosmic.settings.open", json!({"page": "touchpad"})),
+            mk("settings.accessibility", "Accessibility", &["System"], "cosmic.settings.open", json!({"page": "accessibility"})),
+            mk("settings.applications", "Default Applications", &["Applications"], "cosmic.settings.open", json!({"page": "default-apps"})),
+            mk("settings.startup", "Startup Applications", &["Applications"], "cosmic.settings.open", json!({"page": "startup-apps"})),
+            mk("settings.time", "Date & Time", &["Time & Language"], "cosmic.settings.open", json!({"page": "time"})),
+            mk("settings.region", "Region & Language", &["Time & Language"], "cosmic.settings.open", json!({"page": "region"})),
+            mk("settings.users", "Users & Accounts", &["System"], "cosmic.settings.open", json!({"page": "users"})),
+            mk("settings.about", "About This Device", &["System"], "cosmic.settings.open", json!({"page": "about"})),
         ],
         "screenshot" => vec![
             mk("screenshot.interactive", "Capture Interactive Region", &["COSMIC Screenshot"], "cosmic.screenshot.capture", json!({"mode": "interactive"})),
@@ -601,58 +629,245 @@ pub fn fetch_hud_actions(focused: &FocusedWindow) -> Vec<HudAction> {
     Vec::new()
 }
 
-/// Filter and rank enabled `HudAction` items against a user query.
-pub fn filter_hud_actions(actions: &[HudAction], query: &str, limit: usize) -> Vec<HudAction> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return actions
-            .iter()
-            .filter(|a| a.enabled)
-            .take(limit)
-            .cloned()
-            .collect();
-    }
+/// Local semantic synonym groups for zero-latency query expansion.
+const SYNONYM_GROUPS: &[&[&str]] = &[
+    &["dock", "panel", "taskbar", "bar", "shelf", "launcher"],
+    &["wallpaper", "background", "backdrop", "desktop"],
+    &["dark", "light", "theme", "appearance", "accent", "color", "night"],
+    &["display", "screen", "monitor", "resolution", "scale", "hidpi"],
+    &["brightness", "backlight", "dim"],
+    &["sound", "audio", "volume", "speaker", "microphone", "mute"],
+    &["network", "wifi", "wireless", "ethernet", "internet", "vpn"],
+    &["bluetooth", "bt", "pair", "headphones"],
+    &["keyboard", "shortcut", "shortcuts", "keybind", "hotkey", "layout"],
+    &["mouse", "touchpad", "trackpad", "pointer", "cursor", "scroll"],
+    &["power", "battery", "sleep", "suspend", "energy"],
+    &["time", "date", "clock", "timezone"],
+    &["blur", "soften", "smooth", "gaussian", "sharpen"],
+    &["crop", "trim", "cut", "canvas"],
+    &["resize", "scale", "dimensions", "size", "transform"],
+    &["export", "save", "render", "output", "pdf", "png", "svg"],
+    &["undo", "redo", "revert", "history"],
+    &["move", "arrange", "order", "bring", "send", "layer", "align"],
+    &["copy", "paste", "duplicate", "clone"],
+    &["find", "search", "replace", "filter"],
+    &["font", "text", "typeface", "typography"],
+];
 
-    let tokens: Vec<&str> = q.split_whitespace().collect();
-    let mut scored: Vec<(i32, &HudAction)> = actions
-        .iter()
-        .filter(|a| a.enabled)
-        .filter_map(|a| {
-            let label = a.label.to_lowercase();
-            let path = a.path.join(" ").to_lowercase();
-            let id = a.id.to_lowercase();
-            let haystack = format!("{label} {path} {id}");
+fn tokenize_hud_text(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
 
-            if !tokens.iter().all(|t| haystack.contains(t)) {
-                return None;
-            }
-
-            let mut score = 0i32;
-            if label == q {
-                score += 1000;
-            } else if label.starts_with(&q) {
-                score += 500;
-            } else if label.contains(&q) {
-                score += 250;
-            }
-            for t in &tokens {
-                if label.split_whitespace().any(|w| w.starts_with(t)) {
-                    score += 80;
-                } else if label.contains(t) {
-                    score += 40;
-                } else if path.contains(t) {
-                    score += 20;
-                } else {
-                    score += 10;
+fn expand_synonyms(term: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for group in SYNONYM_GROUPS {
+        if group.iter().any(|&w| w == term || (term.len() >= 3 && w.starts_with(term))) {
+            for &w in *group {
+                if w != term && !out.contains(&w) {
+                    out.push(w);
                 }
             }
-            // Prefer shorter, more direct labels on tie.
-            score -= (label.len() as i32).min(60) / 4;
-            Some((score, a))
+        }
+    }
+    out
+}
+
+fn trigram_similarity(a: &str, b: &str) -> f64 {
+    if a.len() < 3 || b.len() < 3 {
+        return 0.0;
+    }
+    fn trigrams(s: &str) -> Vec<&str> {
+        let bytes = s.as_bytes();
+        (0..bytes.len().saturating_sub(2))
+            .filter_map(|i| std::str::from_utf8(&bytes[i..i + 3]).ok())
+            .collect()
+    }
+    let ta = trigrams(a);
+    let tb = trigrams(b);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let matches = ta.iter().filter(|t| tb.contains(t)).count();
+    (2.0 * matches as f64) / (ta.len() + tb.len()) as f64
+}
+
+/// Filter and rank enabled `HudAction` items using Okapi BM25 + breadcrumb progression
+/// matching + local synonym expansion + typo-tolerant trigram fallback.
+pub fn filter_hud_actions(actions: &[HudAction], query: &str, limit: usize) -> Vec<HudAction> {
+    let enabled: Vec<&HudAction> = actions.iter().filter(|a| a.enabled).collect();
+    let q_tokens = tokenize_hud_text(query);
+    if q_tokens.is_empty() {
+        return enabled.into_iter().take(limit).cloned().collect();
+    }
+
+    // Pre-tokenize each enabled action into weighted fields: label, path, id.
+    struct Doc<'a> {
+        action: &'a HudAction,
+        label_tokens: Vec<String>,
+        path_tokens: Vec<String>,
+        id_tokens: Vec<String>,
+        all_tokens: Vec<String>,
+        progression_lower: String,
+        label_lower: String,
+    }
+
+    let docs: Vec<Doc<'_>> = enabled
+        .iter()
+        .map(|&a| {
+            let label_tokens = tokenize_hud_text(&a.label);
+            let path_tokens = tokenize_hud_text(&a.path.join(" "));
+            let id_tokens = tokenize_hud_text(&a.id);
+            let mut all_tokens = Vec::with_capacity(
+                label_tokens.len() + path_tokens.len() + id_tokens.len(),
+            );
+            all_tokens.extend(path_tokens.iter().cloned());
+            all_tokens.extend(label_tokens.iter().cloned());
+            all_tokens.extend(id_tokens.iter().cloned());
+            Doc {
+                action: a,
+                label_tokens,
+                path_tokens,
+                id_tokens,
+                all_tokens,
+                progression_lower: a.progression_title().to_lowercase(),
+                label_lower: a.label.to_lowercase(),
+            }
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    let n = docs.len() as f64;
+    let avgdl = (docs.iter().map(|d| d.all_tokens.len()).sum::<usize>() as f64 / n.max(1.0)).max(1.0);
+    let k1 = 1.2_f64;
+    let b = 0.75_f64;
+
+    // Document frequency helper (exact or prefix match).
+    let df_of = |term: &str| -> f64 {
+        docs.iter()
+            .filter(|d| d.all_tokens.iter().any(|t| t == term || t.starts_with(term)))
+            .count() as f64
+    };
+    let idf_of = |term: &str| -> f64 {
+        let df = df_of(term);
+        ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1)
+    };
+
+    let q_clean = q_tokens.join(" ");
+    let mut scored: Vec<(f64, &HudAction)> = docs
+        .iter()
+        .filter_map(|doc| {
+            let dl = doc.all_tokens.len() as f64;
+            let norm = 1.0 - b + b * (dl / avgdl);
+            let mut score = 0.0_f64;
+            let mut matched_terms = 0usize;
+
+            // Track earliest token positions in progression order for breadcrumb bonus.
+            let mut last_pos: Option<usize> = None;
+            let mut in_order_hits = 0usize;
+
+            for qt in &q_tokens {
+                let idf = idf_of(qt);
+                let mut tf = 0.0_f64;
+
+                for t in &doc.label_tokens {
+                    if t == qt {
+                        tf += 3.0;
+                    } else if t.starts_with(qt.as_str()) {
+                        tf += 2.2;
+                    } else if t.contains(qt.as_str()) {
+                        tf += 1.2;
+                    }
+                }
+                for t in &doc.path_tokens {
+                    if t == qt {
+                        tf += 2.0;
+                    } else if t.starts_with(qt.as_str()) {
+                        tf += 1.5;
+                    } else if t.contains(qt.as_str()) {
+                        tf += 0.8;
+                    }
+                }
+                for t in &doc.id_tokens {
+                    if t == qt {
+                        tf += 1.0;
+                    } else if t.starts_with(qt.as_str()) {
+                        tf += 0.7;
+                    }
+                }
+
+                if tf > 0.0 {
+                    matched_terms += 1;
+                    score += idf * (tf * (k1 + 1.0)) / (tf + k1 * norm);
+                    if let Some(pos) = doc
+                        .all_tokens
+                        .iter()
+                        .position(|t| t == qt || t.starts_with(qt.as_str()) || t.contains(qt.as_str()))
+                    {
+                        if last_pos.is_none_or(|prev| pos >= prev) {
+                            in_order_hits += 1;
+                            last_pos = Some(pos);
+                        }
+                    }
+                    continue;
+                }
+
+                // Local semantic synonym expansion (e.g. "taskbar" -> "dock", "soften" -> "blur").
+                let mut syn_tf = 0.0_f64;
+                for syn in expand_synonyms(qt) {
+                    if doc.label_tokens.iter().any(|t| t == syn || t.starts_with(syn)) {
+                        syn_tf += 1.8;
+                    } else if doc.path_tokens.iter().any(|t| t == syn || t.starts_with(syn)) {
+                        syn_tf += 1.2;
+                    }
+                }
+                if syn_tf > 0.0 {
+                    matched_terms += 1;
+                    score += 0.65 * idf * (syn_tf * (k1 + 1.0)) / (syn_tf + k1 * norm);
+                    continue;
+                }
+
+                // Typo-tolerant trigram fallback (e.g. "gausian" -> "gaussian").
+                let best_sim = doc
+                    .label_tokens
+                    .iter()
+                    .chain(doc.path_tokens.iter())
+                    .map(|t| trigram_similarity(qt, t))
+                    .fold(0.0_f64, f64::max);
+                if best_sim >= 0.45 {
+                    matched_terms += 1;
+                    score += 0.55 * idf * best_sim;
+                }
+            }
+
+            // Require all query terms to match (either literally, via synonym, or via fuzzy trigram).
+            if matched_terms < q_tokens.len() || score <= 0.0 {
+                return None;
+            }
+
+            // Exact/prefix label and breadcrumb progression bonuses.
+            if doc.label_lower == q_clean {
+                score += 12.0;
+            } else if doc.label_lower.starts_with(&q_clean) {
+                score += 6.0;
+            } else if doc.progression_lower.contains(&q_clean) {
+                score += 4.0;
+            }
+            if q_tokens.len() > 1 && in_order_hits == q_tokens.len() {
+                score += 3.0;
+            }
+
+            Some((score, doc.action))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.label.cmp(&b.1.label))
+    });
     scored.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
 }
 
@@ -835,6 +1050,28 @@ mod tests {
 
         let undo = filter_hud_actions(&actions, "undo", 5);
         assert!(undo.is_empty());
+
+        // Breadcrumb progression search ("filter > blur") and typo fallback ("gausian").
+        let prog = filter_hud_actions(&actions, "filter > blur", 5);
+        assert_eq!(prog.len(), 1);
+        assert_eq!(prog[0].progression_title(), "Filter › Blur › Gaussian Blur...");
+
+        let typo = filter_hud_actions(&actions, "gausian", 5);
+        assert_eq!(typo.len(), 1);
+        assert_eq!(typo[0].id, "filter.blur.gaussianBlur");
+    }
+
+    #[test]
+    fn cosmic_settings_finds_dock_and_semantic_synonyms() {
+        let settings = builtin_cosmic_hud_actions("settings");
+        let dock = filter_hud_actions(&settings, "dock", 5);
+        assert!(!dock.is_empty());
+        assert_eq!(dock[0].id, "settings.dock");
+        assert_eq!(dock[0].progression_title(), "Desktop › Dock");
+
+        let taskbar = filter_hud_actions(&settings, "taskbar", 5);
+        assert!(!taskbar.is_empty());
+        assert!(taskbar.iter().any(|a| a.id == "settings.dock" || a.id == "settings.panel"));
     }
 
     #[test]

@@ -1339,17 +1339,15 @@ impl MinosApp {
                 let (icon_name, title, subtitle, badge) = match item {
                     UnifiedRow::HudItem(act) => {
                         let app_prefix = self.active_window.display_name().unwrap_or_default();
-                        let sub = act.subtitle();
-                        let full_sub = if sub.is_empty() {
-                            app_prefix
-                        } else if app_prefix.is_empty() {
-                            sub
-                        } else {
-                            format!("{app_prefix} · {sub}")
+                        let title = act.progression_title();
+                        let full_sub = match (&act.shortcut, app_prefix.is_empty()) {
+                            (Some(sc), false) if !sc.trim().is_empty() => format!("{app_prefix} · {sc}"),
+                            (Some(sc), true) if !sc.trim().is_empty() => sc.clone(),
+                            _ => app_prefix,
                         };
                         (
                             "applications-utilities-symbolic",
-                            act.label.clone(),
+                            title,
                             full_sub,
                             if is_sel { "↵ Run" } else { "HUD" },
                         )
