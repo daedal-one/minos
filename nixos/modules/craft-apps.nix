@@ -179,7 +179,7 @@ let
       };
     # Cargo.lock has winprint 0.2.1 from two storytold/winprint.rs revisions.
     pdfcraft = mkCraftApp "pdfcraft" craftInputs.pdfcraft {
-      cargoHash = "sha256-NSsh1XTjFWzCQmJBB+BiuFfJ+Yy+8Bv+9cZpd5V4uEo=";
+      cargoHash = "sha256-NYN/2zpJncc6LTjBfFLhbFWdinI6BKeLDKbQhRs/7Oo=";
     };
   };
 
