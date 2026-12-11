@@ -884,8 +884,9 @@ impl MinosApp {
                 format!("Ask MinOS: \"{}\"", truncate_chars(&i.clean_text, 44))
             };
             let subtitle = match &i.suggested_tool {
-                Some(tool) => format!("UXP tool: {tool} (@{})", i.target_peer),
-                None => format!("Opens MinOS Assistant · {}", self.model_name),
+                Some(_) if i.target_peer == "local" => "Runs on this device".into(),
+                Some(_) => format!("Runs on {}", i.target_peer),
+                None => "Opens MinOS Assistant".into(),
             };
             UnifiedRow::AiAction {
                 intent: i,
@@ -1302,7 +1303,7 @@ impl MinosApp {
 
     fn view_launcher_overlay(&self) -> Element<'_, Message> {
         let placeholder = if self.ai_enabled {
-            "Search apps, commands, @peer, or ask MinOS…"
+            "Search apps, commands, or ask MinOS…"
         } else {
             "Search apps, windows, files, = calc…"
         };
@@ -1540,7 +1541,7 @@ impl MinosApp {
             if let Some(conv) = self.chat_store.active() {
                 if conv.entries.is_empty() {
                     msgs = msgs.push(text::caption(
-                        "Ask anything, check @builder, or run !photocraft / UXP tools.",
+                        "Ask anything, adjust settings, or work with your open apps.",
                     ));
                 }
                 for entry in &conv.entries {
@@ -1596,7 +1597,7 @@ impl MinosApp {
             .spacing(8)
             .align_y(Alignment::Center)
             .push(
-                text_input::text_input("Follow up, @peer, !app…", &self.chat_input)
+                text_input::text_input("Message MinOS…", &self.chat_input)
                     .id(self.chat_input_id.clone())
                     .on_input(Message::ChatInputChanged)
                     .on_submit(|_| Message::SubmitChat),
