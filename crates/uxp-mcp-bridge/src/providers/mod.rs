@@ -1,5 +1,6 @@
 //! Pluggable MCP tool providers backed by UXP seams.
 
+pub mod cosmic;
 pub mod craft;
 pub mod fabric;
 pub mod pim_comms;

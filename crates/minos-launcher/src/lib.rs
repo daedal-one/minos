@@ -2,6 +2,7 @@ pub mod agent;
 pub mod chat;
 #[cfg(feature = "cosmic-ui")]
 pub mod cosmic_app;
+pub mod hud;
 pub mod intent;
 pub mod llm;
 #[cfg(feature = "cosmic-ui")]

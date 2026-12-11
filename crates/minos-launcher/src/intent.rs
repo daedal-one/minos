@@ -22,6 +22,7 @@ pub enum IntentDomain {
     Pim,
     Comms,
     Craft { app: String },
+    Cosmic { app: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +59,7 @@ pub struct ActiveContext {
 /// rather than promoting to the right-side conversational Assistant drawer.
 pub fn is_quick_inline_intent(intent: &ParsedIntent) -> bool {
     match intent.domain {
-        IntentDomain::Comms | IntentDomain::Pim => true,
+        IntentDomain::Comms | IntentDomain::Pim | IntentDomain::Cosmic { .. } => true,
         IntentDomain::Sys => intent.suggested_tool.as_deref() != Some("sys.apps.list"),
         IntentDomain::General | IntentDomain::Fabric | IntentDomain::Craft { .. } => false,
     }
@@ -232,9 +233,36 @@ fn classify_intent(raw: &str, tokens: ExtractedTokens, ctx: &ActiveContext) -> P
         }
     }
 
-    // 1. Pinned Craft app (`!photocraft`, `!vectorcraft`, etc.)
+    // 1. Pinned app (`!photocraft`, `!files`, `!edit`, `!term`, `!settings`, `!player`, etc.)
     if let Some(ref app) = tokens.app {
         let peer = tokens.peer.unwrap_or_else(|| "local".into());
+        let cosmic_app = match app.as_str() {
+            "files" | "cosmic-files" => Some(("files", "cosmic.files.open", false)),
+            "edit" | "cosmic-edit" => Some(("edit", "cosmic.edit.open", false)),
+            "term" | "terminal" | "cosmic-term" => Some(("term", "cosmic.term.run", true)),
+            "settings" | "cosmic-settings" => Some(("settings", "cosmic.settings.open", false)),
+            "player" | "cosmic-player" => Some(("player", "cosmic.player.control", false)),
+            "screenshot" | "cosmic-screenshot" => Some(("screenshot", "cosmic.screenshot.capture", false)),
+            _ => None,
+        };
+        if let Some((c_app, tool, confirm)) = cosmic_app {
+            let hint = if confirm {
+                format!("↵ Run in COSMIC {c_app} (confirm)")
+            } else {
+                format!("↵ Run in COSMIC {c_app} ({peer})")
+            };
+            return ParsedIntent {
+                raw_query: raw.into(),
+                clean_text: tokens.clean_text,
+                target_peer: peer,
+                pinned_app: Some(c_app.into()),
+                rids,
+                domain: IntentDomain::Cosmic { app: c_app.into() },
+                suggested_tool: Some(tool.into()),
+                requires_confirm: confirm,
+                enter_hint: hint,
+            };
+        }
         let hint = format!("↵ Run in {} ({})", app, peer);
         return ParsedIntent {
             raw_query: raw.into(),

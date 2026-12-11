@@ -21,6 +21,8 @@ pub enum ToolDomain {
     Comms,
     /// Native MCP-enabled apps (ArtCraft suite, etc.).
     Craft,
+    /// COSMIC desktop apps (Tier A zero-patch seams & Tier B libcosmic HUD sockets).
+    Cosmic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

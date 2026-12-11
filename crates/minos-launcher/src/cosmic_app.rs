@@ -16,9 +16,13 @@
 
 use crate::agent::{AgentOutcome, confirm_tool_call, run_intent_with_history};
 use crate::chat::{ChatRole, ChatStore};
+use crate::hud::{
+    FocusedWindow, HudAction, HudActionSource, fetch_hud_actions, filter_hud_actions,
+    invoke_craft_hud_action, invoke_libcosmic_hud_action, spawn_focus_tracker,
+};
 use crate::intent::{
-    ActiveContext, EnterAction, IntentMode, ParsedIntent, action_verb_badge,
-    is_quick_inline_intent, resolve_enter_action, should_suppress_pop_results,
+    EnterAction, IntentMode, ParsedIntent, action_verb_badge, is_quick_inline_intent,
+    resolve_enter_action, should_suppress_pop_results,
 };
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
@@ -41,7 +45,10 @@ use cosmic::widget::{
     Id as WidgetId, button, checkbox, column, container, icon, row, scrollable, text, text_input,
 };
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use uxp_mcp_bridge::providers::cosmic::CosmicProvider;
+use uxp_mcp_bridge::providers::ToolProvider;
 use uxp_mcp_bridge::providers::sys::{DesktopApp, discover_desktop_apps, launch_desktop_app};
 
 const APP_ID: &str = "com.minos.Launcher";
@@ -97,6 +104,7 @@ struct PendingConsent {
 
 #[derive(Debug, Clone)]
 enum UnifiedRow {
+    HudItem(HudAction),
     PopItem(SearchResult),
     AiAction {
         intent: ParsedIntent,
@@ -140,6 +148,9 @@ pub struct MinosApp {
     installed_apps: Vec<DesktopApp>,
     pop_bridge: Option<PopLauncherBridge>,
     pop_results: Vec<SearchResult>,
+    focus_tracker: Arc<RwLock<FocusedWindow>>,
+    active_window: FocusedWindow,
+    hud_actions: Vec<HudAction>,
     selected_index: usize,
     search_seq: u64,
     // Right-Side Assistant Drawer state
@@ -175,6 +186,8 @@ pub enum Message {
     QueryChanged(String),
     PopResults(u64, Vec<SearchResult>),
     PopAction(Option<PopActionOutcome>),
+    HudActionsLoaded(Vec<HudAction>),
+    HudActionDone(Result<String, String>),
     SelectNext,
     SelectPrev,
     EscapePressed,
@@ -290,6 +303,9 @@ impl cosmic::Application for MinosApp {
             installed_apps: discover_desktop_apps(),
             pop_bridge: PopLauncherBridge::spawn().ok(),
             pop_results: Vec::new(),
+            focus_tracker: spawn_focus_tracker(),
+            active_window: FocusedWindow::default(),
+            hud_actions: Vec::new(),
             selected_index: 0,
             search_seq: 0,
             chat_store: ChatStore::load_from(&ChatStore::default_path()),
@@ -759,13 +775,29 @@ impl cosmic::Application for MinosApp {
                     return Task::none();
                 }
                 self.chat_input.clear();
+                let ctx = self.active_window.to_active_context();
                 let Some(EnterAction::RunIntent(intent)) =
-                    resolve_enter_action(&q, &[], &ActiveContext::default(), IntentMode::Automatic)
+                    resolve_enter_action(&q, &[], &ctx, IntentMode::Automatic)
                 else {
                     return Task::none();
                 };
                 return self.dispatch_to_chat_drawer(intent, false);
             }
+            Message::HudActionsLoaded(actions) => {
+                self.hud_actions = actions;
+                let total = self.build_unified_rows().len();
+                if total == 0 {
+                    self.selected_index = 0;
+                } else if self.selected_index >= total {
+                    self.selected_index = 0;
+                }
+            }
+            Message::HudActionDone(res) => match res {
+                Ok(_) => {}
+                Err(err) => {
+                    self.inline_status = format!("HUD action failed: {err}");
+                }
+            },
         }
         Task::none()
     }
@@ -805,7 +837,8 @@ impl MinosApp {
         if q.is_empty() {
             return None;
         }
-        match resolve_enter_action(q, &[], &ActiveContext::default(), IntentMode::Automatic) {
+        let ctx = self.active_window.to_active_context();
+        match resolve_enter_action(q, &[], &ctx, IntentMode::Automatic) {
             Some(EnterAction::RunIntent(i)) => Some(i),
             _ => None,
         }
@@ -813,17 +846,27 @@ impl MinosApp {
 
     fn build_unified_rows(&self) -> Vec<UnifiedRow> {
         let trimmed = self.query.trim();
+        let hud_matches = filter_hud_actions(&self.hud_actions, trimmed, 5);
+
         if !self.ai_enabled {
-            return self
-                .pop_results
-                .iter()
-                .cloned()
-                .map(UnifiedRow::PopItem)
+            let mut rows: Vec<UnifiedRow> = hud_matches
+                .into_iter()
+                .map(UnifiedRow::HudItem)
                 .collect();
+            for item in &self.pop_results {
+                rows.push(UnifiedRow::PopItem(item.clone()));
+            }
+            return rows;
         }
 
         if trimmed.is_empty() {
-            return vec![UnifiedRow::OpenAssistant];
+            let mut rows: Vec<UnifiedRow> = hud_matches
+                .into_iter()
+                .take(4)
+                .map(UnifiedRow::HudItem)
+                .collect();
+            rows.push(UnifiedRow::OpenAssistant);
+            return rows;
         }
 
         let intent = self.classify_current_query();
@@ -852,13 +895,35 @@ impl MinosApp {
             }
         });
 
+        let q_low = trimmed.to_lowercase();
+        let pop_exact_app = self.pop_results.first().is_some_and(|r| {
+            let n = r.name.to_lowercase();
+            n == q_low || n.starts_with(&q_low)
+        });
+
         let mut rows = Vec::new();
-        if suppress_pop || self.pop_results.is_empty() {
+        if suppress_pop {
+            for act in hud_matches.into_iter().take(4) {
+                rows.push(UnifiedRow::HudItem(act));
+            }
+            if let Some(ai) = ai_row {
+                rows.push(ai);
+            }
+        } else if pop_exact_app {
+            for item in self.pop_results.iter().take(4) {
+                rows.push(UnifiedRow::PopItem(item.clone()));
+            }
+            for act in hud_matches.into_iter().take(3) {
+                rows.push(UnifiedRow::HudItem(act));
+            }
             if let Some(ai) = ai_row {
                 rows.push(ai);
             }
         } else {
-            for item in &self.pop_results {
+            for act in hud_matches.into_iter().take(4) {
+                rows.push(UnifiedRow::HudItem(act));
+            }
+            for item in self.pop_results.iter().take(4) {
                 rows.push(UnifiedRow::PopItem(item.clone()));
             }
             if let Some(ai) = ai_row {
@@ -874,6 +939,7 @@ impl MinosApp {
             return Task::none();
         };
         match row {
+            UnifiedRow::HudItem(act) => self.activate_hud_item(act),
             UnifiedRow::PopItem(item) => self.activate_pop_item(item.id),
             UnifiedRow::AiAction { intent, .. } => self.route_intent_from_launcher(intent, false),
             UnifiedRow::OpenAssistant => {
@@ -885,6 +951,34 @@ impl MinosApp {
                 Task::batch([hide, show])
             }
         }
+    }
+
+    fn activate_hud_item(&mut self, act: HudAction) -> Task<Message> {
+        let hide = self.hide_launcher();
+        let run = Task::future(async move {
+            let res = tokio::task::spawn_blocking(move || match act.source {
+                HudActionSource::CraftControl { app, invoke_method } => {
+                    invoke_craft_hud_action(&app, &invoke_method, &act.id)
+                        .map(|_| format!("Executed {} in {app}", act.label))
+                }
+                HudActionSource::LibcosmicSocket { socket_path } => {
+                    invoke_libcosmic_hud_action(&socket_path, &act.id)
+                        .map(|_| format!("Executed {}", act.label))
+                }
+                HudActionSource::CosmicBridge { tool, args } => {
+                    let uxp_root = std::env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into());
+                    let provider = CosmicProvider::new(uxp_root);
+                    provider
+                        .call(&tool, "local", &args)
+                        .map(|_| format!("Executed {}", act.label))
+                        .map_err(|e| e.to_string())
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("task join error: {e}")));
+            cosmic::Action::App(Message::HudActionDone(res))
+        });
+        Task::batch([hide, run])
     }
 
     fn route_intent_from_launcher(
@@ -977,6 +1071,25 @@ impl MinosApp {
         if self.launcher_surface.is_some() {
             return text_input::focus(self.query_input_id.clone());
         }
+        // Snapshot the focused Wayland window before our exclusive layer surface grabs focus.
+        self.active_window = self
+            .focus_tracker
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        self.hud_actions.clear();
+        let focused_for_hud = self.active_window.clone();
+        let load_hud = if focused_for_hud.is_empty() {
+            Task::none()
+        } else {
+            Task::future(async move {
+                let actions = tokio::task::spawn_blocking(move || fetch_hud_actions(&focused_for_hud))
+                    .await
+                    .unwrap_or_default();
+                cosmic::Action::App(Message::HudActionsLoaded(actions))
+            })
+        };
+
         let id = window::Id::unique();
         self.launcher_surface = Some(id);
         let w = LAUNCHER_WIDTH as f32;
@@ -1003,7 +1116,10 @@ impl MinosApp {
                 .min_height(h)
                 .max_height(h),
         });
-        create.chain(text_input::focus(self.query_input_id.clone()))
+        Task::batch([
+            create.chain(text_input::focus(self.query_input_id.clone())),
+            load_hud,
+        ])
     }
 
     fn hide_launcher(&mut self) -> Task<Message> {
@@ -1190,9 +1306,17 @@ impl MinosApp {
         } else {
             "Search apps, windows, files, = calc…"
         };
-        let top = row::with_capacity(2)
+        let mut top = row::with_capacity(3)
             .spacing(8)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Center);
+        if let Some(app_name) = self.active_window.display_name() {
+            top = top.push(
+                container(text::caption(truncate_chars(&app_name, 18)).wrapping(Wrapping::None))
+                    .padding([5, 10])
+                    .class(theme::Container::Card),
+            );
+        }
+        top = top
             .push(
                 text_input::search_input(placeholder, &self.query)
                     .id(self.query_input_id.clone())
@@ -1212,6 +1336,23 @@ impl MinosApp {
             for (idx, item) in rows.iter().enumerate() {
                 let is_sel = idx == self.selected_index;
                 let (icon_name, title, subtitle, badge) = match item {
+                    UnifiedRow::HudItem(act) => {
+                        let app_prefix = self.active_window.display_name().unwrap_or_default();
+                        let sub = act.subtitle();
+                        let full_sub = if sub.is_empty() {
+                            app_prefix
+                        } else if app_prefix.is_empty() {
+                            sub
+                        } else {
+                            format!("{app_prefix} · {sub}")
+                        };
+                        (
+                            "applications-utilities-symbolic",
+                            act.label.clone(),
+                            full_sub,
+                            if is_sel { "↵ Run" } else { "HUD" },
+                        )
+                    }
                     UnifiedRow::PopItem(r) => {
                         let ic = r
                             .icon

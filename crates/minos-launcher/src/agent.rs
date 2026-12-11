@@ -325,6 +325,8 @@ fn map_tool_domain(tool_name: &str) -> ToolDomain {
         ToolDomain::Pim
     } else if tool_name.starts_with("comms.") {
         ToolDomain::Comms
+    } else if tool_name.starts_with("cosmic.") {
+        ToolDomain::Cosmic
     } else {
         ToolDomain::Craft
     }

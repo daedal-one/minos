@@ -34,11 +34,52 @@ in
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
+      # Per-session 64-hex-char tokens for ArtCraft live HUD control servers
+      # (127.0.0.1:41701..41704) + $XDG_RUNTIME_DIR/minos-hud directory for Tier B libcosmic sockets.
+      systemd.user.services.minos-hud-tokens = {
+        description = "Generate per-session MinOS HUD control tokens for ArtCraft apps";
+        wantedBy = [ "default.target" "graphical-session-pre.target" ];
+        before = [ "graphical-session.target" "uxp-mcp-bridge.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        path = [ pkgs.coreutils pkgs.systemd pkgs.dbus ];
+        script = ''
+          dir="$XDG_RUNTIME_DIR/minos-hud"
+          mkdir -p "$dir"
+          chmod 0700 "$dir"
+          for app in photocraft vectorcraft wordcraft pdfcraft; do
+            tok="$dir/$app.token"
+            if [ ! -s "$tok" ]; then
+              umask 077
+              od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$tok"
+              printf '\n' >> "$tok"
+            fi
+          done
+          systemctl --user set-environment \
+            PHOTOCRAFT_CONTROL_PORT=41701 \
+            PHOTOCRAFT_CONTROL_TOKEN_FILE="$dir/photocraft.token" \
+            VECTORCRAFT_CONTROL_PORT=41702 \
+            VECTORCRAFT_CONTROL_TOKEN_FILE="$dir/vectorcraft.token" \
+            WORDCRAFT_CONTROL_PORT=41703 \
+            WORDCRAFT_CONTROL_TOKEN_FILE="$dir/wordcraft.token" \
+            PDFCRAFT_CONTROL_PORT=41704 \
+            PDFCRAFT_CONTROL_TOKEN_FILE="$dir/pdfcraft.token"
+          dbus-update-activation-environment --systemd \
+            PHOTOCRAFT_CONTROL_PORT PHOTOCRAFT_CONTROL_TOKEN_FILE \
+            VECTORCRAFT_CONTROL_PORT VECTORCRAFT_CONTROL_TOKEN_FILE \
+            WORDCRAFT_CONTROL_PORT WORDCRAFT_CONTROL_TOKEN_FILE \
+            PDFCRAFT_CONTROL_PORT PDFCRAFT_CONTROL_TOKEN_FILE || true
+        '';
+      };
+
       # Wire uxp-mcp-bridge as a per-user systemd service exposing control + MCP sockets
       systemd.user.services.uxp-mcp-bridge = {
         description = "MinOS capability-gated UXP <-> MCP bridge";
         wantedBy = [ "graphical-session.target" ];
         partOf = [ "graphical-session.target" ];
+        after = [ "minos-hud-tokens.service" ];
         serviceConfig = {
           ExecStart = "${self.packages.${system}.uxp-mcp-bridge}/bin/uxp-mcp-bridge --daemon";
           Restart = "on-failure";

@@ -8,8 +8,8 @@ use uxp_mcp_bridge::control::spawn_control_server;
 use uxp_mcp_bridge::mcp::McpServer;
 use uxp_mcp_bridge::policy::{CapabilityLease, PolicyEngine, ToolDomain, unix_now};
 use uxp_mcp_bridge::providers::{
-    ProviderRegistry, craft::CraftProvider, fabric::FabricProvider, pim_comms::PimCommsProvider,
-    sys::SysProvider,
+    ProviderRegistry, cosmic::CosmicProvider, craft::CraftProvider, fabric::FabricProvider,
+    pim_comms::PimCommsProvider, sys::SysProvider,
 };
 
 fn main() -> io::Result<()> {
@@ -70,6 +70,7 @@ fn main() -> io::Result<()> {
                 ToolDomain::Pim,
                 ToolDomain::Comms,
                 ToolDomain::Craft,
+                ToolDomain::Cosmic,
             ],
             allowed_peers: vec!["*".into()],
             allowed_tools: vec!["*".into()],
@@ -84,6 +85,7 @@ fn main() -> io::Result<()> {
     registry.register(Arc::new(FabricProvider::new(&uxp_root)));
     registry.register(Arc::new(PimCommsProvider::new(&uxp_root)));
     registry.register(Arc::new(CraftProvider::default()));
+    registry.register(Arc::new(CosmicProvider::new(&uxp_root)));
 
     let server = Arc::new(McpServer::new(policy, Arc::new(registry), default_lease_id));
 
