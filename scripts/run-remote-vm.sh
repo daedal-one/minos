@@ -106,6 +106,21 @@ done
 CMDLINE="$(cat "$OUT/cmdline") console=ttyS0"
 rm -f /tmp/minos-remote-vm.log /tmp/minos-remote-vm.mon
 
+TS_IP="$(tailscale ip -4 2>/dev/null || echo 127.0.0.1)"
+NET_FWD="hostfwd=tcp:${TS_IP}:47984-:47984,hostfwd=tcp:${TS_IP}:47989-:47989,hostfwd=tcp:${TS_IP}:47990-:47990,hostfwd=tcp:${TS_IP}:48010-:48010,hostfwd=udp:${TS_IP}:47998-:47998,hostfwd=udp:${TS_IP}:47999-:47999,hostfwd=udp:${TS_IP}:48000-:48000,hostfwd=udp:${TS_IP}:48002-:48002,hostfwd=udp:${TS_IP}:48010-:48010"
+if [ "$TS_IP" != "127.0.0.1" ]; then
+  NET_FWD="hostfwd=tcp:127.0.0.1:47990-:47990,${NET_FWD}"
+fi
+if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+  GPU_DEV="virtio-gpu-gl-pci"
+  DISPLAY_ARGS="-display egl-headless,rendernode=/dev/dri/renderD128"
+  echo "Using hardware virgl GPU (/dev/dri/renderD128) + Sunshine/Moonlight on ${TS_IP}."
+else
+  GPU_DEV="virtio-gpu-pci"
+  DISPLAY_ARGS=""
+  echo "Warning: /dev/dri/renderD128 not accessible; falling back to software virtio-gpu-pci."
+fi
+
 nohup qemu-system-x86_64 \
   -enable-kvm \
   -machine q35,vmport=off \
@@ -116,9 +131,10 @@ nohup qemu-system-x86_64 \
   -initrd "$OUT/initrd" \
   -append "$CMDLINE" \
   -drive "file=$OUT/disk.img,if=virtio,format=raw,readonly=on" \
-  -netdev user,id=net0 \
+  -netdev "user,id=net0,${NET_FWD}" \
   -device virtio-net-pci,netdev=net0 \
-  -device "virtio-gpu-pci,xres=${XRES},yres=${YRES}" \
+  -device "${GPU_DEV},xres=${XRES},yres=${YRES}" \
+  ${DISPLAY_ARGS} \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
@@ -172,8 +188,10 @@ echo "Started MinOS KVM VM (pid $VM_PID): SPICE 127.0.0.1:${SPICE_PORT}, VNC 127
 EOF
 
 echo "Opening SSH tunnels:"
-echo "  SPICE: spice://127.0.0.1:${LOCAL_SPICE_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_SPICE_PORT}"
-echo "  VNC:   127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT} (password: ${VNC_PASSWORD})"
+echo "  Moonlight: add host ${REMOTE_TS_IP:-dsh-dev Tailscale IP} (direct UDP, 60 fps after login)"
+echo "  Sunshine UI: https://127.0.0.1:47990 (1-time PIN pairing)"
+echo "  SPICE:     spice://127.0.0.1:${LOCAL_SPICE_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_SPICE_PORT}"
+echo "  VNC:       127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT} (password: ${VNC_PASSWORD})"
 echo "MinOS login: minos / minos  (Ctrl-C closes tunnels; VM keeps running. Use --stop to shut it down.)"
 
 launch_client() {
@@ -203,6 +221,7 @@ launch_client() {
 launch_client &
 
 exec ssh -N -o ExitOnForwardFailure=yes \
+  -L "127.0.0.1:47990:127.0.0.1:47990" \
   -L "127.0.0.1:${LOCAL_SPICE_PORT}:127.0.0.1:${REMOTE_SPICE_PORT}" \
   -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:${REMOTE_VNC_PORT}" \
   "$REMOTE_HOST"
