@@ -11,9 +11,10 @@ set -euo pipefail
 
 REMOTE_HOST="${MINOS_REMOTE_HOST:-carlo@dsh-dev}"
 REMOTE_OUT="${MINOS_REMOTE_OUT:-/home/carlo/minos-out-x86_64}"
-LOCAL_VNC_PORT="${MINOS_VNC_PORT:-5900}"
-REMOTE_VNC_DISPLAY="${MINOS_REMOTE_VNC_DISPLAY:-0}"
+LOCAL_VNC_PORT="${MINOS_VNC_PORT:-5901}"
+REMOTE_VNC_DISPLAY="${MINOS_REMOTE_VNC_DISPLAY:-1}"
 REMOTE_VNC_PORT=$((5900 + REMOTE_VNC_DISPLAY))
+VNC_PASSWORD="${MINOS_VNC_PASSWORD:-minos}"
 XRES="${MINOS_XRES:-1920}"
 YRES="${MINOS_YRES:-1200}"
 CPUS="${MINOS_VM_CPUS:-6}"
@@ -76,7 +77,7 @@ if [ "$ACTION" = "restart" ]; then
 fi
 
 echo "Ensuring x86_64 KVM MinOS VM is running on $REMOTE_HOST (${CPUS} vCPUs, ${MEM} MiB RAM, ${XRES}x${YRES})..."
-ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$XRES" "$YRES" "$CPUS" "$MEM" <<'EOF'
+ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" <<'EOF'
 set -euo pipefail
 OUT="$1"
 VNC_DISP="$2"
@@ -84,6 +85,7 @@ XRES="$3"
 YRES="$4"
 CPUS="$5"
 MEM="$6"
+VNC_PASS="$7"
 
 if [ -f /tmp/minos-remote-vm.pid ] && kill -0 "$(cat /tmp/minos-remote-vm.pid)" 2>/dev/null; then
   echo "Reusing running MinOS KVM VM (pid $(cat /tmp/minos-remote-vm.pid))."
@@ -98,7 +100,7 @@ for f in kernel initrd cmdline disk.img; do
 done
 
 CMDLINE="$(cat "$OUT/cmdline") console=ttyS0"
-rm -f /tmp/minos-remote-vm.log
+rm -f /tmp/minos-remote-vm.log /tmp/minos-remote-vm.mon
 
 nohup qemu-system-x86_64 \
   -enable-kvm \
@@ -116,9 +118,9 @@ nohup qemu-system-x86_64 \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
-  -vnc "127.0.0.1:${VNC_DISP}" \
+  -vnc "127.0.0.1:${VNC_DISP},password=on" \
   -serial "file:/tmp/minos-remote-vm.log" \
-  -monitor none \
+  -monitor "unix:/tmp/minos-remote-vm.mon,server,nowait" \
   </dev/null >/tmp/minos-remote-vm.stderr 2>&1 &
 
 VM_PID=$!
@@ -129,14 +131,41 @@ if ! kill -0 "$VM_PID" 2>/dev/null; then
   cat /tmp/minos-remote-vm.stderr >&2
   exit 1
 fi
-echo "Started MinOS KVM VM (pid $VM_PID) on 127.0.0.1:$((5900 + VNC_DISP))."
+
+# Configure VNC password (macOS Screen Sharing requires VNC Auth SecurityType=2).
+python3 - "$VNC_PASS" <<'PY'
+import socket, sys, time
+pw = sys.argv[1]
+for _ in range(20):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect("/tmp/minos-remote-vm.mon")
+        s.settimeout(1.0)
+        try:
+            s.recv(4096)
+        except Exception:
+            pass
+        s.sendall(f"set_password vnc {pw}\n".encode())
+        time.sleep(0.2)
+        try:
+            s.recv(4096)
+        except Exception:
+            pass
+        s.close()
+        break
+    except Exception:
+        time.sleep(0.2)
+PY
+
+echo "Started MinOS KVM VM (pid $VM_PID) on 127.0.0.1:$((5900 + VNC_DISP)) (VNC password: ${VNC_PASS})."
 EOF
 
 echo "Opening SSH VNC tunnel: 127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT}"
-echo "Login: minos / minos  (Ctrl-C here closes the tunnel; VM keeps running. Use --stop to shut it down.)"
+echo "VNC password: ${VNC_PASSWORD} | MinOS login: minos / minos"
+echo "(Ctrl-C here closes the tunnel; VM keeps running. Use --stop to shut it down.)"
 
 if command -v open >/dev/null 2>&1; then
-  (sleep 1 && open "vnc://127.0.0.1:${LOCAL_VNC_PORT}") &
+  (sleep 1 && open "vnc://:${VNC_PASSWORD}@127.0.0.1:${LOCAL_VNC_PORT}") &
 fi
 
 exec ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:${REMOTE_VNC_PORT}" "$REMOTE_HOST"
