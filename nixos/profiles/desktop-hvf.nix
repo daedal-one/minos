@@ -62,35 +62,17 @@ in
     "wordcraft"
   ];
 
-  # Hardware-independent Wayland/Mesa flags:
-  # - aarch64 Apple Silicon HVF has no virgl, so force llvmpipe software GL.
-  # - x86_64 KVM on dsh-dev uses virtio-gpu-gl-pci (virgl) backed by the host RDNA2 GPU.
+  # Hardware-independent Wayland/Mesa flags for virtio-gpu inside QEMU (HVF & KVM).
   environment.sessionVariables = {
     WLR_NO_HARDWARE_CURSORS = "1";
-    COSMIC_DATA_CONTROL_ENABLED = "1";
-  } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
     LIBGL_ALWAYS_SOFTWARE = "1";
-  };
-
-  hardware.graphics.enable = true;
-
-  # Sunshine game/desktop streaming server on x86_64 KVM (connect with Moonlight over Tailscale UDP).
-  services.sunshine = lib.mkIf pkgs.stdenv.hostPlatform.isx86_64 {
-    enable = true;
-    autoStart = true;
-    capSysAdmin = true;
-    openFirewall = true;
-    settings = {
-      encoder = "software";
-      origin_web_ui_allowed = "wan";
-      csrf_allowed_origins = "https://100.94.63.54:47990,https://localhost:47990,https://127.0.0.1:47990";
-    };
+    COSMIC_DATA_CONTROL_ENABLED = "1";
   };
 
   users.users.minos = {
     isNormalUser = true;
     description = "MinOS User";
-    extraGroups = [ "wheel" "video" "audio" "input" "uinput" "networkmanager" ];
+    extraGroups = [ "wheel" "video" "audio" "networkmanager" ];
     initialPassword = "minos";
   };
   security.sudo.wheelNeedsPassword = false;
