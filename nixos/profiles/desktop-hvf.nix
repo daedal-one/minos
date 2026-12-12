@@ -80,12 +80,16 @@ in
     autoStart = true;
     capSysAdmin = true;
     openFirewall = true;
+    settings = {
+      origin_web_ui_allowed = "wan";
+      csrf_allowed_origins = "https://100.94.63.54:47990,https://localhost:47990,https://127.0.0.1:47990";
+    };
   };
 
   users.users.minos = {
     isNormalUser = true;
     description = "MinOS User";
-    extraGroups = [ "wheel" "video" "audio" "input" "networkmanager" ];
+    extraGroups = [ "wheel" "video" "audio" "input" "uinput" "networkmanager" ];
     initialPassword = "minos";
   };
   security.sudo.wheelNeedsPassword = false;
