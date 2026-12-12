@@ -108,7 +108,7 @@ rm -f /tmp/minos-remote-vm.log /tmp/minos-remote-vm.mon
 
 nohup qemu-system-x86_64 \
   -enable-kvm \
-  -machine q35 \
+  -machine q35,vmport=off \
   -cpu host \
   -smp "$CPUS" \
   -m "$MEM" \
