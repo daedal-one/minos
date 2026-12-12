@@ -133,6 +133,7 @@ nohup qemu-system-x86_64 \
   -drive "file=$OUT/disk.img,if=virtio,format=raw,readonly=on" \
   -netdev "user,id=net0,${NET_FWD}" \
   -device virtio-net-pci,netdev=net0 \
+  -vga none \
   -device "${GPU_DEV},xres=${XRES},yres=${YRES}" \
   ${DISPLAY_ARGS} \
   -device qemu-xhci \
@@ -146,7 +147,8 @@ nohup qemu-system-x86_64 \
   -device hda-output,audiodev=snd0 \
   -spice "addr=127.0.0.1,port=${SPICE_PORT},disable-ticketing=on" \
   -vnc "127.0.0.1:${VNC_DISP},password=on" \
-  -serial "file:/tmp/minos-remote-vm.log" \
+  -chardev "socket,id=ser0,path=/tmp/minos-remote-vm.serial,server=on,wait=off,logfile=/tmp/minos-remote-vm.log" \
+  -serial "chardev:ser0" \
   -monitor "unix:/tmp/minos-remote-vm.mon,server,nowait" \
   </dev/null >/tmp/minos-remote-vm.stderr 2>&1 &
 
