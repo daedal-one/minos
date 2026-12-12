@@ -21,14 +21,19 @@ let
     '';
 
   # COSMIC's system-wide shortcut actions with the Launcher action (Super) pointed at the
-  # MinOS HUD instead of cosmic-launcher. A user override in ~/.config/cosmic still wins.
+  # MinOS HUD instead of cosmic-launcher, plus an Alt+Space fallback for remote VNC/Screen
+  # Sharing sessions where macOS intercepts Cmd/Super. User overrides in ~/.config/cosmic win.
   shortcutsDir = "share/cosmic/com.system76.CosmicSettings.Shortcuts/v1";
   minosSystemActions = pkgs.runCommand "minos-cosmic-system-actions" { } ''
     src=${pkgs.cosmic-settings-daemon}/${shortcutsDir}/system_actions
+    defaults_src=${pkgs.cosmic-comp}/${shortcutsDir}/defaults
     mkdir -p $out/${shortcutsDir}
     grep -q 'Launcher: "cosmic-launcher"' $src
     sed 's|Launcher: "cosmic-launcher"|Launcher: "${self.packages.${system}.minos-launcher}/bin/minos-launcher"|' \
       $src > $out/${shortcutsDir}/system_actions
+    grep -q '(modifiers: \[Super\]): System(Launcher),' $defaults_src
+    sed 's|(modifiers: \[Super\]): System(Launcher),|(modifiers: [Super]): System(Launcher),\n    (modifiers: [Alt], key: "space"): System(Launcher),|' \
+      $defaults_src > $out/${shortcutsDir}/defaults
   '';
 
   # Pure-Rust libcosmic desktop entries — zero Python, GTK, or Qt dependencies
