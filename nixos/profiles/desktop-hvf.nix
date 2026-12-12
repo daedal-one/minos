@@ -81,6 +81,7 @@ in
     capSysAdmin = true;
     openFirewall = true;
     settings = {
+      encoder = "software";
       origin_web_ui_allowed = "wan";
       csrf_allowed_origins = "https://100.94.63.54:47990,https://localhost:47990,https://127.0.0.1:47990";
     };
