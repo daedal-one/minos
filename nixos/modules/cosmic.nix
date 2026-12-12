@@ -64,23 +64,124 @@ let
     };
   };
 
-  # Tier B HUD seam: inject the zero-dep libcosmic menu exporter into interactive COSMIC
-  # GUI apps without rebuilding cosmic-comp/cosmic-panel/cosmic-greeter or breaking cargoHash.
-  withLibcosmicHud =
-    pkg:
-    pkg.overrideAttrs (old: {
+  # Tier B HUD seam + shared Cargo target dir: build all 4 interactive COSMIC GUI apps
+  # (cosmic-files, cosmic-edit, cosmic-term, cosmic-player) in a single derivation with a
+  # shared CARGO_TARGET_DIR so libcosmic/iced/wgpu/naga/zbus/image compile ONCE instead of 4x,
+  # while also stripping unused X11 features (MinOS is Wayland-only).
+  cosmicHudBundle =
+    let
+      apps = [
+        {
+          name = "cosmic-files";
+          pkg = pkgs.cosmic-files;
+          packages = "cosmic-files cosmic-files-thumbnailer cosmic-files-applet";
+        }
+        {
+          name = "cosmic-edit";
+          pkg = pkgs.cosmic-edit;
+          packages = "";
+        }
+        {
+          name = "cosmic-term";
+          pkg = pkgs.cosmic-term;
+          packages = "";
+        }
+        {
+          name = "cosmic-player";
+          pkg = pkgs.cosmic-player;
+          packages = "";
+        }
+      ];
+      targetTriple = pkgs.stdenv.hostPlatform.rust.rustcTargetSpec;
+    in
+    pkgs.stdenv.mkDerivation {
+      pname = "minos-cosmic-hud-bundle";
+      version = pkgs.cosmic-files.version;
+      dontUnpack = true;
+      dontConfigure = true;
+      dontUseJustBuild = true;
+      dontUseJustInstall = true;
+      dontUseJustCheck = true;
       doCheck = false;
-      nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ];
+
+      nativeBuildInputs = with pkgs; [
+        rustc
+        cargo
+        just
+        pkg-config
+        python3
+        rustPlatform.bindgenHook
+        libcosmicAppHook
+      ];
+
+      buildInputs = lib.concatMap (a: a.pkg.buildInputs or [ ]) apps;
+
       env =
-        (old.env or { })
+        {
+          CARGO_NET_OFFLINE = "true";
+          CARGO_BUILD_TARGET = targetTriple;
+        }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
           CARGO_PROFILE_RELEASE_LTO = "false";
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "8";
         };
-      preBuild = ''
-        python3 ${../patches/apply-libcosmic-hud.py} "$NIX_BUILD_TOP" ${../patches/libcosmic_hud_bridge.rs}
-      '' + (old.preBuild or "");
-    });
+
+      buildPhase = ''
+        runHook preBuild
+        mkdir -p "$NIX_BUILD_TOP/shared-target" "$out"
+        export CARGO_TARGET_DIR="$NIX_BUILD_TOP/shared-target"
+
+        build_cosmic_app() {
+          local name="$1" src="$2" vendor="$3" extra_pkgs="$4"
+          local app_dir="$NIX_BUILD_TOP/work/$name"
+          local vendor_dir="$NIX_BUILD_TOP/vendors/$name"
+          echo "=== Building $name (shared CARGO_TARGET_DIR) ==="
+          mkdir -p "$app_dir" "$vendor_dir"
+          cp -a "$src/." "$app_dir/"
+          chmod -R u+w "$app_dir"
+
+          cp -a "$vendor/.cargo" "$vendor_dir/.cargo"
+          chmod -R u+w "$vendor_dir/.cargo"
+          for entry in "$vendor"/*; do
+            local base
+            base=$(basename "$entry")
+            if ls "$entry"/libcosmic* >/dev/null 2>&1; then
+              cp -a "$entry" "$vendor_dir/$base"
+              chmod -R u+w "$vendor_dir/$base"
+            else
+              ln -s "$entry" "$vendor_dir/$base"
+            fi
+          done
+
+          python3 ${../patches/apply-libcosmic-hud.py} "$vendor_dir" ${../patches/libcosmic_hud_bridge.rs}
+          mkdir -p "$app_dir/.cargo"
+          sed "s|@vendor@|$vendor_dir|g" "$vendor_dir/.cargo/config.toml" > "$app_dir/.cargo/config.toml"
+
+          pushd "$app_dir" >/dev/null
+          if [ -n "$extra_pkgs" ]; then
+            for p in $extra_pkgs; do
+              cargo build -j "$NIX_BUILD_CORES" --target "$CARGO_BUILD_TARGET" --offline --profile release --package "$p"
+            done
+          else
+            cargo build -j "$NIX_BUILD_CORES" --target "$CARGO_BUILD_TARGET" --offline --profile release
+          fi
+          just --set prefix "$out" --set cargo-target-dir "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET" install
+          popd >/dev/null
+        }
+
+        ${lib.concatMapStringsSep "\n" (a: ''
+          build_cosmic_app "${a.name}" "${a.pkg.src}" "${a.pkg.cargoDeps}" "${a.packages}"
+        '') apps}
+
+        runHook postBuild
+      '';
+
+      installPhase = ''
+        runHook preInstall
+        # Binaries, desktop entries, and icons were installed per-app via `just install` above.
+        runHook postInstall
+      '';
+    };
 in
 {
   options.minos.cosmic = {
@@ -208,10 +309,7 @@ in
         uxpAppletDesktop
       ]
       ++ lib.optionals cfg.hudBridge [
-        (withLibcosmicHud pkgs.cosmic-files)
-        (withLibcosmicHud pkgs.cosmic-edit)
-        (withLibcosmicHud pkgs.cosmic-term)
-        (withLibcosmicHud pkgs.cosmic-player)
+        cosmicHudBundle
       ]
       ++ lib.optionals cfg.replaceLauncher [
         self.packages.${system}.minos-launcher

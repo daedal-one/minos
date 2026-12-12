@@ -3,8 +3,7 @@
 let
   cfg = config.minos.craftApps;
 
-  # Libraries egui/wgpu/winit dlopen at runtime (Vulkan via virtio-gpu/Mesa, GL fallback,
-  # Wayland first with X11 fallback).
+  # Libraries egui/wgpu/winit dlopen at runtime (Wayland-only; MinOS disables Xwayland).
   runtimeLibs = with pkgs; [
     wayland
     libxkbcommon
@@ -12,10 +11,6 @@ let
     libGL
     fontconfig
     freetype
-    xorg.libX11
-    xorg.libXcursor
-    xorg.libXi
-    xorg.libXrandr
   ];
 
   # Interface translations embedded at build time (`CRAFT_I18N_DIR`), pinned per app by the

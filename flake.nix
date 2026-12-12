@@ -225,7 +225,132 @@
             }
           ];
           default = self.packages.${system}.uxp-mcp-bridge;
-        });
+        }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            pkgsAarch64 = nixpkgs.legacyPackages.aarch64-linux;
+            crossRust = import ./nixos/lib/cross-rust.nix {
+              pkgsBuild = pkgs;
+              pkgsHost = pkgsAarch64;
+            };
+          in
+          {
+            # Native x86_64 rustc + cached aarch64 rust-std + cached aarch64 GCC linker
+            # (zero LLVM/rustc rebuilds, zero QEMU during Rust compilation).
+            cross-rust-toolchain = crossRust.crossRustc;
+
+            # Native x86_64 -> aarch64 cross-compiled COSMIC HUD bundle (shared target dir, Wayland-only).
+            cosmic-hud-bundle-aarch64-cross =
+              let
+                apps = [
+                  {
+                    name = "cosmic-files";
+                    pkg = pkgsAarch64.cosmic-files;
+                    packages = "cosmic-files cosmic-files-thumbnailer cosmic-files-applet";
+                  }
+                  {
+                    name = "cosmic-edit";
+                    pkg = pkgsAarch64.cosmic-edit;
+                    packages = "";
+                  }
+                  {
+                    name = "cosmic-term";
+                    pkg = pkgsAarch64.cosmic-term;
+                    packages = "";
+                  }
+                  {
+                    name = "cosmic-player";
+                    pkg = pkgsAarch64.cosmic-player;
+                    packages = "";
+                  }
+                ];
+                targetBuildInputs = nixpkgs.lib.concatMap (a: a.pkg.buildInputs or [ ]) apps;
+              in
+              pkgs.stdenv.mkDerivation {
+                pname = "minos-cosmic-hud-bundle-aarch64-cross";
+                version = pkgsAarch64.cosmic-files.version;
+                dontUnpack = true;
+                dontConfigure = true;
+                dontUseJustBuild = true;
+                dontUseJustInstall = true;
+                dontUseJustCheck = true;
+                doCheck = false;
+
+                nativeBuildInputs = [
+                  crossRust.crossRustc
+                  crossRust.cargo
+                  crossRust.crossCc
+                  pkgs.just
+                  pkgs.pkg-config
+                  pkgs.python3
+                  pkgs.rustPlatform.bindgenHook
+                  pkgs.makeWrapper
+                ];
+
+                env = crossRust.crossEnv // {
+                  CARGO_NET_OFFLINE = "true";
+                  PKG_CONFIG_PATH = crossRust.mkTargetPkgConfigPath targetBuildInputs;
+                  # Ensure bindgen sees aarch64 headers when generating C bindings.
+                  BINDGEN_EXTRA_CLANG_ARGS = "--target=${crossRust.targetTriple} --sysroot=${pkgsAarch64.glibc.dev}";
+                };
+
+                buildPhase = ''
+                  runHook preBuild
+                  mkdir -p "$NIX_BUILD_TOP/shared-target" "$out"
+                  export CARGO_TARGET_DIR="$NIX_BUILD_TOP/shared-target"
+
+                  build_cosmic_app() {
+                    local name="$1" src="$2" vendor="$3" extra_pkgs="$4"
+                    local app_dir="$NIX_BUILD_TOP/work/$name"
+                    local vendor_dir="$NIX_BUILD_TOP/vendors/$name"
+                    echo "=== Cross-building $name -> ${crossRust.targetTriple} (shared CARGO_TARGET_DIR) ==="
+                    mkdir -p "$app_dir" "$vendor_dir"
+                    cp -a "$src/." "$app_dir/"
+                    chmod -R u+w "$app_dir"
+
+                    cp -a "$vendor/.cargo" "$vendor_dir/.cargo"
+                    chmod -R u+w "$vendor_dir/.cargo"
+                    for entry in "$vendor"/*; do
+                      local base
+                      base=$(basename "$entry")
+                      if ls "$entry"/libcosmic* >/dev/null 2>&1; then
+                        cp -a "$entry" "$vendor_dir/$base"
+                        chmod -R u+w "$vendor_dir/$base"
+                      else
+                        ln -s "$entry" "$vendor_dir/$base"
+                      fi
+                    done
+
+                    python3 ${./nixos/patches/apply-libcosmic-hud.py} "$vendor_dir" ${./nixos/patches/libcosmic_hud_bridge.rs}
+                    mkdir -p "$app_dir/.cargo"
+                    sed "s|@vendor@|$vendor_dir|g" "$vendor_dir/.cargo/config.toml" > "$app_dir/.cargo/config.toml"
+
+                    pushd "$app_dir" >/dev/null
+                    if [ -n "$extra_pkgs" ]; then
+                      for p in $extra_pkgs; do
+                        cargo build -j "$NIX_BUILD_CORES" --target "$CARGO_BUILD_TARGET" --offline --profile release --package "$p"
+                      done
+                    else
+                      cargo build -j "$NIX_BUILD_CORES" --target "$CARGO_BUILD_TARGET" --offline --profile release
+                    fi
+                    just --set prefix "$out" --set cargo-target-dir "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET" install
+                    popd >/dev/null
+                  }
+
+                  ${nixpkgs.lib.concatMapStringsSep "\n" (a: ''
+                    build_cosmic_app "${a.name}" "${a.pkg.src}" "${a.pkg.cargoDeps}" "${a.packages}"
+                  '') apps}
+
+                  runHook postBuild
+                '';
+
+                installPhase = ''
+                  runHook preInstall
+                  runHook postInstall
+                '';
+              };
+          }
+        ));
 
       checks = forAllSystems (pkgs: {
         minos-boot = import ./nixos/tests/minos-boot.nix {

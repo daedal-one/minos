@@ -27,6 +27,13 @@ def patch_once(path: pathlib.Path, old: str, new: str, marker: str) -> None:
 
 
 def patch_libcosmic(libcosmic_dir: pathlib.Path, bridge_rs: pathlib.Path) -> None:
+    # 0. Cargo.toml: strip X11 from default features (MinOS is Wayland-only)
+    cargo_toml = libcosmic_dir / "Cargo.toml"
+    ct_text = cargo_toml.read_text()
+    if '\n    "x11",\n' in ct_text:
+        cargo_toml.write_text(ct_text.replace('\n    "x11",\n', "\n", 1))
+        print(f"libcosmic-hud: stripped default x11 feature in {cargo_toml}")
+
     src = libcosmic_dir / "src"
     shutil.copyfile(bridge_rs, src / "hud_bridge.rs")
 
