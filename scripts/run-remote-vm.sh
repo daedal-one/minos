@@ -9,6 +9,8 @@
 #   ./scripts/run-remote-vm.sh --status   # show remote VM status & tail serial log
 set -euo pipefail
 
+MINOS_REPO="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+VM_DIR="${MINOS_VM_DIR:-$MINOS_REPO/.vm}"
 REMOTE_HOST="${MINOS_REMOTE_HOST:-carlo@dsh-dev}"
 REMOTE_OUT="${MINOS_REMOTE_OUT:-/home/carlo/minos-out-x86_64}"
 LOCAL_VNC_PORT="${MINOS_VNC_PORT:-5901}"
@@ -18,6 +20,7 @@ LOCAL_SPICE_PORT="${MINOS_SPICE_PORT:-5930}"
 REMOTE_SPICE_PORT="${MINOS_REMOTE_SPICE_PORT:-5930}"
 VNC_PASSWORD="${MINOS_VNC_PASSWORD:-minos}"
 CLIENT="${MINOS_REMOTE_CLIENT:-auto}" # auto | spice | vnc | none
+CLIPBOARD="${MINOS_CLIPBOARD:-1}"
 XRES="${MINOS_XRES:-1920}"
 YRES="${MINOS_YRES:-1200}"
 CPUS="${MINOS_VM_CPUS:-6}"
@@ -79,8 +82,37 @@ if [ "$ACTION" = "restart" ]; then
   stop_remote_vm
 fi
 
+# UXP clipboard bridge (ipc/clip/current): run the local macOS uxp-clipd host peer on
+# 127.0.0.1:7390, sync its session token to dsh-dev for QEMU fw_cfg, and reverse-forward
+# dsh-dev:127.0.0.1:7390 -> macOS:127.0.0.1:7390 so guest 10.0.2.2:7390 reaches macOS.
+CLIPD_PID=""
+CLIP_TUNNEL_ARGS=()
+REMOTE_CLIP_TOKEN=""
+if [ "$CLIPBOARD" = "1" ]; then
+  mkdir -p "$VM_DIR"
+  CLIPD="${UXP_CLIPD:-$VM_DIR/tools/bin/uxp-clipd}"
+  if [ ! -x "$CLIPD" ]; then
+    echo "Building the macOS uxp-clipd host peer..."
+    cargo install --quiet --locked --path "$MINOS_REPO/crates/uxp-clipd" --root "$VM_DIR/tools"
+  fi
+  TOKEN_FILE="$("$CLIPD" token)"
+  if nc -z 127.0.0.1 7390 2>/dev/null; then
+    echo "uxp-clipd host peer already listening on 127.0.0.1:7390; reusing it."
+  else
+    mkdir -p "$VM_DIR/uxp"
+    "$CLIPD" host --uxp-root "$VM_DIR/uxp" 2>>"$VM_DIR/uxp-clipd.log" &
+    CLIPD_PID=$!
+    echo "uxp-clipd host peer started (pid $CLIPD_PID, log $VM_DIR/uxp-clipd.log)."
+  fi
+  REMOTE_CLIP_TOKEN="/tmp/minos-remote-vm.clip-token"
+  ssh "$REMOTE_HOST" "umask 077 && cat > '$REMOTE_CLIP_TOKEN'" < "$TOKEN_FILE"
+  CLIP_TUNNEL_ARGS=(-R "127.0.0.1:7390:127.0.0.1:7390")
+fi
+cleanup() { [ -n "$CLIPD_PID" ] && kill "$CLIPD_PID" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
 echo "Ensuring x86_64 KVM MinOS VM is running on $REMOTE_HOST (${CPUS} vCPUs, ${MEM} MiB RAM, ${XRES}x${YRES})..."
-ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$REMOTE_SPICE_PORT" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" <<'EOF'
+ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$REMOTE_SPICE_PORT" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" "$REMOTE_CLIP_TOKEN" <<'EOF'
 set -euo pipefail
 OUT="$1"
 VNC_DISP="$2"
@@ -90,6 +122,7 @@ YRES="$5"
 CPUS="$6"
 MEM="$7"
 VNC_PASS="$8"
+CLIP_TOKEN="$9"
 
 if [ -f /tmp/minos-remote-vm.pid ] && kill -0 "$(cat /tmp/minos-remote-vm.pid)" 2>/dev/null; then
   echo "Reusing running MinOS KVM VM (pid $(cat /tmp/minos-remote-vm.pid))."
@@ -105,6 +138,11 @@ done
 
 CMDLINE="$(cat "$OUT/cmdline") console=ttyS0"
 rm -f /tmp/minos-remote-vm.log /tmp/minos-remote-vm.mon /tmp/minos-remote-vm.serial
+
+CLIP_FW_CFG=()
+if [ -n "$CLIP_TOKEN" ] && [ -f "$CLIP_TOKEN" ]; then
+  CLIP_FW_CFG=(-fw_cfg "name=opt/minos/uxp-clip-token,file=${CLIP_TOKEN}")
+fi
 
 nohup qemu-system-x86_64 \
   -enable-kvm \
@@ -123,6 +161,7 @@ nohup qemu-system-x86_64 \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
+  "${CLIP_FW_CFG[@]}" \
   -device virtio-serial-pci \
   -chardev spicevmc,id=vdagent,name=vdagent \
   -device virtserialport,chardev=vdagent,name=com.redhat.spice.0 \
@@ -174,8 +213,11 @@ echo "Started MinOS KVM VM (pid $VM_PID): SPICE 127.0.0.1:${SPICE_PORT}, VNC 127
 EOF
 
 echo "Opening SSH tunnels:"
-echo "  SPICE: spice://127.0.0.1:${LOCAL_SPICE_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_SPICE_PORT}"
-echo "  VNC:   127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT} (password: ${VNC_PASSWORD})"
+echo "  SPICE:     spice://127.0.0.1:${LOCAL_SPICE_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_SPICE_PORT}"
+echo "  VNC:       127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT} (password: ${VNC_PASSWORD})"
+if [ "$CLIPBOARD" = "1" ]; then
+  echo "  Clipboard: UXP ipc/clip/current (${REMOTE_HOST}:127.0.0.1:7390 -> macOS:127.0.0.1:7390)"
+fi
 echo "MinOS login: minos / minos  (Ctrl-C closes tunnels; VM keeps running. Use --stop to shut it down.)"
 
 launch_client() {
@@ -207,4 +249,5 @@ launch_client &
 exec ssh -N -o ExitOnForwardFailure=yes \
   -L "127.0.0.1:${LOCAL_SPICE_PORT}:127.0.0.1:${REMOTE_SPICE_PORT}" \
   -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:${REMOTE_VNC_PORT}" \
+  "${CLIP_TUNNEL_ARGS[@]}" \
   "$REMOTE_HOST"
