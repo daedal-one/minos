@@ -63,6 +63,24 @@ let
       "NoDisplay" = "true";
     };
   };
+
+  # Tier B HUD seam: inject the zero-dep libcosmic menu exporter into interactive COSMIC
+  # GUI apps without rebuilding cosmic-comp/cosmic-panel/cosmic-greeter or breaking cargoHash.
+  withLibcosmicHud =
+    pkg:
+    pkg.overrideAttrs (old: {
+      doCheck = false;
+      nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ];
+      env =
+        (old.env or { })
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
+          CARGO_PROFILE_RELEASE_LTO = "false";
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "8";
+        };
+      preBuild = ''
+        python3 ${../patches/apply-libcosmic-hud.py} "$NIX_BUILD_TOP" ${../patches/libcosmic_hud_bridge.rs}
+      '' + (old.preBuild or "");
+    });
 in
 {
   options.minos.cosmic = {
@@ -71,6 +89,11 @@ in
       type = lib.types.bool;
       default = true;
       description = "Install pure-Rust libcosmic minos-launcher without patching cosmic-comp.";
+    };
+    hudBridge = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Rebuild cosmic-files, cosmic-edit, cosmic-term, and cosmic-player with the libcosmic MinOS HUD menu bridge.";
     };
     pureRust = lib.mkOption {
       type = lib.types.bool;
@@ -169,12 +192,26 @@ in
       X-GNOME-Autostart-enabled=true
     '';
 
+    environment.cosmic.excludePackages =
+      lib.optionals cfg.hudBridge (with pkgs; [
+        cosmic-files
+        cosmic-edit
+        cosmic-term
+        cosmic-player
+      ]);
+
     environment.systemPackages =
       with pkgs;
       [
         pop-launcher
         self.packages.${system}.cosmic-applet-uxp
         uxpAppletDesktop
+      ]
+      ++ lib.optionals cfg.hudBridge [
+        (withLibcosmicHud pkgs.cosmic-files)
+        (withLibcosmicHud pkgs.cosmic-edit)
+        (withLibcosmicHud pkgs.cosmic-term)
+        (withLibcosmicHud pkgs.cosmic-player)
       ]
       ++ lib.optionals cfg.replaceLauncher [
         self.packages.${system}.minos-launcher
