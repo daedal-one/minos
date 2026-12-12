@@ -111,14 +111,14 @@ NET_FWD="hostfwd=tcp:${TS_IP}:47984-:47984,hostfwd=tcp:${TS_IP}:47989-:47989,hos
 if [ "$TS_IP" != "127.0.0.1" ]; then
   NET_FWD="hostfwd=tcp:127.0.0.1:47990-:47990,${NET_FWD}"
 fi
-if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+if [ "${MINOS_VIRGL:-0}" = "1" ] && [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
   GPU_DEV="virtio-gpu-gl-pci"
   DISPLAY_ARGS="-display egl-headless,rendernode=/dev/dri/renderD128"
   echo "Using hardware virgl GPU (/dev/dri/renderD128) + Sunshine/Moonlight on ${TS_IP}."
 else
   GPU_DEV="virtio-gpu-pci"
   DISPLAY_ARGS=""
-  echo "Warning: /dev/dri/renderD128 not accessible; falling back to software virtio-gpu-pci."
+  echo "Using virtio-gpu-pci (stable) + Sunshine/Moonlight on ${TS_IP}."
 fi
 
 nohup qemu-system-x86_64 \
