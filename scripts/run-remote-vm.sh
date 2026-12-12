@@ -14,7 +14,10 @@ REMOTE_OUT="${MINOS_REMOTE_OUT:-/home/carlo/minos-out-x86_64}"
 LOCAL_VNC_PORT="${MINOS_VNC_PORT:-5901}"
 REMOTE_VNC_DISPLAY="${MINOS_REMOTE_VNC_DISPLAY:-1}"
 REMOTE_VNC_PORT=$((5900 + REMOTE_VNC_DISPLAY))
+LOCAL_SPICE_PORT="${MINOS_SPICE_PORT:-5930}"
+REMOTE_SPICE_PORT="${MINOS_REMOTE_SPICE_PORT:-5930}"
 VNC_PASSWORD="${MINOS_VNC_PASSWORD:-minos}"
+CLIENT="${MINOS_REMOTE_CLIENT:-auto}" # auto | spice | vnc | none
 XRES="${MINOS_XRES:-1920}"
 YRES="${MINOS_YRES:-1200}"
 CPUS="${MINOS_VM_CPUS:-6}"
@@ -77,15 +80,16 @@ if [ "$ACTION" = "restart" ]; then
 fi
 
 echo "Ensuring x86_64 KVM MinOS VM is running on $REMOTE_HOST (${CPUS} vCPUs, ${MEM} MiB RAM, ${XRES}x${YRES})..."
-ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" <<'EOF'
+ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$REMOTE_SPICE_PORT" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" <<'EOF'
 set -euo pipefail
 OUT="$1"
 VNC_DISP="$2"
-XRES="$3"
-YRES="$4"
-CPUS="$5"
-MEM="$6"
-VNC_PASS="$7"
+SPICE_PORT="$3"
+XRES="$4"
+YRES="$5"
+CPUS="$6"
+MEM="$7"
+VNC_PASS="$8"
 
 if [ -f /tmp/minos-remote-vm.pid ] && kill -0 "$(cat /tmp/minos-remote-vm.pid)" 2>/dev/null; then
   echo "Reusing running MinOS KVM VM (pid $(cat /tmp/minos-remote-vm.pid))."
@@ -118,6 +122,13 @@ nohup qemu-system-x86_64 \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
+  -device virtio-serial-pci \
+  -chardev spicevmc,id=vdagent,name=vdagent \
+  -device virtserialport,chardev=vdagent,name=com.redhat.spice.0 \
+  -audiodev spice,id=snd0 \
+  -device ich9-intel-hda \
+  -device hda-output,audiodev=snd0 \
+  -spice "addr=127.0.0.1,port=${SPICE_PORT},disable-ticketing=on" \
   -vnc "127.0.0.1:${VNC_DISP},password=on" \
   -serial "file:/tmp/minos-remote-vm.log" \
   -monitor "unix:/tmp/minos-remote-vm.mon,server,nowait" \
@@ -157,15 +168,41 @@ for _ in range(20):
         time.sleep(0.2)
 PY
 
-echo "Started MinOS KVM VM (pid $VM_PID) on 127.0.0.1:$((5900 + VNC_DISP)) (VNC password: ${VNC_PASS})."
+echo "Started MinOS KVM VM (pid $VM_PID): SPICE 127.0.0.1:${SPICE_PORT}, VNC 127.0.0.1:$((5900 + VNC_DISP)) (password: ${VNC_PASS})."
 EOF
 
-echo "Opening SSH VNC tunnel: 127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT}"
-echo "VNC password: ${VNC_PASSWORD} | MinOS login: minos / minos"
-echo "(Ctrl-C here closes the tunnel; VM keeps running. Use --stop to shut it down.)"
+echo "Opening SSH tunnels:"
+echo "  SPICE: spice://127.0.0.1:${LOCAL_SPICE_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_SPICE_PORT}"
+echo "  VNC:   127.0.0.1:${LOCAL_VNC_PORT} -> ${REMOTE_HOST}:127.0.0.1:${REMOTE_VNC_PORT} (password: ${VNC_PASSWORD})"
+echo "MinOS login: minos / minos  (Ctrl-C closes tunnels; VM keeps running. Use --stop to shut it down.)"
 
-if command -v open >/dev/null 2>&1; then
-  (sleep 1 && open "vnc://:${VNC_PASSWORD}@127.0.0.1:${LOCAL_VNC_PORT}") &
-fi
+launch_client() {
+  sleep 1
+  if [ "$CLIENT" = "none" ]; then
+    return
+  fi
+  if [ "$CLIENT" = "spice" ] || { [ "$CLIENT" = "auto" ] && command -v remote-viewer >/dev/null 2>&1; }; then
+    remote-viewer "spice://127.0.0.1:${LOCAL_SPICE_PORT}" >/dev/null 2>&1 &
+    return
+  fi
+  if command -v vncviewer >/dev/null 2>&1; then
+    vncviewer "127.0.0.1:${LOCAL_VNC_PORT}" >/dev/null 2>&1 &
+    return
+  fi
+  for app in "/Applications/TigerVNC Viewer"*.app; do
+    if [ -d "$app" ]; then
+      open -a "$app" --args "127.0.0.1:${LOCAL_VNC_PORT}" >/dev/null 2>&1 &
+      return
+    fi
+  done
+  if command -v open >/dev/null 2>&1; then
+    open "vnc://:${VNC_PASSWORD}@127.0.0.1:${LOCAL_VNC_PORT}"
+  fi
+}
 
-exec ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:${REMOTE_VNC_PORT}" "$REMOTE_HOST"
+launch_client &
+
+exec ssh -N -o ExitOnForwardFailure=yes \
+  -L "127.0.0.1:${LOCAL_SPICE_PORT}:127.0.0.1:${REMOTE_SPICE_PORT}" \
+  -L "127.0.0.1:${LOCAL_VNC_PORT}:127.0.0.1:${REMOTE_VNC_PORT}" \
+  "$REMOTE_HOST"

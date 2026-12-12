@@ -80,6 +80,10 @@ in
   # QEMU virt has no ACPI/DMI or switchable graphics; system76-power exits with os error 2.
   hardware.system76.power-daemon.enable = lib.mkForce false;
 
+  # SPICE guest agent for auto-resize + clipboard when running under remote KVM SPICE
+  # (harmless no-op when booted locally on Apple Silicon HVF without a SPICE channel).
+  services.spice-vdagentd.enable = true;
+
   # Seed a simulated /uxp fabric tree on boot so cosmic-applet-uxp & uxp-mcp-bridge have live peers.
   # Every parent directory is listed explicitly so systemd-tmpfiles never creates root-owned
   # intermediate dirs under minos-owned /uxp (which triggers "unsafe path transition").
