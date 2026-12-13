@@ -1,0 +1,22 @@
+[package]
+name = "uxp-boot"
+description = "MinOS bare-metal boot verification, atomic OS staging, and verified store mounting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+ciborium = "0.2"
+fips204 = { version = "0.4", default-features = false, features = ["ml-dsa-65"] }
+getrandom = "0.3"
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

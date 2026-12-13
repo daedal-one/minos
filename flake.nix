@@ -25,6 +25,10 @@
       url = "github:storytold/craft-ai-integrations";
       flake = false;
     };
+    uxp = {
+      url = "path:../UXP";
+      flake = false;
+    };
   };
 
   outputs =
@@ -36,6 +40,7 @@
       wordcraft,
       pdfcraft,
       craft-ai-integrations,
+      uxp,
     }:
     let
       systems = [
@@ -133,6 +138,13 @@
           inherit system;
           modules = [ (import ./nixos/profiles/desktop-hvf.nix { inherit self; }) ];
         };
+
+      mkBareMetal =
+        system:
+        nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [ (import ./nixos/profiles/bare-metal.nix { inherit self; }) ];
+        };
     in
     {
       nixosModules = {
@@ -146,11 +158,14 @@
         minos-desktop-aarch64 = mkDesktopVm "aarch64-linux";
         minos-desktop-x86_64 = mkDesktopVm "x86_64-linux";
         minos-hvf-aarch64 = mkDesktopHvf "aarch64-linux";
+        minos-bare-metal-aarch64 = mkBareMetal "aarch64-linux";
+        minos-bare-metal-x86_64 = mkBareMetal "x86_64-linux";
       };
 
       packages = forAllSystems (pkgs:
         let
           system = pkgs.stdenv.hostPlatform.system;
+          uxpPkgs = import ./nixos/lib/uxp-packages.nix { inherit pkgs uxp; };
           boot = (mkDistdBoot system).config;
           desktop = (mkDesktopVm system).config;
           hvf = (mkDesktopHvf system).config;
@@ -170,6 +185,8 @@
           '';
         in
         {
+          inherit (uxpPkgs) uxp-agent uxp-fsd;
+          uxp-boot = mkCrate pkgs "uxp-boot";
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
           uxp-clipd = mkCrate pkgs "uxp-clipd";
           # ArtCraft apps built from the storytold revisions pinned in flake.lock (the HVF

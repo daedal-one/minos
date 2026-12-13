@@ -1,0 +1,265 @@
+//! Boot blessing and garbage collection (`uxp-boot bless`).
+//!
+//! Marks the currently booted generation as blessed, renames its `+tries` UKI
+//! to `minos-gen<N>.efi`, unpins `N-2` (retaining `N` and `N-1`), and prunes old
+//! ESP UKIs and `<state>/persist/gen-<old>` checkpoints.
+
+use crate::release::RollbackWatermark;
+use crate::{BootError, sync_dir};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct BlessOptions {
+    pub state_dir: PathBuf,
+    pub esp_dir: PathBuf,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlessResult {
+    pub blessed_generation: u64,
+    pub blessed_uki: PathBuf,
+    pub unpinned_generations: Vec<u64>,
+    pub pruned_ukis: Vec<PathBuf>,
+    pub pruned_checkpoints: Vec<PathBuf>,
+}
+
+/// Bless `opts.generation`, unpin older generations (`<= N-2`), and prune old UKIs and persist checkpoints.
+pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
+    let mut wm = RollbackWatermark::load_or_init(&opts.state_dir)?;
+    if wm.find_pinned(opts.generation).is_none() {
+        return Err(BootError::NotAdmitted {
+            generation: opts.generation,
+        });
+    }
+
+    let efi_linux_dir = opts.esp_dir.join("EFI/Linux");
+    let blessed_uki = bless_esp_uki(&efi_linux_dir, opts.generation)?;
+
+    wm.blessed_generation = Some(opts.generation);
+    for p in &mut wm.pinned {
+        p.blessed = p.generation == opts.generation;
+    }
+
+    // Retain current generation N and at most one immediate predecessor (N-1),
+    // unpinning N-2 and any older generations.
+    let mut retained = BTreeSet::new();
+    retained.insert(opts.generation);
+    if let Some(prev) = wm
+        .pinned
+        .iter()
+        .filter(|p| p.generation < opts.generation)
+        .map(|p| p.generation)
+        .max()
+    {
+        retained.insert(prev);
+    }
+
+    let mut unpinned_generations = Vec::new();
+    wm.pinned.retain(|p| {
+        if retained.contains(&p.generation) {
+            true
+        } else {
+            unpinned_generations.push(p.generation);
+            false
+        }
+    });
+    wm.save(&opts.state_dir)?;
+
+    let pruned_ukis = prune_old_ukis(&efi_linux_dir, opts.generation, &retained)?;
+    let pruned_checkpoints =
+        prune_old_checkpoints(&opts.state_dir.join("persist"), opts.generation, &retained)?;
+
+    Ok(BlessResult {
+        blessed_generation: opts.generation,
+        blessed_uki,
+        unpinned_generations,
+        pruned_ukis,
+        pruned_checkpoints,
+    })
+}
+
+fn bless_esp_uki(efi_linux_dir: &Path, generation: u64) -> Result<PathBuf, BootError> {
+    let blessed_path = efi_linux_dir.join(format!("minos-gen{generation}.efi"));
+    if !efi_linux_dir.exists() {
+        return Ok(blessed_path);
+    }
+
+    let mut candidate: Option<PathBuf> = None;
+    for entry in fs::read_dir(efi_linux_dir).map_err(|e| BootError::io(efi_linux_dir, e))? {
+        let entry = entry.map_err(|e| BootError::io(efi_linux_dir, e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some((gen_id, has_tries)) = parse_uki_filename(name_str)
+            && gen_id == generation
+            && has_tries
+        {
+            candidate = Some(entry.path());
+            break;
+        }
+    }
+
+    if let Some(cand) = candidate {
+        fs::rename(&cand, &blessed_path).map_err(|e| BootError::io(&blessed_path, e))?;
+        sync_dir(efi_linux_dir)?;
+    }
+
+    Ok(blessed_path)
+}
+
+fn prune_old_ukis(
+    efi_linux_dir: &Path,
+    current_gen: u64,
+    retained: &BTreeSet<u64>,
+) -> Result<Vec<PathBuf>, BootError> {
+    let mut pruned = Vec::new();
+    if !efi_linux_dir.exists() {
+        return Ok(pruned);
+    }
+
+    for entry in fs::read_dir(efi_linux_dir).map_err(|e| BootError::io(efi_linux_dir, e))? {
+        let entry = entry.map_err(|e| BootError::io(efi_linux_dir, e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((gen_id, _)) = parse_uki_filename(name_str) else {
+            // Never remove minos-rescue.efi or unrelated EFI files.
+            continue;
+        };
+        if gen_id < current_gen && !retained.contains(&gen_id) {
+            let path = entry.path();
+            fs::remove_file(&path).map_err(|e| BootError::io(&path, e))?;
+            pruned.push(path);
+        }
+    }
+    if !pruned.is_empty() {
+        sync_dir(efi_linux_dir)?;
+    }
+    Ok(pruned)
+}
+
+fn prune_old_checkpoints(
+    persist_dir: &Path,
+    current_gen: u64,
+    retained: &BTreeSet<u64>,
+) -> Result<Vec<PathBuf>, BootError> {
+    let mut pruned = Vec::new();
+    if !persist_dir.exists() {
+        return Ok(pruned);
+    }
+
+    for entry in fs::read_dir(persist_dir).map_err(|e| BootError::io(persist_dir, e))? {
+        let entry = entry.map_err(|e| BootError::io(persist_dir, e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(gen_id) = name_str.strip_prefix("gen-").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if gen_id < current_gen && !retained.contains(&gen_id) {
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(&path).map_err(|e| BootError::io(&path, e))?;
+                pruned.push(path);
+            }
+        }
+    }
+    if !pruned.is_empty() {
+        sync_dir(persist_dir)?;
+    }
+    Ok(pruned)
+}
+
+/// Parse `minos-gen<N>.efi` -> `Some((N, false))` or `minos-gen<N>+<tries>.efi` -> `Some((N, true))`.
+pub fn parse_uki_filename(name: &str) -> Option<(u64, bool)> {
+    let rest = name.strip_prefix("minos-gen")?.strip_suffix(".efi")?;
+    if let Some((gen_str, _tries)) = rest.split_once('+') {
+        let gen_id = gen_str.parse::<u64>().ok()?;
+        Some((gen_id, true))
+    } else {
+        let gen_id = rest.parse::<u64>().ok()?;
+        Some((gen_id, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atomic_write_bytes;
+    use crate::release::{ReleaseStatement, public_key_from_seed, sign_release};
+    use tempfile::TempDir;
+
+    fn digest(tag: u8) -> [u8; 32] {
+        *blake3::hash(&[tag; 10]).as_bytes()
+    }
+
+    #[test]
+    fn bless_marks_current_unpins_n_minus_2_and_prunes_old_artifacts() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let esp = tmp.path().join("esp");
+        let seed = [0x61; 32];
+        let pk = public_key_from_seed(&seed);
+
+        let mut wm = RollbackWatermark::default();
+        for g in [41u64, 42, 43] {
+            let rel = sign_release(
+                ReleaseStatement {
+                    generation: g,
+                    root_cid: digest(g as u8),
+                    uki_hash: digest((g + 100) as u8),
+                    timestamp: 1000 + g,
+                },
+                &seed,
+            )
+            .unwrap();
+            wm.admit_remote_release(&rel, &[pk], 1000 + g).unwrap();
+        }
+        wm.blessed_generation = Some(42);
+        wm.pinned[1].blessed = true;
+        wm.save(&state).unwrap();
+
+        let efi_linux = esp.join("EFI/Linux");
+        atomic_write_bytes(&efi_linux.join("minos-gen41.efi"), b"uki41").unwrap();
+        atomic_write_bytes(&efi_linux.join("minos-gen42.efi"), b"uki42").unwrap();
+        atomic_write_bytes(&efi_linux.join("minos-gen43+2-1.efi"), b"uki43").unwrap();
+        atomic_write_bytes(&efi_linux.join("minos-rescue.efi"), b"rescue").unwrap();
+
+        atomic_write_bytes(&state.join("persist/gen-41/marker"), b"41").unwrap();
+        atomic_write_bytes(&state.join("persist/gen-42/marker"), b"42").unwrap();
+        atomic_write_bytes(&state.join("persist/current/marker"), b"43").unwrap();
+
+        let res = bless_generation(&BlessOptions {
+            state_dir: state.clone(),
+            esp_dir: esp.clone(),
+            generation: 43,
+        })
+        .unwrap();
+
+        assert_eq!(res.blessed_generation, 43);
+        assert_eq!(res.blessed_uki, efi_linux.join("minos-gen43.efi"));
+        assert!(res.blessed_uki.exists());
+        assert!(!efi_linux.join("minos-gen43+2-1.efi").exists());
+        assert_eq!(res.unpinned_generations, vec![41]);
+        assert_eq!(res.pruned_ukis, vec![efi_linux.join("minos-gen41.efi")]);
+        assert_eq!(res.pruned_checkpoints, vec![state.join("persist/gen-41")]);
+
+        // 42, 43, rescue, and current remain intact
+        assert!(efi_linux.join("minos-gen42.efi").exists());
+        assert!(efi_linux.join("minos-rescue.efi").exists());
+        assert!(state.join("persist/gen-42/marker").exists());
+        assert!(state.join("persist/current/marker").exists());
+
+        let wm_after = RollbackWatermark::load_or_init(&state).unwrap();
+        assert_eq!(wm_after.blessed_generation, Some(43));
+        assert!(wm_after.find_pinned(41).is_none());
+        assert!(wm_after.find_pinned(42).is_some());
+        assert!(wm_after.find_pinned(43).unwrap().blessed);
+    }
+}

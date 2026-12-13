@@ -5935,6 +5935,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "uxp-boot"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "ciborium",
+ "fips204",
+ "getrandom 0.3.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "uxp-clipd"
 version = "0.1.0"
 dependencies = [

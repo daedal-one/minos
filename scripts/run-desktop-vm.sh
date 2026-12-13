@@ -38,10 +38,11 @@ cmdline=$(cat "$vm_dir/cmdline")
 
 # UXP clipboard bridge (ipc/clip/current): QEMU -display cocoa has no SPICE clipboard, so a
 # tiny host peer serves the macOS pasteboard on 127.0.0.1:7390 (the guest's 10.0.2.2) and the
-# shared session token reaches the guest through QEMU fw_cfg. Disable with MINOS_CLIPBOARD=0.
+# shared session token reaches the guest through QEMU fw_cfg. Legacy fallback now that uxp-agent
+# handles ipc/clip/current; enable with MINOS_CLIPBOARD=1.
 clip_args=""
 clipd_pid=""
-if [ "${MINOS_CLIPBOARD:-1}" = "1" ]; then
+if [ "${MINOS_CLIPBOARD:-0}" = "1" ]; then
     clipd=${UXP_CLIPD:-"$vm_dir/tools/bin/uxp-clipd"}
     if [ ! -x "$clipd" ]; then
         echo "Building the macOS uxp-clipd host peer..."
@@ -77,7 +78,7 @@ qemu-system-aarch64 \
     -initrd "$vm_dir/initrd" \
     -append "$cmdline" \
     -drive "file=$vm_dir/disk.img,if=virtio,format=raw,readonly=on" \
-    -netdev user,id=net0 \
+    -netdev "user,id=net0,hostfwd=udp:127.0.0.1:${MINOS_UXP_HOST_PORT:-7444}-:7443" \
     -device virtio-net-pci,netdev=net0 \
     -device "virtio-gpu-pci,xres=${xres},yres=${yres}" \
     -device qemu-xhci \
