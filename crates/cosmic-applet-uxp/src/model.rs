@@ -47,6 +47,14 @@ pub struct GuestInvitation {
     pub expires_at_unix: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEnrolNotice {
+    pub id: String,
+    pub device_name: String,
+    pub device_id: String,
+    pub sas: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppletModel {
     pub ai_master_enabled: bool,
@@ -54,6 +62,8 @@ pub struct AppletModel {
     pub peers: Vec<FabricPeerInfo>,
     pub default_compute_peer: String,
     pub guest_invitations: Vec<GuestInvitation>,
+    #[serde(default)]
+    pub pending_enrols: Vec<PendingEnrolNotice>,
     pub current_os_generation: Option<u64>,
     pub pending_os_generation: Option<u64>,
     guest_seq: u64,
@@ -83,12 +93,17 @@ impl AppletModel {
             FabricHealth::Degraded { peers } => format!("◐ {peers}"),
             FabricHealth::Offline => "○".into(),
         };
-        let label = if !self.ai_master_enabled {
+        let base = if !self.ai_master_enabled {
             format!("{peer_part} · AI off")
         } else if active_lease_count > 0 {
             format!("{peer_part} · ⚡{active_lease_count}")
         } else {
             peer_part
+        };
+        let label = if !self.pending_enrols.is_empty() {
+            format!("{base} · 🔐{}", self.pending_enrols.len())
+        } else {
+            base
         };
 
         PillSummary {
@@ -110,6 +125,59 @@ impl AppletModel {
         self.active_leases = status.active_leases;
         self.refresh_peers(uxp_root);
         self.refresh_os_generations(uxp_root);
+        self.refresh_pending_enrols_default();
+        Ok(())
+    }
+
+    /// Poll `uxp-agent`'s local Unix socket for any pending SAS enrolment approvals.
+    #[cfg(unix)]
+    pub fn refresh_pending_enrols_default(&mut self) {
+        let sock = std::env::var("UXP_AGENT_SOCKET")
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("uxp-agent.sock")))
+            .unwrap_or_else(|_| PathBuf::from("/tmp/uxp-agent.sock"));
+        self.refresh_pending_enrols(&sock);
+    }
+
+    #[cfg(not(unix))]
+    pub fn refresh_pending_enrols_default(&mut self) {}
+
+    #[cfg(unix)]
+    pub fn refresh_pending_enrols(&mut self, socket_path: &Path) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+            return;
+        };
+        if stream.write_all(b"{\"cmd\":\"pending_enrols\"}\n").is_err() {
+            return;
+        }
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).is_ok() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if let Some(arr) = v.get("result").and_then(|r| r.get("pending")) {
+                    if let Ok(list) = serde_json::from_value::<Vec<PendingEnrolNotice>>(arr.clone()) {
+                        self.pending_enrols = list;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Approve or reject a pending enrolment via `uxp-agent`'s Unix socket after verifying SAS.
+    #[cfg(unix)]
+    pub fn decide_enrol(&mut self, socket_path: &Path, id: &str, approve: bool) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(socket_path)?;
+        let cmd = if approve { "approve_enrol" } else { "reject_enrol" };
+        let mut line = serde_json::to_string(&serde_json::json!({ "cmd": cmd, "id": id }))
+            .map_err(std::io::Error::other)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply)?;
+        self.pending_enrols.retain(|p| p.id != id);
         Ok(())
     }
 

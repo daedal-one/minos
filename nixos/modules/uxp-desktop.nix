@@ -11,7 +11,26 @@ in
     mountPoint = lib.mkOption {
       type = lib.types.str;
       default = "/uxp";
-      description = "POSIX mountpoint for uxp-fs.";
+      description = "POSIX mountpoint for uxp-fsd.";
+    };
+
+    fabric = {
+      enable = lib.mkEnableOption "uxp-agent and live /uxp FUSE mount (uxp-fsd)";
+      listenPort = lib.mkOption {
+        type = lib.types.port;
+        default = 7443;
+        description = "UDP port for UXP QUIC transport (uxp/1, uxp-lite/1).";
+      };
+      agentPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "Package providing bin/uxp-agent (from UXP/uxp-fabric-node).";
+      };
+      fsdPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "Package providing bin/uxp-fsd built with --features fuse (from UXP/uxp-desktop).";
+      };
     };
 
     clipboard = {
@@ -126,6 +145,42 @@ in
         serviceConfig = {
           ExecStart = "${clipd}/bin/uxp-clipd guest --connect ${cfg.clipboard.hostAddress} --token-file /run/minos/uxp-clip-token --uxp-root ${cfg.mountPoint}";
           Restart = "always";
+          RestartSec = 3;
+        };
+      };
+    })
+
+    (lib.mkIf cfg.fabric.enable {
+      networking.firewall.allowedUDPPorts = [ cfg.fabric.listenPort ];
+      programs.fuse.userAllowOther = true;
+      systemd.tmpfiles.rules = [
+        "d ${cfg.mountPoint} 0755 root users -"
+      ];
+
+      environment.systemPackages =
+        lib.optional (cfg.fabric.agentPackage != null) cfg.fabric.agentPackage
+        ++ lib.optional (cfg.fabric.fsdPackage != null) cfg.fabric.fsdPackage;
+
+      systemd.user.services.uxp-agent = lib.mkIf (cfg.fabric.agentPackage != null) {
+        description = "UXP fabric node daemon";
+        wantedBy = [ "default.target" "graphical-session-pre.target" ];
+        before = [ "uxp-fsd.service" "uxp-mcp-bridge.service" ];
+        path = [ pkgs.wl-clipboard ];
+        serviceConfig = {
+          ExecStart = "${cfg.fabric.agentPackage}/bin/uxp-agent run --listen 0.0.0.0:${toString cfg.fabric.listenPort} --socket %t/uxp-agent.sock";
+          Restart = "always";
+          RestartSec = 2;
+        };
+      };
+
+      systemd.user.services.uxp-fsd = lib.mkIf (cfg.fabric.fsdPackage != null) {
+        description = "UXP FUSE namespace daemon mounting /uxp from uxp-agent";
+        wantedBy = [ "graphical-session.target" ];
+        after = [ "uxp-agent.service" ];
+        requires = [ "uxp-agent.service" ];
+        serviceConfig = {
+          ExecStart = "${cfg.fabric.fsdPackage}/bin/uxp-fsd --mount ${cfg.mountPoint} --socket %t/uxp-agent.sock";
+          Restart = "on-failure";
           RestartSec = 3;
         };
       };
