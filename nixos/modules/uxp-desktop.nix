@@ -99,6 +99,7 @@ in
         wantedBy = [ "graphical-session.target" ];
         partOf = [ "graphical-session.target" ];
         after = [ "minos-hud-tokens.service" ];
+        unitConfig.ConditionUser = "!@system";
         serviceConfig = {
           ExecStart = "${self.packages.${system}.uxp-mcp-bridge}/bin/uxp-mcp-bridge --daemon";
           Restart = "on-failure";
@@ -140,7 +141,10 @@ in
         wantedBy = [ "graphical-session.target" ];
         partOf = [ "graphical-session.target" ];
         after = [ "graphical-session.target" ];
-        unitConfig.ConditionPathExists = "/run/minos/uxp-clip-token";
+        unitConfig = {
+          ConditionPathExists = "/run/minos/uxp-clip-token";
+          ConditionUser = "!@system";
+        };
         path = [ pkgs.wl-clipboard ];
         serviceConfig = {
           ExecStart = "${clipd}/bin/uxp-clipd guest --connect ${cfg.clipboard.hostAddress} --token-file /run/minos/uxp-clip-token --uxp-root ${cfg.mountPoint}";
@@ -183,6 +187,10 @@ in
         description = "UXP fabric node daemon";
         wantedBy = [ "default.target" ];
         before = [ "uxp-fsd.service" "uxp-mcp-bridge.service" ];
+        unitConfig = {
+          ConditionUser = "!@system";
+          StartLimitIntervalSec = 0;
+        };
         path = [ pkgs.wl-clipboard ];
         serviceConfig = {
           Environment = "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers";
@@ -197,6 +205,7 @@ in
         wantedBy = [ "graphical-session.target" ];
         after = [ "uxp-agent.service" ];
         requires = [ "uxp-agent.service" ];
+        unitConfig.ConditionUser = "!@system";
         serviceConfig = {
           ExecStart = "${cfg.fabric.fsdPackage}/bin/uxp-fsd --mount ${cfg.mountPoint} --socket %t/uxp-agent.sock";
           Restart = "on-failure";
