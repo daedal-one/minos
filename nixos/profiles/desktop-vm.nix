@@ -39,6 +39,12 @@ in
   };
   security.sudo.wheelNeedsPassword = false;
 
+  # Never auto-suspend inside a QEMU VM (ACPI sleep blanks virtio-gpu scanout over VNC/SPICE).
+  systemd.targets.sleep.enable = false;
+  systemd.targets.suspend.enable = false;
+  systemd.targets.hibernate.enable = false;
+  systemd.targets.hybrid-sleep.enable = false;
+
   # Live /uxp is mounted by uxp-fsd at login.
   systemd.tmpfiles.rules = [
     "d /uxp 0755 minos users -"

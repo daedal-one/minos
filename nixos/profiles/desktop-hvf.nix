@@ -85,6 +85,12 @@ in
   # QEMU virt has no ACPI/DMI or switchable graphics; system76-power exits with os error 2.
   hardware.system76.power-daemon.enable = lib.mkForce false;
 
+  # Never auto-suspend inside a QEMU VM (ACPI sleep blanks virtio-gpu scanout over VNC/SPICE).
+  systemd.targets.sleep.enable = false;
+  systemd.targets.suspend.enable = false;
+  systemd.targets.hibernate.enable = false;
+  systemd.targets.hybrid-sleep.enable = false;
+
   # SPICE guest agent for auto-resize + clipboard when running under remote KVM SPICE
   # (harmless no-op when booted locally on Apple Silicon HVF without a SPICE channel).
   services.spice-vdagentd.enable = true;

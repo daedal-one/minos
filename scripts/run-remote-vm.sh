@@ -126,6 +126,38 @@ CLIP_TOKEN="$9"
 
 if [ -f /tmp/minos-remote-vm.pid ] && kill -0 "$(cat /tmp/minos-remote-vm.pid)" 2>/dev/null; then
   echo "Reusing running MinOS KVM VM (pid $(cat /tmp/minos-remote-vm.pid))."
+  if [ -S /tmp/minos-remote-vm.mon ]; then
+    python3 - <<'PY'
+import socket, time
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect("/tmp/minos-remote-vm.mon")
+    s.settimeout(0.8)
+    try: s.recv(4096)
+    except Exception: pass
+    s.sendall(b"info status\n")
+    time.sleep(0.2)
+    out = b""
+    try:
+        while True:
+            chunk = s.recv(4096)
+            if not chunk: break
+            out += chunk
+    except Exception: pass
+    status = out.decode(errors="replace").lower()
+    if "suspended" in status:
+        s.sendall(b"system_wakeup\n")
+        time.sleep(0.3)
+        print("Woke suspended MinOS VM.")
+    elif "paused" in status:
+        s.sendall(b"cont\n")
+        time.sleep(0.2)
+        print("Resumed paused MinOS VM.")
+    s.close()
+except Exception:
+    pass
+PY
+  fi
   exit 0
 fi
 
@@ -144,9 +176,16 @@ if [ -n "$CLIP_TOKEN" ] && [ -f "$CLIP_TOKEN" ]; then
   CLIP_FW_CFG=(-fw_cfg "name=opt/minos/uxp-clip-token,file=${CLIP_TOKEN}")
 fi
 
+UXP_FWD_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+if [ -z "$UXP_FWD_IP" ]; then
+  UXP_FWD_IP="127.0.0.1"
+fi
+
 nohup qemu-system-x86_64 \
   -enable-kvm \
   -machine q35,vmport=off \
+  -global ICH9-LPC.disable_s3=1 \
+  -global ICH9-LPC.disable_s4=1 \
   -cpu host \
   -smp "$CPUS" \
   -m "$MEM" \
@@ -154,7 +193,7 @@ nohup qemu-system-x86_64 \
   -initrd "$OUT/initrd" \
   -append "$CMDLINE" \
   -drive "file=$OUT/disk.img,if=virtio,format=raw,readonly=on" \
-  -netdev user,id=net0 \
+  -netdev "user,id=net0,hostfwd=udp:${UXP_FWD_IP}:7444-:7443" \
   -device virtio-net-pci,netdev=net0 \
   -vga none \
   -device "virtio-gpu-pci,xres=${XRES},yres=${YRES}" \
