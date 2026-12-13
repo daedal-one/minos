@@ -111,9 +111,12 @@ in
     };
 
     # Declarative two-partition GPT layout (1 GiB FAT32 ESP + LUKS2-encrypted XFS state).
-    systemd.repart = {
+    boot.initrd.systemd.repart = {
       enable = true;
       device = cfg.diskDevice;
+    };
+    systemd.repart = {
+      enable = true;
       partitions = {
         "10-esp.conf" = {
           Type = "esp";
