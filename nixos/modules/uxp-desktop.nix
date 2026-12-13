@@ -151,7 +151,8 @@ in
     })
 
     (lib.mkIf cfg.fabric.enable {
-      networking.firewall.allowedUDPPorts = [ cfg.fabric.listenPort ];
+      boot.kernelModules = [ "qemu_fw_cfg" ];
+      networking.firewall.allowedUDPPorts = [ cfg.fabric.listenPort 7445 ];
       programs.fuse.userAllowOther = true;
       systemd.tmpfiles.rules = [
         "d ${cfg.mountPoint} 0755 root users -"
@@ -161,6 +162,23 @@ in
         lib.optional (cfg.fabric.agentPackage != null) cfg.fabric.agentPackage
         ++ lib.optional (cfg.fabric.fsdPackage != null) cfg.fabric.fsdPackage;
 
+      systemd.services.uxp-pairing-peers = {
+        description = "Expose optional UXP pairing probe peers from QEMU fw_cfg";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "systemd-modules-load.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          src=/sys/firmware/qemu_fw_cfg/by_name/opt/minos/uxp-pairing-peers/raw
+          install -d -m 0755 /run/minos
+          if [ -r "$src" ]; then
+            install -m 0444 "$src" /run/minos/uxp-pairing-peers
+          fi
+        '';
+      };
+
       systemd.user.services.uxp-agent = lib.mkIf (cfg.fabric.agentPackage != null) {
         description = "UXP fabric node daemon";
         wantedBy = [ "graphical-session.target" ];
@@ -169,6 +187,7 @@ in
         before = [ "uxp-fsd.service" "uxp-mcp-bridge.service" ];
         path = [ pkgs.wl-clipboard ];
         serviceConfig = {
+          Environment = "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers";
           ExecStart = "${cfg.fabric.agentPackage}/bin/uxp-agent run --listen 0.0.0.0:${toString cfg.fabric.listenPort} --socket %t/uxp-agent.sock";
           Restart = "always";
           RestartSec = 2;

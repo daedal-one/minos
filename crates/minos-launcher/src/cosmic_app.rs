@@ -27,8 +27,9 @@ use crate::intent::{
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{
-    EnrolInvite, FabricMembership, UxpIdentity, active_join_sas, default_agent_socket,
-    join_via_agent_socket,
+    EnrolInvite, FabricMembership, PairingCandidate, PairingStatus, UxpIdentity, active_join_sas,
+    default_agent_socket, join_via_agent_socket, pair_peer_via_socket, pairing_status_via_socket,
+    start_pairing_via_socket, stop_pairing_via_socket,
 };
 use cosmic::Element;
 use cosmic::app::{Core, Settings, Task};
@@ -143,6 +144,9 @@ pub struct MinosApp {
     uxp_status: String,
     uxp_joining: bool,
     uxp_join_sas: Option<String>,
+    uxp_pairing_active: bool,
+    uxp_pairing_candidates: Vec<PairingCandidate>,
+    uxp_show_manual_invite: bool,
     uxp_identity: Option<UxpIdentity>,
     // Transient Launcher state
     query: String,
@@ -186,8 +190,12 @@ pub enum Message {
     UxpModeSelected(UxpSetupMode),
     UxpInviteChanged(String),
     UxpCreateIdentity,
-    UxpPollJoinSas,
-    UxpJoinFinished(Result<String, String>),
+    UxpTogglePairingMode,
+    UxpPairingUpdated(Result<PairingStatus, String>),
+    UxpPollPairing,
+    UxpPairCandidate(String),
+    UxpToggleManualInvite,
+    UxpJoinFinished(Result<(String, String, String), String>),
     SaveSettings,
     // Launcher
     QueryChanged(String),
@@ -303,6 +311,9 @@ impl cosmic::Application for MinosApp {
             uxp_status,
             uxp_joining: false,
             uxp_join_sas: None,
+            uxp_pairing_active: false,
+            uxp_pairing_candidates: Vec::new(),
+            uxp_show_manual_invite: false,
             uxp_identity,
             query: String::new(),
             inline_status: String::new(),
@@ -357,10 +368,11 @@ impl cosmic::Application for MinosApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
-        if self.uxp_joining {
+        if self.uxp_joining || self.uxp_pairing_active {
+            let interval_ms = if self.uxp_joining { 400 } else { 800 };
             subs.push(
-                cosmic::iced::time::every(Duration::from_millis(400))
-                    .map(|_| Message::UxpPollJoinSas),
+                cosmic::iced::time::every(Duration::from_millis(interval_ms))
+                    .map(|_| Message::UxpPollPairing),
             );
         }
         if self.launcher_surface.is_some() || self.drawer_surface.is_some() {
@@ -388,7 +400,15 @@ impl cosmic::Application for MinosApp {
                 let open = self.open_settings_window();
                 return Task::batch([hide, open]);
             }
-            Message::CloseSettings => return self.close_settings_window(),
+            Message::CloseSettings => {
+                let close = self.close_settings_window();
+                if self.uxp_pairing_active {
+                    self.uxp_pairing_active = false;
+                    self.uxp_pairing_candidates.clear();
+                    return Task::batch([close, stop_pairing_task()]);
+                }
+                return close;
+            }
             Message::WindowCloseRequested(id) => {
                 if Some(id) == self.settings_window {
                     return self.close_settings_window();
@@ -425,8 +445,61 @@ impl cosmic::Application for MinosApp {
                     self.uxp_join_sas = None;
                     self.uxp_status.clear();
                 }
+                if m == UxpSetupMode::Join {
+                    self.uxp_pairing_candidates.clear();
+                    self.uxp_status = "Opening Pairing Mode…".into();
+                    return start_pairing_task(&self.uxp_device_name);
+                } else if self.uxp_pairing_active {
+                    self.uxp_pairing_active = false;
+                    self.uxp_pairing_candidates.clear();
+                    return stop_pairing_task();
+                }
             }
             Message::UxpInviteChanged(i) => self.uxp_invite = i,
+            Message::UxpTogglePairingMode => {
+                if self.uxp_pairing_active {
+                    self.uxp_pairing_active = false;
+                    self.uxp_pairing_candidates.clear();
+                    self.uxp_status = "Pairing Mode closed.".into();
+                    return stop_pairing_task();
+                } else {
+                    self.uxp_status = "Opening Pairing Mode…".into();
+                    return start_pairing_task(&self.uxp_device_name);
+                }
+            }
+            Message::UxpPairingUpdated(res) => match res {
+                Ok(status) => {
+                    self.uxp_pairing_active = status.active;
+                    self.uxp_pairing_candidates = status.candidates;
+                    if status.active && !self.uxp_joining {
+                        self.uxp_status =
+                            "Pairing Mode open — select a device below when it appears.".into();
+                    }
+                }
+                Err(err) => {
+                    self.uxp_pairing_active = false;
+                    self.uxp_pairing_candidates.clear();
+                    self.uxp_status = if is_socket_unavailable(&err) {
+                        "UXP service isn't reachable yet — you can paste an invite link below.".into()
+                    } else {
+                        format!("✗ Could not open Pairing Mode: {err}")
+                    };
+                }
+            },
+            Message::UxpToggleManualInvite => {
+                self.uxp_show_manual_invite = !self.uxp_show_manual_invite;
+            }
+            Message::UxpPairCandidate(device_id) => {
+                if self.uxp_joining {
+                    return Task::none();
+                }
+                self.uxp_joining = true;
+                self.uxp_join_sas = None;
+                self.uxp_status = "Connecting to selected device…".into();
+                return spawn_join_rpc_task(move || {
+                    pair_peer_via_socket(&default_agent_socket(), &device_id)
+                });
+            }
             Message::UxpCreateIdentity => {
                 let name = self.uxp_device_name.trim();
                 if name.is_empty() {
@@ -447,24 +520,8 @@ impl cosmic::Application for MinosApp {
                             self.uxp_join_sas = None;
                             self.uxp_status = "Connecting to fabric admin…".into();
                             let invite_uri = self.uxp_invite.trim().to_string();
-                            return cosmic::task::future(async move {
-                                let res = tokio::task::spawn_blocking(move || {
-                                    join_via_agent_socket(&default_agent_socket(), &invite_uri)
-                                })
-                                .await;
-                                let msg = match res {
-                                    Ok(Ok(val)) => {
-                                        let peer = val
-                                            .get("joined_peer")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("fabric peer")
-                                            .to_string();
-                                        Message::UxpJoinFinished(Ok(peer))
-                                    }
-                                    Ok(Err(e)) => Message::UxpJoinFinished(Err(e.to_string())),
-                                    Err(e) => Message::UxpJoinFinished(Err(e.to_string())),
-                                };
-                                cosmic::Action::App(msg)
+                            return spawn_join_rpc_task(move || {
+                                join_via_agent_socket(&default_agent_socket(), &invite_uri)
                             });
                         }
                         self.uxp_status = identity_summary(&id);
@@ -473,9 +530,16 @@ impl cosmic::Application for MinosApp {
                     Err(e) => self.uxp_status = format!("✗ {e}"),
                 }
             }
-            Message::UxpPollJoinSas => {
+            Message::UxpPollPairing => {
+                let sock = default_agent_socket();
+                if self.uxp_pairing_active {
+                    if let Some(status) = pairing_status_via_socket(&sock) {
+                        self.uxp_pairing_active = status.active;
+                        self.uxp_pairing_candidates = status.candidates;
+                    }
+                }
                 if self.uxp_joining {
-                    if let Some(sas) = active_join_sas(&default_agent_socket()) {
+                    if let Some(sas) = active_join_sas(&sock) {
                         self.uxp_join_sas = Some(sas);
                         self.uxp_status = "Waiting for approval on your other device…".into();
                     }
@@ -485,16 +549,24 @@ impl cosmic::Application for MinosApp {
                 self.uxp_joining = false;
                 self.uxp_join_sas = None;
                 match res {
-                    Ok(peer) => {
+                    Ok((peer, peer_id, fabric_id)) => {
+                        self.uxp_pairing_active = false;
+                        self.uxp_pairing_candidates.clear();
+                        let name = if self.uxp_device_name.trim().is_empty() {
+                            UxpIdentity::default_device_name()
+                        } else {
+                            self.uxp_device_name.trim().to_string()
+                        };
+                        if let Ok(id) = UxpIdentity::create_enrolled(&name, &fabric_id, &peer, &peer_id) {
+                            let _ = id.save_to(&UxpIdentity::default_path());
+                            self.uxp_identity = Some(id);
+                        }
                         self.uxp_status = format!(
                             "✓ Connected to {peer} — clipboard sync is active. Copy keys on {peer} and paste them in the next step."
                         );
                     }
                     Err(err) => {
-                        if err.contains("No such file")
-                            || err.contains("Connection refused")
-                            || err.contains("not found")
-                        {
+                        if is_socket_unavailable(&err) && self.uxp_identity.is_some() {
                             self.uxp_status = "✓ Identity saved locally (UXP service not reachable yet — you can retry or finish pairing from the UXP applet).".into();
                         } else {
                             self.uxp_status = format!("✗ Could not join fabric: {err}");
@@ -1813,7 +1885,7 @@ impl MinosApp {
             }
         };
 
-        let mut content = column::with_capacity(14)
+        let mut content = column::with_capacity(16)
             .spacing(12)
             .padding(24)
             .push(text::title2("This Device & Your Fabric · 1 of 2"))
@@ -1833,30 +1905,89 @@ impl MinosApp {
                     .push(mode_btn("Join an existing fabric", UxpSetupMode::Join)),
             );
 
-        content = match self.uxp_mode {
-            UxpSetupMode::Standalone => content.push(text::caption(
-                "This device becomes the first admin. The fabric root key is written to uxp-fabric-root.json — move it offline afterwards.",
-            )),
-            UxpSetupMode::Join => content
-                .push(text::caption(
-                    "On an existing device (e.g. UXP on your Mac → Pair New Device, or `uxp-agent invite`), paste the uxp-enrol: link below. Confirm the 6-digit code on both devices when prompted.",
-                ))
-                .push(
-                    text_input::text_input("uxp-enrol:…", &self.uxp_invite)
-                        .on_input(Message::UxpInviteChanged),
-                ),
-        };
+        match self.uxp_mode {
+            UxpSetupMode::Standalone => {
+                content = content.push(text::caption(
+                    "This device becomes the first admin. The fabric root key is written to uxp-fabric-root.json — move it offline afterwards.",
+                ));
+                let create_label = if self.uxp_identity.is_some() {
+                    "Re-create identity"
+                } else {
+                    "Create device identity"
+                };
+                content = content
+                    .push(button::standard(create_label).on_press(Message::UxpCreateIdentity));
+            }
+            UxpSetupMode::Join => {
+                let toggle_label = if self.uxp_pairing_active {
+                    "Stop Pairing Mode"
+                } else {
+                    "Open Pairing Mode"
+                };
+                content = content
+                    .push(text::caption(
+                        "Open Pairing Mode on your other device (e.g. UXP on your Mac), then select it below. Confirm the 6-digit code on both screens.",
+                    ))
+                    .push(button::standard(toggle_label).on_press(Message::UxpTogglePairingMode));
 
-        let action_btn = if self.uxp_joining {
-            button::standard("Connecting…")
-        } else if self.uxp_mode == UxpSetupMode::Join {
-            button::standard("Join Fabric").on_press(Message::UxpCreateIdentity)
-        } else if self.uxp_identity.is_some() {
-            button::standard("Re-create identity").on_press(Message::UxpCreateIdentity)
-        } else {
-            button::standard("Create device identity").on_press(Message::UxpCreateIdentity)
-        };
-        content = content.push(action_btn).push(text::caption(&self.uxp_status));
+                if self.uxp_pairing_active {
+                    if self.uxp_pairing_candidates.is_empty() {
+                        content = content.push(text::caption("Searching for devices in Pairing Mode…"));
+                    } else {
+                        for cand in &self.uxp_pairing_candidates {
+                            let short_id: String = cand.device_id.chars().take(12).collect();
+                            let meta = format!("{short_id} · {}", friendly_medium(&cand.medium));
+                            let mut cand_row = row::with_capacity(2)
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .push(
+                                    column::with_capacity(2)
+                                        .spacing(2)
+                                        .width(Length::Fill)
+                                        .push(text::body(&cand.device_name))
+                                        .push(text::caption(meta)),
+                                );
+                            if cand.role == "invite" {
+                                let pair_btn = if self.uxp_joining {
+                                    button::suggested("Pairing…")
+                                } else {
+                                    button::suggested("Pair")
+                                        .on_press(Message::UxpPairCandidate(cand.device_id.clone()))
+                                };
+                                cand_row = cand_row.push(pair_btn);
+                            } else {
+                                cand_row = cand_row.push(text::caption("Looking to join"));
+                            }
+                            content = content.push(cand_row);
+                        }
+                    }
+                }
+
+                let link_toggle = if self.uxp_show_manual_invite {
+                    "Hide manual invite link"
+                } else {
+                    "Paste invite link instead"
+                };
+                content = content
+                    .push(button::text(link_toggle).on_press(Message::UxpToggleManualInvite));
+
+                if self.uxp_show_manual_invite {
+                    let link_btn = if self.uxp_joining {
+                        button::standard("Connecting…")
+                    } else {
+                        button::standard("Join with Link").on_press(Message::UxpCreateIdentity)
+                    };
+                    content = content
+                        .push(
+                            text_input::text_input("uxp-enrol:…", &self.uxp_invite)
+                                .on_input(Message::UxpInviteChanged),
+                        )
+                        .push(link_btn);
+                }
+            }
+        }
+
+        content = content.push(text::caption(&self.uxp_status));
 
         if let Some(sas) = &self.uxp_join_sas {
             content = content
@@ -1880,6 +2011,89 @@ impl MinosApp {
     }
 }
 
+fn is_socket_unavailable(err: &str) -> bool {
+    err.contains("No such file") || err.contains("Connection refused") || err.contains("not found")
+}
+
+fn friendly_medium(medium: &str) -> &'static str {
+    match medium {
+        "ble" => "Bluetooth",
+        "mdns" | "lan" => "Local Wi-Fi",
+        "network" => "Network",
+        "nfc" => "NFC",
+        "wifi_aware" => "Wi-Fi Aware",
+        _ => "Nearby",
+    }
+}
+
+fn start_pairing_task(device_name: &str) -> Task<Message> {
+    let dev_name = device_name.trim().to_string();
+    cosmic::task::future(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let arg = if dev_name.is_empty() {
+                None
+            } else {
+                Some(dev_name.as_str())
+            };
+            start_pairing_via_socket(&default_agent_socket(), "join", 120, arg)
+        })
+        .await;
+        let msg = match res {
+            Ok(Ok(status)) => Message::UxpPairingUpdated(Ok(status)),
+            Ok(Err(e)) => Message::UxpPairingUpdated(Err(e.to_string())),
+            Err(e) => Message::UxpPairingUpdated(Err(e.to_string())),
+        };
+        cosmic::Action::App(msg)
+    })
+}
+
+fn stop_pairing_task() -> Task<Message> {
+    cosmic::task::future(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = stop_pairing_via_socket(&default_agent_socket());
+        })
+        .await;
+        cosmic::Action::App(Message::UxpPairingUpdated(Ok(PairingStatus {
+            active: false,
+            role: None,
+            expires_at: None,
+            candidates: Vec::new(),
+        })))
+    })
+}
+
+fn spawn_join_rpc_task<F>(op: F) -> Task<Message>
+where
+    F: FnOnce() -> Result<serde_json::Value, crate::uxp_identity::IdentityError> + Send + 'static,
+{
+    cosmic::task::future(async move {
+        let res = tokio::task::spawn_blocking(op).await;
+        let msg = match res {
+            Ok(Ok(val)) => {
+                let peer = val
+                    .get("joined_peer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("fabric peer")
+                    .to_string();
+                let peer_id = val
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fabric_id = val
+                    .get("fabric_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Message::UxpJoinFinished(Ok((peer, peer_id, fabric_id)))
+            }
+            Ok(Err(e)) => Message::UxpJoinFinished(Err(e.to_string())),
+            Err(e) => Message::UxpJoinFinished(Err(e.to_string())),
+        };
+        cosmic::Action::App(msg)
+    })
+}
+
 fn identity_summary(id: &UxpIdentity) -> String {
     match &id.fabric {
         FabricMembership::Standalone { fabric_id, .. } => format!(
@@ -1899,6 +2113,12 @@ fn identity_summary(id: &UxpIdentity) -> String {
             admin_device_id.chars().take(12).collect::<String>(),
             endpoints.first().map(|e| e.addr.as_str()).unwrap_or("?"),
             endpoints.first().map(|e| e.port).unwrap_or(0)
+        ),
+        FabricMembership::Enrolled { peer_name, .. } => format!(
+            "✓ {} is {} · connected to {}",
+            id.device_name,
+            id.short_device_id(),
+            peer_name
         ),
     }
 }

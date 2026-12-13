@@ -88,6 +88,19 @@ fi
 CLIPD_PID=""
 CLIP_TUNNEL_ARGS=()
 REMOTE_CLIP_TOKEN=""
+REMOTE_PAIRING_PEERS=""
+PAIRING_PEER_IP=""
+if command -v tailscale >/dev/null 2>&1; then
+  PAIRING_PEER_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+  PAIRING_PEER_IP="$(/Applications/Tailscale.app/Contents/MacOS/Tailscale ip -4 2>/dev/null | head -n1 || true)"
+elif command -v ifconfig >/dev/null 2>&1; then
+  PAIRING_PEER_IP="$(ifconfig 2>/dev/null | awk '/inet 100\./ {print $2; exit}')"
+fi
+if [ -n "$PAIRING_PEER_IP" ]; then
+  REMOTE_PAIRING_PEERS="/tmp/minos-remote-vm.pairing-peers"
+  printf '%s:7445\n' "$PAIRING_PEER_IP" | ssh "$REMOTE_HOST" "cat > '$REMOTE_PAIRING_PEERS'"
+fi
 if [ "$CLIPBOARD" = "1" ]; then
   mkdir -p "$VM_DIR"
   CLIPD="${UXP_CLIPD:-$VM_DIR/tools/bin/uxp-clipd}"
@@ -112,7 +125,7 @@ cleanup() { [ -n "$CLIPD_PID" ] && kill "$CLIPD_PID" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
 echo "Ensuring x86_64 KVM MinOS VM is running on $REMOTE_HOST (${CPUS} vCPUs, ${MEM} MiB RAM, ${XRES}x${YRES})..."
-ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$REMOTE_SPICE_PORT" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" "$REMOTE_CLIP_TOKEN" <<'EOF'
+ssh "$REMOTE_HOST" bash -s -- "$REMOTE_OUT" "$REMOTE_VNC_DISPLAY" "$REMOTE_SPICE_PORT" "$XRES" "$YRES" "$CPUS" "$MEM" "$VNC_PASSWORD" "$REMOTE_CLIP_TOKEN" "$REMOTE_PAIRING_PEERS" <<'EOF'
 set -euo pipefail
 OUT="$1"
 VNC_DISP="$2"
@@ -123,6 +136,7 @@ CPUS="$6"
 MEM="$7"
 VNC_PASS="$8"
 CLIP_TOKEN="$9"
+PAIRING_PEERS="${10:-}"
 
 if [ -f /tmp/minos-remote-vm.pid ] && kill -0 "$(cat /tmp/minos-remote-vm.pid)" 2>/dev/null; then
   echo "Reusing running MinOS KVM VM (pid $(cat /tmp/minos-remote-vm.pid))."
@@ -175,6 +189,9 @@ CLIP_FW_CFG=()
 if [ -n "$CLIP_TOKEN" ] && [ -f "$CLIP_TOKEN" ]; then
   CLIP_FW_CFG=(-fw_cfg "name=opt/minos/uxp-clip-token,file=${CLIP_TOKEN}")
 fi
+if [ -n "$PAIRING_PEERS" ] && [ -f "$PAIRING_PEERS" ]; then
+  CLIP_FW_CFG+=(-fw_cfg "name=opt/minos/uxp-pairing-peers,file=${PAIRING_PEERS}")
+fi
 
 UXP_FWD_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
 if [ -z "$UXP_FWD_IP" ]; then
@@ -193,7 +210,7 @@ nohup qemu-system-x86_64 \
   -initrd "$OUT/initrd" \
   -append "$CMDLINE" \
   -drive "file=$OUT/disk.img,if=virtio,format=raw,readonly=on" \
-  -netdev "user,id=net0,hostfwd=udp:${UXP_FWD_IP}:7444-:7443" \
+  -netdev "user,id=net0,hostfwd=udp:${UXP_FWD_IP}:7444-:7443,hostfwd=udp:${UXP_FWD_IP}:7445-:7445" \
   -device virtio-net-pci,netdev=net0 \
   -vga none \
   -device "virtio-gpu-pci,xres=${XRES},yres=${YRES}" \

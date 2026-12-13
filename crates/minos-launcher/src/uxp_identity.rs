@@ -272,14 +272,51 @@ pub enum FabricMembership {
         invite_secret: String,
         invite_expires_at: u64,
     },
+    /// Joined an existing fabric via the UXP daemon (`uxp-agent`).
+    Enrolled {
+        fabric_id: String,
+        peer_name: String,
+        peer_device_id: String,
+    },
 }
 
 impl FabricMembership {
     pub fn fabric_id(&self) -> &str {
         match self {
-            Self::Standalone { fabric_id, .. } | Self::PendingEnrol { fabric_id, .. } => fabric_id,
+            Self::Standalone { fabric_id, .. }
+            | Self::PendingEnrol { fabric_id, .. }
+            | Self::Enrolled { fabric_id, .. } => fabric_id,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingCandidate {
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub fabric_id: String,
+    pub role: String,
+    pub medium: String,
+    #[serde(default)]
+    pub invite_uri: Option<String>,
+    #[serde(default)]
+    pub endpoints: Vec<QuicEndpoint>,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingStatus {
+    pub active: bool,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub candidates: Vec<PairingCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -366,6 +403,27 @@ impl UxpIdentity {
                 endpoints: invite.endpoints.clone(),
                 invite_secret: B64.encode(invite.secret),
                 invite_expires_at: invite.expires_at,
+            },
+        )
+    }
+
+    /// Record a completed fabric enrolment returned by the running `uxp-agent`.
+    pub fn create_enrolled(
+        device_name: &str,
+        fabric_id: &str,
+        peer_name: &str,
+        peer_device_id: &str,
+    ) -> Result<Self, IdentityError> {
+        let device_seed = random_seed()?;
+        let fabric_kid = kid_from_fabric_id(fabric_id);
+        Self::assemble(
+            device_name,
+            device_seed,
+            &fabric_kid,
+            FabricMembership::Enrolled {
+                fabric_id: fabric_id.to_string(),
+                peer_name: peer_name.to_string(),
+                peer_device_id: peer_device_id.to_string(),
             },
         )
     }
@@ -517,6 +575,65 @@ pub fn active_join_sas(socket_path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+fn kid_from_fabric_id(fabric_id: &str) -> Kid {
+    *blake3::hash(fabric_id.as_bytes()).as_bytes()[..16]
+        .try_into()
+        .as_ref()
+        .unwrap_or(&[0u8; 16])
+}
+
+/// Put the local `uxp-agent` into explicit Pairing Mode (`"invite"` or `"join"`).
+#[cfg(unix)]
+pub fn start_pairing_via_socket(
+    socket_path: &Path,
+    role: &str,
+    ttl_secs: u64,
+    device_name: Option<&str>,
+) -> Result<PairingStatus, IdentityError> {
+    let mut req = serde_json::json!({
+        "cmd": "start_pairing",
+        "role": role,
+        "ttl_secs": ttl_secs,
+    });
+    if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        req["device_name"] = serde_json::Value::String(name.to_string());
+    }
+    let val = agent_socket_rpc(socket_path, &req, "could not start Pairing Mode")?;
+    serde_json::from_value(val).map_err(|e| IdentityError::Format(e.to_string()))
+}
+
+/// Close Pairing Mode on the local `uxp-agent`.
+#[cfg(unix)]
+pub fn stop_pairing_via_socket(socket_path: &Path) -> Result<(), IdentityError> {
+    let _ = agent_socket_rpc(
+        socket_path,
+        &serde_json::json!({ "cmd": "stop_pairing" }),
+        "could not stop Pairing Mode",
+    )?;
+    Ok(())
+}
+
+/// Fetch the current `pairing` section from `uxp-agent` status, if available.
+#[cfg(unix)]
+pub fn pairing_status_via_socket(socket_path: &Path) -> Option<PairingStatus> {
+    let val = query_agent_status(socket_path).ok()?;
+    let pairing = val.get("pairing")?.clone();
+    serde_json::from_value(pairing).ok()
+}
+
+/// Connect to a discovered Pairing Mode peer by its `device_id`.
+#[cfg(unix)]
+pub fn pair_peer_via_socket(
+    socket_path: &Path,
+    device_id: &str,
+) -> Result<serde_json::Value, IdentityError> {
+    agent_socket_rpc(
+        socket_path,
+        &serde_json::json!({ "cmd": "pair_peer", "device_id": device_id }),
+        "uxp-agent pairing failed",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +774,102 @@ mod tests {
             joined.get("joined_peer").and_then(|v| v.as_str()),
             Some("macbook")
         );
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enrolled_identity_roundtrip_loads_cleanly() {
+        let dir = tmpdir("enrolled");
+        let path = dir.join("uxp-identity.json");
+        let id = UxpIdentity::create_enrolled("minos-vm", "f-demo1234", "macbook", "d-mac1234")
+            .unwrap();
+        id.save_to(&path).unwrap();
+        let loaded = UxpIdentity::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded, id);
+        assert_eq!(loaded.fabric.fabric_id(), "f-demo1234");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_socket_pairing_flow_roundtrip() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tmpdir("pairing-sock");
+        let sock = dir.join("uxp-agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let cand = serde_json::json!({
+                    "device_id": "d-macbook123",
+                    "device_name": "macbook",
+                    "fabric_id": "f-fab123",
+                    "role": "invite",
+                    "medium": "lan",
+                    "last_seen": 100,
+                    "expires_at": 200
+                });
+                let resp = match req.get("cmd").and_then(|v| v.as_str()) {
+                    Some("start_pairing") => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "active": true,
+                            "role": "join",
+                            "expires_at": 200,
+                            "candidates": []
+                        }
+                    }),
+                    Some("status") => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "pairing": {
+                                "active": true,
+                                "role": "join",
+                                "expires_at": 200,
+                                "candidates": [cand]
+                            }
+                        }
+                    }),
+                    Some("pair_peer") => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "joined_peer": "macbook",
+                            "device_id": "d-macbook123",
+                            "fabric_id": "f-fab123"
+                        }
+                    }),
+                    Some("stop_pairing") => serde_json::json!({
+                        "ok": true,
+                        "result": { "active": false, "candidates": [] }
+                    }),
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected cmd" }),
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                stream.write_all(out.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let st = start_pairing_via_socket(&sock, "join", 120, Some("minos-vm")).unwrap();
+        assert!(st.active);
+        let polled = pairing_status_via_socket(&sock).unwrap();
+        assert_eq!(polled.candidates.len(), 1);
+        assert_eq!(polled.candidates[0].device_name, "macbook");
+        let joined = pair_peer_via_socket(&sock, "d-macbook123").unwrap();
+        assert_eq!(
+            joined.get("joined_peer").and_then(|v| v.as_str()),
+            Some("macbook")
+        );
+        stop_pairing_via_socket(&sock).unwrap();
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(dir);
