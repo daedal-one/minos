@@ -26,7 +26,10 @@ use crate::intent::{
 };
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
-use crate::uxp_identity::{EnrolInvite, FabricMembership, UxpIdentity};
+use crate::uxp_identity::{
+    EnrolInvite, FabricMembership, UxpIdentity, active_join_sas, default_agent_socket,
+    join_via_agent_socket,
+};
 use cosmic::Element;
 use cosmic::app::{Core, Settings, Task};
 use cosmic::dbus_activation::Details as DbusDetails;
@@ -138,6 +141,8 @@ pub struct MinosApp {
     uxp_mode: UxpSetupMode,
     uxp_invite: String,
     uxp_status: String,
+    uxp_joining: bool,
+    uxp_join_sas: Option<String>,
     uxp_identity: Option<UxpIdentity>,
     // Transient Launcher state
     query: String,
@@ -181,6 +186,8 @@ pub enum Message {
     UxpModeSelected(UxpSetupMode),
     UxpInviteChanged(String),
     UxpCreateIdentity,
+    UxpPollJoinSas,
+    UxpJoinFinished(Result<String, String>),
     SaveSettings,
     // Launcher
     QueryChanged(String),
@@ -260,10 +267,10 @@ impl cosmic::Application for MinosApp {
             None => false,
         };
 
-        let page = if !is_configured && !api_key.is_empty() {
-            SettingsPage::Uxp
-        } else {
+        let page = if !is_configured && uxp_identity.is_some() {
             SettingsPage::Ai
+        } else {
+            SettingsPage::Uxp
         };
         let uxp_status = match &uxp_identity {
             Some(id) => identity_summary(id),
@@ -294,6 +301,8 @@ impl cosmic::Application for MinosApp {
             uxp_mode: UxpSetupMode::Standalone,
             uxp_invite: String::new(),
             uxp_status,
+            uxp_joining: false,
+            uxp_join_sas: None,
             uxp_identity,
             query: String::new(),
             inline_status: String::new(),
@@ -348,6 +357,12 @@ impl cosmic::Application for MinosApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
+        if self.uxp_joining {
+            subs.push(
+                cosmic::iced::time::every(Duration::from_millis(400))
+                    .map(|_| Message::UxpPollJoinSas),
+            );
+        }
         if self.launcher_surface.is_some() || self.drawer_surface.is_some() {
             subs.push(event::listen_with(|ev, _status, win_id| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
@@ -368,7 +383,7 @@ impl cosmic::Application for MinosApp {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenSettings => {
-                self.page = SettingsPage::Ai;
+                self.page = SettingsPage::Uxp;
                 let hide = self.hide_launcher();
                 let open = self.open_settings_window();
                 return Task::batch([hide, open]);
@@ -401,12 +416,15 @@ impl cosmic::Application for MinosApp {
             Message::ToggleAiEnabled(v) => {
                 self.ai_enabled = v;
             }
-            Message::SettingsNext => self.page = SettingsPage::Uxp,
-            Message::SettingsBack => self.page = SettingsPage::Ai,
+            Message::SettingsNext => self.page = SettingsPage::Ai,
+            Message::SettingsBack => self.page = SettingsPage::Uxp,
             Message::UxpDeviceNameChanged(n) => self.uxp_device_name = n,
             Message::UxpModeSelected(m) => {
                 self.uxp_mode = m;
-                self.uxp_status.clear();
+                if !self.uxp_joining {
+                    self.uxp_join_sas = None;
+                    self.uxp_status.clear();
+                }
             }
             Message::UxpInviteChanged(i) => self.uxp_invite = i,
             Message::UxpCreateIdentity => {
@@ -423,10 +441,65 @@ impl cosmic::Application for MinosApp {
                 };
                 match created.and_then(|id| id.save_to(&path).map(|()| id)) {
                     Ok(id) => {
+                        if self.uxp_mode == UxpSetupMode::Join {
+                            self.uxp_identity = Some(id);
+                            self.uxp_joining = true;
+                            self.uxp_join_sas = None;
+                            self.uxp_status = "Connecting to fabric admin…".into();
+                            let invite_uri = self.uxp_invite.trim().to_string();
+                            return cosmic::task::future(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    join_via_agent_socket(&default_agent_socket(), &invite_uri)
+                                })
+                                .await;
+                                let msg = match res {
+                                    Ok(Ok(val)) => {
+                                        let peer = val
+                                            .get("joined_peer")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("fabric peer")
+                                            .to_string();
+                                        Message::UxpJoinFinished(Ok(peer))
+                                    }
+                                    Ok(Err(e)) => Message::UxpJoinFinished(Err(e.to_string())),
+                                    Err(e) => Message::UxpJoinFinished(Err(e.to_string())),
+                                };
+                                cosmic::Action::App(msg)
+                            });
+                        }
                         self.uxp_status = identity_summary(&id);
                         self.uxp_identity = Some(id);
                     }
                     Err(e) => self.uxp_status = format!("✗ {e}"),
+                }
+            }
+            Message::UxpPollJoinSas => {
+                if self.uxp_joining {
+                    if let Some(sas) = active_join_sas(&default_agent_socket()) {
+                        self.uxp_join_sas = Some(sas);
+                        self.uxp_status = "Waiting for approval on your other device…".into();
+                    }
+                }
+            }
+            Message::UxpJoinFinished(res) => {
+                self.uxp_joining = false;
+                self.uxp_join_sas = None;
+                match res {
+                    Ok(peer) => {
+                        self.uxp_status = format!(
+                            "✓ Connected to {peer} — clipboard sync is active. Copy keys on {peer} and paste them in the next step."
+                        );
+                    }
+                    Err(err) => {
+                        if err.contains("No such file")
+                            || err.contains("Connection refused")
+                            || err.contains("not found")
+                        {
+                            self.uxp_status = "✓ Identity saved locally (UXP service not reachable yet — you can retry or finish pairing from the UXP applet).".into();
+                        } else {
+                            self.uxp_status = format!("✗ Could not join fabric: {err}");
+                        }
+                    }
                 }
             }
             Message::SelectProvider(p) => {
@@ -463,7 +536,7 @@ impl cosmic::Application for MinosApp {
                 if self.ai_enabled && self.uxp_identity.is_none() {
                     self.page = SettingsPage::Uxp;
                     self.uxp_status =
-                        "Create this device's UXP identity first (standalone or join).".into();
+                        "Set up this device's fabric identity first (start a new fabric or join an existing one).".into();
                     return Task::none();
                 }
                 let mut cfg = AgentConfig::default_for(self.provider, self.api_key.trim().into());
@@ -1634,7 +1707,7 @@ impl MinosApp {
         let mut col = column::with_capacity(16)
             .spacing(12)
             .padding(24)
-            .push(text::title2("MinOS AI & UXP Settings · 1 of 2"))
+            .push(text::title2("MinOS AI Settings · 2 of 2"))
             .push(
                 checkbox(self.ai_enabled)
                     .label("Enable MinOS AI assistant, right-side chat drawer & smart intents")
@@ -1649,7 +1722,10 @@ impl MinosApp {
                 .push(
                     row::with_capacity(2)
                         .spacing(8)
-                        .push(button::text("Close").on_press(Message::CloseSettings))
+                        .push(
+                            button::text("Back · Device & Fabric")
+                                .on_press(Message::SettingsBack),
+                        )
                         .push(button::suggested("Save").on_press(Message::SaveSettings)),
                 )
                 .into();
@@ -1675,7 +1751,7 @@ impl MinosApp {
 
         col = col
             .push(text::caption(
-                "Your API key stays private (0600) in ~/.config/minos/agent.json. Every device action is gated by UXP capability leases.",
+                "Your API key stays private (0600) in ~/.config/minos/agent.json. If your fabric is connected, you can copy keys on another device and paste them right here.",
             ))
             .push(text::title4("Step 1 · Choose Provider"))
             .push(providers)
@@ -1713,10 +1789,12 @@ impl MinosApp {
             .push(
                 row::with_capacity(2)
                     .spacing(8)
-                    .push(button::text("Close").on_press(Message::CloseSettings))
                     .push(
-                        button::suggested("Next · This Device & Fabric")
-                            .on_press(Message::SettingsNext),
+                        button::text("Back · Device & Fabric")
+                            .on_press(Message::SettingsBack),
+                    )
+                    .push(
+                        button::suggested("Save & Open Launcher").on_press(Message::SaveSettings),
                     ),
             );
         col.into()
@@ -1735,12 +1813,12 @@ impl MinosApp {
             }
         };
 
-        let mut content = column::with_capacity(12)
+        let mut content = column::with_capacity(14)
             .spacing(12)
             .padding(24)
-            .push(text::title2("This Device & Your Fabric · 2 of 2"))
+            .push(text::title2("This Device & Your Fabric · 1 of 2"))
             .push(text::caption(
-                "MinOS creates an Ed25519 device key that never leaves this machine (~/.config/minos/uxp-identity.json, 0600). Other devices reach this one only through UXP capability grants.",
+                "MinOS creates a private device key that stays on this machine (~/.config/minos/uxp-identity.json, 0600). Connecting your fabric first enables shared clipboard so you can paste API keys in the next step.",
             ))
             .push(text::title4("Device name"))
             .push(
@@ -1761,7 +1839,7 @@ impl MinosApp {
             )),
             UxpSetupMode::Join => content
                 .push(text::caption(
-                    "On an admin device (e.g. your Mac or @builder) run `uxpctl enrol invite`, then paste the uxp-enrol: link here. Compare the 6-digit code on both screens when the daemon connects.",
+                    "On an existing device (e.g. UXP on your Mac → Pair New Device, or `uxp-agent invite`), paste the uxp-enrol: link below. Confirm the 6-digit code on both devices when prompted.",
                 ))
                 .push(
                     text_input::text_input("uxp-enrol:…", &self.uxp_invite)
@@ -1769,20 +1847,33 @@ impl MinosApp {
                 ),
         };
 
-        let create_label = if self.uxp_identity.is_some() {
-            "Re-create identity"
+        let action_btn = if self.uxp_joining {
+            button::standard("Connecting…")
+        } else if self.uxp_mode == UxpSetupMode::Join {
+            button::standard("Join Fabric").on_press(Message::UxpCreateIdentity)
+        } else if self.uxp_identity.is_some() {
+            button::standard("Re-create identity").on_press(Message::UxpCreateIdentity)
         } else {
-            "Create device identity"
+            button::standard("Create device identity").on_press(Message::UxpCreateIdentity)
         };
+        content = content.push(action_btn).push(text::caption(&self.uxp_status));
+
+        if let Some(sas) = &self.uxp_join_sas {
+            content = content
+                .push(text::title3(format!("Confirmation code: {sas}")))
+                .push(text::caption(
+                    "Check that this 6-digit code matches the approval prompt on your other device.",
+                ));
+        }
+
         content
-            .push(button::standard(create_label).on_press(Message::UxpCreateIdentity))
-            .push(text::caption(&self.uxp_status))
             .push(
                 row::with_capacity(2)
                     .spacing(8)
-                    .push(button::text("Back").on_press(Message::SettingsBack))
+                    .push(button::text("Close").on_press(Message::CloseSettings))
                     .push(
-                        button::suggested("Save & Open Launcher").on_press(Message::SaveSettings),
+                        button::suggested("Next · AI Assistant")
+                            .on_press(Message::SettingsNext),
                     ),
             )
             .into()

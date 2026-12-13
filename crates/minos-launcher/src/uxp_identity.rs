@@ -38,7 +38,7 @@ pub enum IdentityError {
     Invite(String),
     #[error("randomness unavailable: {0}")]
     Rng(String),
-    #[error("ML-DSA-65 signing failed: {0}")]
+    #[error("device signing failed: {0}")]
     Sign(String),
 }
 
@@ -456,15 +456,17 @@ pub fn default_agent_socket() -> PathBuf {
     PathBuf::from(home).join(".config/uxp/uxp-agent.sock")
 }
 
-/// Forward a `uxp-enrol:` join request to the running local `uxp-agent` over its Unix socket.
 #[cfg(unix)]
-pub fn join_via_agent_socket(socket_path: &Path, uri: &str) -> Result<serde_json::Value, IdentityError> {
+fn agent_socket_rpc(
+    socket_path: &Path,
+    req: &serde_json::Value,
+    default_err: &str,
+) -> Result<serde_json::Value, IdentityError> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)?;
-    let req = serde_json::json!({ "cmd": "join", "uri": uri });
-    let mut line = serde_json::to_string(&req).map_err(|e| IdentityError::Format(e.to_string()))?;
+    let mut line = serde_json::to_string(req).map_err(|e| IdentityError::Format(e.to_string()))?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
@@ -480,9 +482,39 @@ pub fn join_via_agent_socket(socket_path: &Path, uri: &str) -> Result<serde_json
         let msg = val
             .get("error")
             .and_then(|v| v.as_str())
-            .unwrap_or("uxp-agent join failed");
+            .unwrap_or(default_err);
         Err(IdentityError::Invite(msg.to_string()))
     }
+}
+
+/// Forward a `uxp-enrol:` join request to the running local `uxp-agent` over its Unix socket.
+#[cfg(unix)]
+pub fn join_via_agent_socket(socket_path: &Path, uri: &str) -> Result<serde_json::Value, IdentityError> {
+    agent_socket_rpc(
+        socket_path,
+        &serde_json::json!({ "cmd": "join", "uri": uri }),
+        "uxp-agent join failed",
+    )
+}
+
+/// Query the local `uxp-agent` status over its Unix socket.
+#[cfg(unix)]
+pub fn query_agent_status(socket_path: &Path) -> Result<serde_json::Value, IdentityError> {
+    agent_socket_rpc(
+        socket_path,
+        &serde_json::json!({ "cmd": "status" }),
+        "uxp-agent status failed",
+    )
+}
+
+/// Return the 6-digit SAS code for an in-progress join on the local `uxp-agent`, if any.
+#[cfg(unix)]
+pub fn active_join_sas(socket_path: &Path) -> Option<String> {
+    let val = query_agent_status(socket_path).ok()?;
+    val.get("active_join")?
+        .get("sas")?
+        .as_str()
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -583,5 +615,50 @@ mod tests {
         assert!(UxpIdentity::create_joining("vm", &inv).is_err());
         assert!(EnrolInvite::parse("uxp-enrol:!!!").is_err());
         assert!(EnrolInvite::parse("https://example.org").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_socket_status_and_join_roundtrip() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tmpdir("sock");
+        let sock = dir.join("uxp-agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let resp = match req.get("cmd").and_then(|v| v.as_str()) {
+                    Some("status") => serde_json::json!({
+                        "ok": true,
+                        "result": { "active_join": { "sas": "482910" } }
+                    }),
+                    Some("join") => serde_json::json!({
+                        "ok": true,
+                        "result": { "joined_peer": "macbook" }
+                    }),
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected cmd" }),
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                stream.write_all(out.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        assert_eq!(active_join_sas(&sock).as_deref(), Some("482910"));
+        let joined = join_via_agent_socket(&sock, "uxp-enrol:test").unwrap();
+        assert_eq!(
+            joined.get("joined_peer").and_then(|v| v.as_str()),
+            Some("macbook")
+        );
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 }

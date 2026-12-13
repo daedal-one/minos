@@ -163,7 +163,9 @@ in
 
       systemd.user.services.uxp-agent = lib.mkIf (cfg.fabric.agentPackage != null) {
         description = "UXP fabric node daemon";
-        wantedBy = [ "default.target" "graphical-session-pre.target" ];
+        wantedBy = [ "graphical-session.target" ];
+        partOf = [ "graphical-session.target" ];
+        after = [ "graphical-session.target" ];
         before = [ "uxp-fsd.service" "uxp-mcp-bridge.service" ];
         path = [ pkgs.wl-clipboard ];
         serviceConfig = {
