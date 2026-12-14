@@ -1,13 +1,15 @@
 //! `fabric.*` provider — cross-device state, job monitoring, and consent-gated remote execution
 //! across `/uxp/dev/*` and `uxp-agent`'s local Unix control socket.
 
+use crate::mcp::{MAX_LINE_BYTES, read_bounded_line, validate_peer_name};
 use crate::policy::{ConsentTier, ToolDomain};
 use crate::providers::{ProviderError, ToolProvider, ToolSpec};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 pub struct FabricProvider {
     uxp_root: PathBuf,
@@ -35,11 +37,39 @@ fn agent_socket_path() -> PathBuf {
     PathBuf::from("/tmp/uxp-agent.sock")
 }
 
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn validate_cwd(dir: &str) -> Result<(), ProviderError> {
+    if dir.contains('\0') || dir.contains('\n') || dir.contains('\r') {
+        return Err(ProviderError::InvalidArgs(
+            "invalid 'cwd': NUL and newline characters are not allowed".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_exec_command(cmd: &str, cwd: Option<&str>) -> Result<String, ProviderError> {
+    match cwd {
+        Some(dir) if !dir.trim().is_empty() => {
+            validate_cwd(dir)?;
+            Ok(format!("cd -- {} && {cmd}", shell_quote(dir)))
+        }
+        Some(dir) => {
+            validate_cwd(dir)?;
+            Ok(cmd.to_string())
+        }
+        None => Ok(cmd.to_string()),
+    }
+}
+
 #[cfg(unix)]
 fn send_agent_exec_peer(peer: &str, cmd: &str) -> Option<Value> {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(agent_socket_path()).ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(20)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = json!({
         "cmd": "exec_peer",
         "peer": peer,
@@ -49,7 +79,8 @@ fn send_agent_exec_peer(peer: &str, cmd: &str) -> Option<Value> {
     line.push('\n');
     stream.write_all(line.as_bytes()).ok()?;
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).ok()?;
+    let mut reader = BufReader::new(stream);
+    read_bounded_line(&mut reader, &mut reply, MAX_LINE_BYTES).ok()?;
     let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -116,6 +147,7 @@ impl ToolProvider for FabricProvider {
     }
 
     fn call(&self, tool_name: &str, peer: &str, args: &Value) -> Result<Value, ProviderError> {
+        let target = validate_peer_name(peer).map_err(ProviderError::InvalidArgs)?;
         match tool_name {
             "fabric.peers.list" => {
                 let dev_dir = self.uxp_root.join("dev");
@@ -134,7 +166,6 @@ impl ToolProvider for FabricProvider {
                 Ok(json!({ "peers": peers }))
             }
             "fabric.device.status" => {
-                let target = args.get("peer").and_then(Value::as_str).unwrap_or(peer);
                 let sys_dir = self.uxp_root.join("dev").join(target).join("sys");
                 if !sys_dir.exists() {
                     return Err(ProviderError::Unavailable(format!(
@@ -157,7 +188,6 @@ impl ToolProvider for FabricProvider {
                 }))
             }
             "fabric.proc.list" => {
-                let target = args.get("peer").and_then(Value::as_str).unwrap_or(peer);
                 let proc_dir = self.uxp_root.join("dev").join(target).join("ipc/proc");
                 let mut jobs = Vec::new();
                 if proc_dir.exists() {
@@ -197,19 +227,19 @@ impl ToolProvider for FabricProvider {
                 Ok(json!({ "peer": target, "jobs": jobs }))
             }
             "fabric.exec.run" => {
-                let target = args.get("peer").and_then(Value::as_str).unwrap_or(peer);
                 let cmd = args
                     .get("command")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| ProviderError::InvalidArgs("missing non-empty 'command'".into()))?;
-                let cwd = args.get("cwd").and_then(Value::as_str);
+                let cwd = match args.get("cwd") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => return Err(ProviderError::InvalidArgs("'cwd' must be a string".into())),
+                };
                 let _wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
 
-                let full_cmd = match cwd {
-                    Some(dir) if !dir.trim().is_empty() => format!("cd {} && {cmd}", dir),
-                    _ => cmd.to_string(),
-                };
+                let full_cmd = build_exec_command(cmd, cwd)?;
 
                 // 1. Live UXP Continuity `exec_peer` via `uxp-agent.sock`
                 if target != "local"
@@ -248,7 +278,7 @@ impl ToolProvider for FabricProvider {
                 // 3. Local execution when target == "local"
                 let mut command = Command::new("/bin/sh");
                 command.arg("-c").arg(cmd);
-                if let Some(dir) = cwd {
+                if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
                     command.current_dir(dir);
                 }
                 let out = command.output()?;
@@ -264,5 +294,82 @@ impl ToolProvider for FabricProvider {
             }
             other => Err(ProviderError::UnknownTool(other.into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_exec_command_posix_quotes_cwd_and_rejects_control_chars() {
+        let quoted = build_exec_command("echo ok", Some("/tmp/my dir; touch /tmp/pwn")).unwrap();
+        assert_eq!(
+            quoted,
+            "cd -- '/tmp/my dir; touch /tmp/pwn' && echo ok"
+        );
+
+        let single_quote = build_exec_command("pwd", Some("/tmp/it's here")).unwrap();
+        assert_eq!(single_quote, "cd -- '/tmp/it'\\''s here' && pwd");
+
+        // Verify shell evaluation via /bin/sh -c does NOT execute the injected `touch`
+        let tmp = std::env::temp_dir().join(format!("minos-cwd-quote-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_with_injection = tmp.join("a dir; touch ..\\pwn");
+        let pwn_marker = tmp.join("pwn_marker");
+        fs::create_dir_all(&dir_with_injection).unwrap();
+
+        let injected_cwd = format!("{}; touch {}", dir_with_injection.display(), pwn_marker.display());
+        let cmd = build_exec_command("pwd", Some(&injected_cwd)).unwrap();
+        // Because the dir with literal `; touch ...` doesn't exist, `cd -- '...'` fails cleanly
+        // WITHOUT executing `touch <pwn_marker>`!
+        let out = Command::new("/bin/sh").arg("-c").arg(&cmd).output().unwrap();
+        assert!(!out.status.success());
+        assert!(!pwn_marker.exists(), "shell injection executed!");
+
+        // Real directory with spaces works cleanly with POSIX quoting
+        let space_dir = tmp.join("space dir");
+        fs::create_dir_all(&space_dir).unwrap();
+        let ok_cmd = build_exec_command("pwd", Some(space_dir.to_str().unwrap())).unwrap();
+        let ok_out = Command::new("/bin/sh").arg("-c").arg(&ok_cmd).output().unwrap();
+        assert!(ok_out.status.success());
+
+        // NUL and newlines in cwd are rejected
+        assert!(build_exec_command("pwd", Some("/tmp\0/evil")).is_err());
+        assert!(build_exec_command("pwd", Some("/tmp\ntouch /tmp/pwn")).is_err());
+        assert!(build_exec_command("pwd", Some("/tmp\rtouch /tmp/pwn")).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fabric_provider_uses_authorized_peer_and_ignores_args_peer() {
+        let tmp = std::env::temp_dir().join(format!("minos-fabric-peer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("dev/local/ipc/proc")).unwrap();
+        fs::write(tmp.join("dev/local/ipc/proc/local-job"), "ok\n").unwrap();
+        fs::create_dir_all(tmp.join("dev/builder/ipc/proc")).unwrap();
+        fs::write(tmp.join("dev/builder/ipc/proc/secret-job"), "secret\n").unwrap();
+
+        let provider = FabricProvider::new(&tmp);
+        let res = provider
+            .call(
+                "fabric.proc.list",
+                "local",
+                &json!({ "peer": "builder" }),
+            )
+            .unwrap();
+        assert_eq!(res["peer"], json!("local"));
+        assert!(!res.to_string().contains("secret-job"));
+        assert!(res.to_string().contains("local-job"));
+
+        // Invalid peer passed directly to call() is rejected
+        assert!(
+            provider
+                .call("fabric.proc.list", "../../tmp", &json!({}))
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

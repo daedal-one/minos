@@ -3,12 +3,150 @@
 //! Used by `cosmic-applet-uxp` (live lease list, master AI toggle, panic revoke)
 //! and `minos-launcher` (minting scoped capability leases on intent dispatch).
 
+use crate::mcp::{MAX_LINE_BYTES, read_bounded_line};
 use crate::policy::{CapabilityLease, PolicyEngine};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+pub const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Verify that `dir` is a real directory owned by the effective UID with no group/other bits (`0700`).
+pub fn verify_secure_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("runtime path '{}' is not a real directory", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "runtime directory '{}' owned by uid {}, expected {uid}",
+                    dir.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "runtime directory '{}' has insecure mode {:03o} (group/other bits must be 0)",
+                    dir.display(),
+                    meta.mode() & 0o777
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create or open the dedicated `0700` runtime directory (`$XDG_RUNTIME_DIR/minos-mcp` or
+/// `$HOME/.local/state/minos-mcp`), refusing any `/tmp` fallback.
+pub fn ensure_secure_runtime_dir_from(
+    xdg_runtime_dir: Option<&str>,
+    home: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    let dir = if let Some(xdg) = xdg_runtime_dir.filter(|s| !s.is_empty()) {
+        PathBuf::from(xdg).join("minos-mcp")
+    } else if let Some(home) = home.filter(|s| !s.is_empty()) {
+        PathBuf::from(home).join(".local/state/minos-mcp")
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "neither XDG_RUNTIME_DIR nor HOME is set; refusing insecure /tmp fallback",
+        ));
+    };
+
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => verify_secure_dir(&dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)?;
+            verify_secure_dir(&dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    Ok(dir)
+}
+
+pub fn ensure_secure_runtime_dir() -> std::io::Result<PathBuf> {
+    ensure_secure_runtime_dir_from(
+        non_empty_env("XDG_RUNTIME_DIR").as_deref(),
+        non_empty_env("HOME").as_deref(),
+    )
+}
+
+/// Safely bind a Unix domain socket at `path`: creates parent dirs `0700`, refuses to unlink
+/// non-socket files/symlinks, binds, and restricts socket permissions to `0600`.
+pub fn bind_secure_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let is_socket = {
+                use std::os::unix::fs::FileTypeExt;
+                meta.file_type().is_socket()
+            };
+            #[cfg(not(unix))]
+            let is_socket = false;
+
+            if !is_socket {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to unlink non-socket path '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let listener = UnixListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -72,13 +210,7 @@ pub fn spawn_control_server(
     policy: Arc<PolicyEngine>,
 ) -> std::io::Result<ControlServerHandle> {
     let path = socket_path.as_ref().to_path_buf();
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let listener = UnixListener::bind(&path)?;
+    let listener = bind_secure_unix_listener(&path)?;
 
     let server_path = path.clone();
     std::thread::spawn(move || {
@@ -96,10 +228,26 @@ pub fn spawn_control_server(
 }
 
 fn serve_client(stream: UnixStream, policy: &PolicyEngine) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let line = line?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let resp = ControlResponse::Error {
+                    message: e.to_string(),
+                };
+                let encoded = serde_json::to_string(&resp).expect("control response serialization");
+                let _ = writeln!(writer, "{encoded}");
+                let _ = writer.flush();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -181,13 +329,86 @@ impl ControlClient {
 impl ControlTransport for ControlClient {
     fn send(&self, req: &ControlRequest) -> std::io::Result<ControlResponse> {
         let mut stream = UnixStream::connect(&self.socket_path)?;
+        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
         let encoded = serde_json::to_string(req).map_err(std::io::Error::other)?;
         writeln!(stream, "{encoded}")?;
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let n = read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "control socket closed without response",
+            ));
+        }
         serde_json::from_str(line.trim()).map_err(std::io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn ensure_secure_runtime_dir_uses_0700_and_never_tmp() {
+        let tmp = std::env::temp_dir().join(format!("minos-rt-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Rejects when neither XDG_RUNTIME_DIR nor HOME is set
+        assert!(ensure_secure_runtime_dir_from(None, None).is_err());
+        assert!(ensure_secure_runtime_dir_from(Some(""), Some("")).is_err());
+
+        // Uses $XDG_RUNTIME_DIR/minos-mcp with 0700 permissions
+        let xdg_rt = ensure_secure_runtime_dir_from(Some(tmp.to_str().unwrap()), None).unwrap();
+        assert_eq!(xdg_rt, tmp.join("minos-mcp"));
+        assert_eq!(fs::symlink_metadata(&xdg_rt).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Falls back to $HOME/.local/state/minos-mcp when XDG_RUNTIME_DIR is absent
+        let home_base = tmp.join("home");
+        fs::create_dir_all(&home_base).unwrap();
+        let home_rt = ensure_secure_runtime_dir_from(None, Some(home_base.to_str().unwrap())).unwrap();
+        assert_eq!(home_rt, home_base.join(".local/state/minos-mcp"));
+        assert_eq!(fs::symlink_metadata(&home_rt).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Rejects insecure 0755 existing runtime dir
+        let bad_xdg = tmp.join("bad-xdg");
+        fs::create_dir_all(bad_xdg.join("minos-mcp")).unwrap();
+        fs::set_permissions(bad_xdg.join("minos-mcp"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_secure_runtime_dir_from(Some(bad_xdg.to_str().unwrap()), None).is_err());
+
+        // Rejects symlink runtime dir
+        let sym_xdg = tmp.join("sym-xdg");
+        fs::create_dir_all(&sym_xdg).unwrap();
+        symlink(&xdg_rt, sym_xdg.join("minos-mcp")).unwrap();
+        assert!(ensure_secure_runtime_dir_from(Some(sym_xdg.to_str().unwrap()), None).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bind_secure_unix_listener_refuses_non_socket_and_symlink_targets() {
+        let tmp = std::env::temp_dir().join(format!("minos-bind-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let regular = tmp.join("victim.txt");
+        fs::write(&regular, "important").unwrap();
+        let err = bind_secure_unix_listener(&regular).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "important");
+
+        let link = tmp.join("evil.sock");
+        symlink(&regular, &link).unwrap();
+        let err = bind_secure_unix_listener(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "important");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -9,8 +9,50 @@ use crate::policy::{AuthRequest, PolicyEngine, ScopeDecision};
 use crate::providers::ProviderRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
+
+/// Maximum per-line size (4 MiB) accepted on JSON-RPC / control streams.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validate a UXP peer identifier, preventing path traversal and shell/control injection.
+pub fn validate_peer_name(peer: &str) -> Result<&str, String> {
+    if peer.is_empty() {
+        return Err("invalid peer name: must not be empty".into());
+    }
+    if peer.len() > 64 {
+        return Err("invalid peer name: exceeds 64 bytes".into());
+    }
+    if peer == "." || peer == ".." {
+        return Err(format!("invalid peer name '{peer}': relative path component rejected"));
+    }
+    if !peer
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid peer name '{peer}': only [A-Za-z0-9._-] characters are allowed"
+        ));
+    }
+    Ok(peer)
+}
+
+/// Read at most `max_bytes` from `reader` into `buf` (including trailing newline).
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let n = reader.take((max_bytes + 1) as u64).read_line(buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("line exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(n)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -118,11 +160,49 @@ impl McpServer {
             .map(ToString::to_string)
             .or_else(|| self.default_lease_id.clone())
             .unwrap_or_default();
-        let peer = meta
-            .and_then(|m| m.get("peer"))
-            .and_then(Value::as_str)
-            .unwrap_or("local")
-            .to_string();
+
+        let meta_peer = match meta.and_then(|m| m.get("peer")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match validate_peer_name(s) {
+                Ok(valid) => Some(valid),
+                Err(reason) => return err(id, -32602, reason, None),
+            },
+            Some(_) => {
+                return err(id, -32602, "invalid '_minos.peer': expected string".into(), None);
+            }
+        };
+
+        let arg_peer = match args.get("peer") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => match validate_peer_name(s) {
+                Ok(valid) => Some(valid),
+                Err(reason) => return err(id, -32602, reason, None),
+            },
+            Some(_) => {
+                return err(id, -32602, "invalid 'peer': expected string".into(), None);
+            }
+        };
+
+        let peer = match (meta_peer, arg_peer) {
+            (Some(mp), Some(ap)) if mp != ap => {
+                return err(
+                    id,
+                    -32602,
+                    format!(
+                        "conflicting peer values: '_minos.peer' ('{mp}') != 'peer' ('{ap}')"
+                    ),
+                    None,
+                );
+            }
+            (_, Some(ap)) => ap.to_string(),
+            (Some(mp), None) => mp.to_string(),
+            (None, None) => "local".to_string(),
+        };
+
+        if let Err(reason) = validate_peer_name(&peer) {
+            return err(id, -32602, reason, None);
+        }
         let confirmed = meta
             .and_then(|m| m.get("confirmed"))
             .and_then(Value::as_bool)
@@ -193,9 +273,21 @@ impl McpServer {
     }
 
     /// Run a newline-delimited JSON-RPC loop over arbitrary reader/writer (e.g. stdio).
-    pub fn serve_stdio<R: BufRead, W: Write>(&self, reader: R, mut writer: W) -> std::io::Result<()> {
-        for line in reader.lines() {
-            let line = line?;
+    pub fn serve_stdio<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> std::io::Result<()> {
+        let mut line = String::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    let resp = err(Value::Null, -32600, e.to_string(), None);
+                    let serialized = serde_json::to_string(&resp).expect("response serialization");
+                    let _ = writeln!(writer, "{serialized}");
+                    let _ = writer.flush();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -373,5 +465,142 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_peer_name_rejects_traversal_and_unsafe_chars() {
+        assert_eq!(validate_peer_name("local"), Ok("local"));
+        assert_eq!(validate_peer_name("builder-1.uxp_0"), Ok("builder-1.uxp_0"));
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../tmp",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "a b",
+            "peer;id",
+        ] {
+            assert!(validate_peer_name(bad).is_err(), "expected '{bad}' to be rejected");
+        }
+        let too_long = "a".repeat(65);
+        assert!(validate_peer_name(&too_long).is_err());
+        let max_ok = "a".repeat(64);
+        assert_eq!(validate_peer_name(&max_ok), Ok(max_ok.as_str()));
+    }
+
+    #[test]
+    fn args_peer_cannot_bypass_local_only_lease_or_traverse() {
+        let tmp = std::env::temp_dir().join(format!("minos-peer-scope-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("dev/local/ipc/proc")).unwrap();
+        fs::create_dir_all(tmp.join("dev/builder/ipc/proc")).unwrap();
+        fs::write(tmp.join("dev/builder/ipc/proc/secret-job"), "secret\n").unwrap();
+
+        let (server, policy) = test_server(&tmp);
+        policy.grant_lease(CapabilityLease {
+            lease_id: "local-only".into(),
+            principal: "untrusted-agent".into(),
+            allowed_domains: vec![ToolDomain::Fabric],
+            allowed_peers: vec!["local".into()],
+            allowed_tools: vec!["fabric.*".into()],
+            rid_prefixes: vec![],
+            expires_at_unix: unix_now() + 3600,
+            remaining_calls: None,
+        });
+        policy.grant_lease(CapabilityLease {
+            lease_id: "wildcard".into(),
+            principal: "admin-agent".into(),
+            allowed_domains: vec![ToolDomain::Fabric],
+            allowed_peers: vec!["*".into()],
+            allowed_tools: vec!["fabric.*".into()],
+            rid_prefixes: vec![],
+            expires_at_unix: unix_now() + 3600,
+            remaining_calls: None,
+        });
+
+        // 1. Conflicting args["peer"] vs _minos.peer must be rejected immediately
+        let conflict = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(10)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "fabric.proc.list",
+                    "arguments": {
+                        "peer": "builder",
+                        "_minos": { "lease_id": "local-only", "peer": "local" }
+                    }
+                }),
+            })
+            .unwrap();
+        assert!(conflict.error.is_some());
+        assert!(conflict.result.is_none());
+
+        // 2. args["peer"] alone without _minos.peer must still be gated by PolicyEngine
+        let unleased_peer = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(11)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "fabric.proc.list",
+                    "arguments": {
+                        "peer": "builder",
+                        "_minos": { "lease_id": "local-only" }
+                    }
+                }),
+            })
+            .unwrap();
+        assert_eq!(unleased_peer.error.unwrap().code, -32001);
+
+        // 3. Path traversal in peer is rejected even under wildcard lease
+        for bad_peer in ["../../tmp", "a/b"] {
+            let resp_meta = server
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(12)),
+                    method: "tools/call".into(),
+                    params: json!({
+                        "name": "fabric.proc.list",
+                        "arguments": {
+                            "_minos": { "lease_id": "wildcard", "peer": bad_peer }
+                        }
+                    }),
+                })
+                .unwrap();
+            assert_eq!(resp_meta.error.unwrap().code, -32602);
+
+            let resp_arg = server
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(13)),
+                    method: "tools/call".into(),
+                    params: json!({
+                        "name": "fabric.proc.list",
+                        "arguments": {
+                            "peer": bad_peer,
+                            "_minos": { "lease_id": "wildcard" }
+                        }
+                    }),
+                })
+                .unwrap();
+            assert_eq!(resp_arg.error.unwrap().code, -32602);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn serve_stdio_rejects_oversized_line() {
+        let tmp = std::env::temp_dir().join(format!("minos-line-cap-test-{}", std::process::id()));
+        let (server, _) = test_server(&tmp);
+        let oversized = format!("{}\n", "x".repeat(MAX_LINE_BYTES + 64));
+        let mut out = Vec::new();
+        let res = server.serve_stdio(std::io::Cursor::new(oversized.as_bytes()), &mut out);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     }
 }
