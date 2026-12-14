@@ -59,6 +59,19 @@ if [ -z "$GEN" ]; then
   exit 2
 fi
 
+if ! [[ "$GEN" =~ ^[0-9]+$ ]]; then
+  echo "Error: --gen must match ^[0-9]+$, got: $GEN" >&2
+  exit 2
+fi
+if ! [[ "$CHANNEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "Error: --channel must match ^[A-Za-z0-9._-]+$, got: $CHANNEL" >&2
+  exit 2
+fi
+if ! [[ "$ARCH" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "Error: --arch must match ^[A-Za-z0-9._-]+$, got: $ARCH" >&2
+  exit 2
+fi
+
 # Support legacy `<dir>/publisher/publisher.seed` layout as well as `<dir>/publisher.seed`
 if [ -f "$PUBLISHER_DIR/publisher/publisher.seed" ] && [ ! -f "$PUBLISHER_DIR/publisher.seed" ]; then
   PUBLISHER_DIR="$PUBLISHER_DIR/publisher"
@@ -108,23 +121,21 @@ if [ -z "$REMOTE_HOST" ]; then
   SDBOOT="$STUB_DRV/lib/systemd/boot/efi/systemd-boot${EFI_ARCH}.efi"
   CMDLINE="init=$(readlink -f "$WORK/toplevel")/init iommu.strict=1 minos.state=/mnt/state minos.gen=$GEN minos.cid=$ROOT_CID"
 
-  nix shell nixpkgs#systemdUkify -c sh -ec "
-    ukify build \
-      --linux='$KERNEL_IMG' \
-      --initrd='$WORK/initrd/initrd' \
-      --stub='$STUB' \
-      --os-release='@$WORK/toplevel/etc/os-release' \
-      --cmdline=\"$CMDLINE\" \
-      --output='$WORK/minos-gen${GEN}.efi'
+  nix shell nixpkgs#systemdUkify -c ukify build \
+    --linux="$KERNEL_IMG" \
+    --initrd="$WORK/initrd/initrd" \
+    --stub="$STUB" \
+    --os-release="@$WORK/toplevel/etc/os-release" \
+    --cmdline="$CMDLINE" \
+    --output="$WORK/minos-gen${GEN}.efi"
 
-    ukify build \
-      --linux='$KERNEL_IMG' \
-      --initrd='$WORK/initrd/initrd' \
-      --stub='$STUB' \
-      --os-release='@$WORK/toplevel/etc/os-release' \
-      --cmdline=\"$CMDLINE minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none\" \
-      --output='$WORK/minos-rescue.efi'
-  "
+  nix shell nixpkgs#systemdUkify -c ukify build \
+    --linux="$KERNEL_IMG" \
+    --initrd="$WORK/initrd/initrd" \
+    --stub="$STUB" \
+    --os-release="@$WORK/toplevel/etc/os-release" \
+    --cmdline="$CMDLINE minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none" \
+    --output="$WORK/minos-rescue.efi"
 
   echo "[3/3] Signing release with dedicated OS Publisher ML-DSA-65 key & publishing to $REPO_DIR..."
   mkdir -p "$REPO_DIR/ukis"
@@ -141,19 +152,22 @@ if [ -z "$REMOTE_HOST" ]; then
   cp "$SDBOOT" "$REPO_DIR/ukis/systemd-boot${EFI_ARCH}.efi"
 else
   echo "Syncing MinOS + UXP sources to remote Linux builder ($REMOTE_HOST) and building Gen $GEN..."
-  REMOTE_BASE="/tmp/minos-release-build"
-  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' '$REMOTE_BASE/pub-keys' && chmod 0700 '$REMOTE_BASE/pub-keys'"
+  REMOTE_KEYS="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-pubkeys-XXXXXX")"
+  trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
+  REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
+  trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\'' '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' && chmod 0700 '$REMOTE_BASE' '$REMOTE_KEYS'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
   ssh "$REMOTE_HOST" "ln -sfn '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/UXP'"
-  rsync -az "$PUBLISHER_DIR/" "$REMOTE_HOST:$REMOTE_BASE/pub-keys/"
+  rsync -az --chmod=F600,D700 "$PUBLISHER_DIR/" "$REMOTE_HOST:$REMOTE_KEYS/"
   [ -d "$REPO_DIR" ] && rsync -az "$REPO_DIR/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
 
-  ssh "$REMOTE_HOST" "chmod +x '$REMOTE_BASE/minos/scripts/publish-update.sh' && '$REMOTE_BASE/minos/scripts/publish-update.sh' --gen '$GEN' --publisher-keys '$REMOTE_BASE/pub-keys' --repo '$REMOTE_BASE/repo' --channel '$CHANNEL' --arch '$ARCH'"
+  ssh "$REMOTE_HOST" "chmod +x '$REMOTE_BASE/minos/scripts/publish-update.sh' && '$REMOTE_BASE/minos/scripts/publish-update.sh' --gen '$GEN' --publisher-keys '$REMOTE_KEYS' --repo '$REMOTE_BASE/repo' --channel '$CHANNEL' --arch '$ARCH'"
   mkdir -p "$REPO_DIR"
   rsync -az "$REMOTE_HOST:$REMOTE_BASE/repo/" "$REPO_DIR/"
   # Immediately scrub the OS Publisher seed from the remote builder after signing
-  ssh "$REMOTE_HOST" "rm -rf '$REMOTE_BASE/pub-keys'"
+  ssh "$REMOTE_HOST" "rm -rf '$REMOTE_KEYS'"
 fi
 
 if [ -n "$SYNC_DEST" ]; then

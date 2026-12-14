@@ -652,6 +652,111 @@ fn set_mode_0600(path: &Path) -> Result<(), BootError> {
     Ok(())
 }
 
+fn build_tpm2_pcr_extend(pcr: u32, alg_id: u16, digest: &[u8]) -> Vec<u8> {
+    let command_size = (33 + digest.len()) as u32;
+    let mut cmd = Vec::with_capacity(command_size as usize);
+    cmd.extend_from_slice(&0x8002u16.to_be_bytes()); // TPM_ST_SESSIONS
+    cmd.extend_from_slice(&command_size.to_be_bytes());
+    cmd.extend_from_slice(&0x0000_0182u32.to_be_bytes()); // TPM_CC_PCR_Extend
+    cmd.extend_from_slice(&pcr.to_be_bytes()); // pcrHandle
+    cmd.extend_from_slice(&9u32.to_be_bytes()); // authSize
+    cmd.extend_from_slice(&0x4000_0009u32.to_be_bytes()); // TPM_RS_PW
+    cmd.extend_from_slice(&0u16.to_be_bytes()); // nonceSize
+    cmd.push(0x01u8); // sessionAttributes (continueSession)
+    cmd.extend_from_slice(&0u16.to_be_bytes()); // hmacSize
+    cmd.extend_from_slice(&1u32.to_be_bytes()); // TPML_DIGEST_VALUES.count
+    cmd.extend_from_slice(&alg_id.to_be_bytes());
+    cmd.extend_from_slice(digest);
+    debug_assert_eq!(cmd.len(), command_size as usize);
+    cmd
+}
+
+/// Build a raw `TPM2_PCR_Extend` command packet for the SHA-256 PCR bank (`TPM_ALG_SHA256`).
+pub fn build_tpm2_pcr_extend_sha256(pcr: u32, digest: &[u8; 32]) -> Vec<u8> {
+    build_tpm2_pcr_extend(pcr, 0x000Bu16, digest)
+}
+
+/// Build a raw `TPM2_PCR_Extend` command packet for the SHA-1 PCR bank (`TPM_ALG_SHA1`).
+pub fn build_tpm2_pcr_extend_sha1(pcr: u32, digest: &[u8; 20]) -> Vec<u8> {
+    build_tpm2_pcr_extend(pcr, 0x0004u16, digest)
+}
+
+/// Extract the big-endian `responseCode` from a TPM 2.0 response header (`>= 10` bytes).
+pub fn parse_tpm2_response_code(resp: &[u8]) -> Result<u32, BootError> {
+    if resp.len() < 10 {
+        return Err(BootError::Command(format!(
+            "TPM2 response truncated: expected at least 10 bytes, got {}",
+            resp.len()
+        )));
+    }
+    Ok(u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]))
+}
+
+fn open_tpm2_device() -> Result<Option<(PathBuf, fs::File)>, BootError> {
+    for dev in ["/dev/tpmrm0", "/dev/tpm0"] {
+        let path = Path::new(dev);
+        match fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => return Ok(Some((path.to_path_buf(), file))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(BootError::io(path, e)),
+        }
+    }
+    Ok(None)
+}
+
+fn send_tpm2_command(path: &Path, file: &mut fs::File, cmd: &[u8]) -> Result<u32, BootError> {
+    file.write_all(cmd).map_err(|e| BootError::io(path, e))?;
+    let mut resp = [0u8; 4096];
+    let n = file.read(&mut resp).map_err(|e| BootError::io(path, e))?;
+    parse_tpm2_response_code(&resp[..n])
+}
+
+/// Extend `pcr` with a rescue-mode cap digest so TPM2 policies sealed to normal boot PCR values
+/// (such as PCR 7 Secure Boot state) cannot be unsealed during `minos.rescue=1`.
+pub fn cap_tpm2_pcr(pcr: u32) -> Result<(), BootError> {
+    let Some((dev_path, mut dev)) = open_tpm2_device()? else {
+        tracing::info!(
+            pcr,
+            "no TPM2 device (/dev/tpmrm0 or /dev/tpm0) found; skipping rescue PCR cap"
+        );
+        return Ok(());
+    };
+
+    let cap_digest = *blake3::hash(b"minos-rescue-pcr-cap-v1").as_bytes();
+    let sha256_cmd = build_tpm2_pcr_extend_sha256(pcr, &cap_digest);
+    let rc = send_tpm2_command(&dev_path, &mut dev, &sha256_cmd)?;
+    if rc != 0 {
+        return Err(BootError::Command(format!(
+            "TPM2_PCR_Extend (SHA-256) on PCR {pcr} via {} failed with response code 0x{rc:08x}",
+            dev_path.display()
+        )));
+    }
+
+    let mut sha1_digest = [0u8; 20];
+    sha1_digest.copy_from_slice(&cap_digest[..20]);
+    let sha1_cmd = build_tpm2_pcr_extend_sha1(pcr, &sha1_digest);
+    match send_tpm2_command(&dev_path, &mut dev, &sha1_cmd) {
+        Ok(0) => {}
+        Ok(sha1_rc) => {
+            tracing::debug!(
+                pcr,
+                rc = format_args!("0x{sha1_rc:08x}"),
+                "best-effort SHA-1 TPM2_PCR_Extend returned non-zero (SHA-1 bank likely inactive)"
+            );
+        }
+        Err(e) => {
+            tracing::debug!(
+                pcr,
+                error = %e,
+                "best-effort SHA-1 TPM2_PCR_Extend failed (ignoring)"
+            );
+        }
+    }
+
+    tracing::info!(pcr, device = %dev_path.display(), "capped TPM2 PCR for rescue boot");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +812,62 @@ mod tests {
         assert_eq!(sanitize_subj_hostname("minos-01.local"), "minos-01.local");
         assert_eq!(sanitize_subj_hostname("bad/CN=evil\n"), "badCNevil");
         assert_eq!(sanitize_subj_hostname("///"), "minos");
+    }
+
+    #[test]
+    fn tpm2_pcr_extend_packets_and_response_parser() {
+        let digest = *blake3::hash(b"minos-rescue-pcr-cap-v1").as_bytes();
+        let pkt256 = build_tpm2_pcr_extend_sha256(7, &digest);
+        assert_eq!(pkt256.len(), 65);
+        assert_eq!(
+            &pkt256[..33],
+            &[
+                0x80, 0x02, // TPM_ST_SESSIONS
+                0x00, 0x00, 0x00, 65, // commandSize
+                0x00, 0x00, 0x01, 0x82, // TPM_CC_PCR_Extend
+                0x00, 0x00, 0x00, 0x07, // pcrHandle = 7
+                0x00, 0x00, 0x00, 0x09, // authSize = 9
+                0x40, 0x00, 0x00, 0x09, // TPM_RS_PW
+                0x00, 0x00, // nonceSize = 0
+                0x01, // sessionAttributes = 0x01
+                0x00, 0x00, // hmacSize = 0
+                0x00, 0x00, 0x00, 0x01, // count = 1
+                0x00, 0x0B, // TPM_ALG_SHA256
+            ]
+        );
+        assert_eq!(&pkt256[33..], &digest);
+
+        let mut sha1_digest = [0u8; 20];
+        sha1_digest.copy_from_slice(&digest[..20]);
+        let pkt1 = build_tpm2_pcr_extend_sha1(7, &sha1_digest);
+        assert_eq!(pkt1.len(), 53);
+        assert_eq!(
+            &pkt1[..33],
+            &[
+                0x80, 0x02, // TPM_ST_SESSIONS
+                0x00, 0x00, 0x00, 53, // commandSize
+                0x00, 0x00, 0x01, 0x82, // TPM_CC_PCR_Extend
+                0x00, 0x00, 0x00, 0x07, // pcrHandle = 7
+                0x00, 0x00, 0x00, 0x09, // authSize = 9
+                0x40, 0x00, 0x00, 0x09, // TPM_RS_PW
+                0x00, 0x00, // nonceSize = 0
+                0x01, // sessionAttributes = 0x01
+                0x00, 0x00, // hmacSize = 0
+                0x00, 0x00, 0x00, 0x01, // count = 1
+                0x00, 0x04, // TPM_ALG_SHA1
+            ]
+        );
+        assert_eq!(&pkt1[33..], &sha1_digest);
+
+        // Success response (TPM_RC_SUCCESS = 0)
+        let ok_resp = [0x80, 0x02, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(parse_tpm2_response_code(&ok_resp).unwrap(), 0);
+
+        // Non-zero TPM error (e.g. TPM_RC_VALUE = 0x0000_0084)
+        let err_resp = [0x80, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x84];
+        assert_eq!(parse_tpm2_response_code(&err_resp).unwrap(), 0x0000_0084);
+
+        // Short buffer rejected
+        assert!(parse_tpm2_response_code(&[0x80, 0x01, 0x00]).is_err());
     }
 }

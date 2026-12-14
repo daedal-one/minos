@@ -24,6 +24,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   exit 0
 fi
 
+umask 077
 mkdir -p "$OUT_DIR"
 chmod 0700 "$OUT_DIR"
 

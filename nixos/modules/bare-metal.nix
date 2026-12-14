@@ -14,9 +14,7 @@ let
       "${cfg.bootPackage}/bin/uxp-boot"
     else
       "${self.packages.${system}.uxp-boot}/bin/uxp-boot";
-  pubkeyArgs = lib.concatMapStringsSep " " (
-    p: "--pubkey ${lib.escapeShellArg (toString p)}"
-  ) cfg.publisherPublicKeys;
+  pubkeyArgs = lib.concatMapStringsSep " " (p: "--pubkey ${p}") cfg.publisherPublicKeys;
 
   minosLauncherPkg = self.packages.${system}.minos-launcher;
 
@@ -207,6 +205,36 @@ in
     # systemd-initrd TPM2 + LUKS2 crypttab policy (`tpm2-device=auto` reads the PCR 7 mask from the LUKS2 token).
     boot.initrd.systemd.tpm2.enable = cfg.tpm2AutoUnlock;
 
+    boot.initrd.systemd.storePaths = cfg.publisherPublicKeys;
+
+    # Cap TPM 2.0 PCR 7 before cryptsetup or any rescue/emergency shell runs when booted with
+    # `minos.rescue=1`, invalidating TPM2 PCR 7 auto-unlock regardless of bootloader PCR 11.
+    boot.initrd.systemd.services.minos-rescue-cap-tpm2 = {
+      description = "Cap TPM 2.0 PCR 7 in rescue mode to block sealed LUKS2 key access";
+      unitConfig = {
+        DefaultDependencies = false;
+        ConditionKernelCommandLine = "minos.rescue=1";
+      };
+      wantedBy = [
+        "sysinit.target"
+        "rescue.target"
+        "emergency.target"
+        "cryptsetup-pre.target"
+      ];
+      before = [
+        "cryptsetup-pre.target"
+        "systemd-cryptsetup@state.service"
+        "minos-firstboot-luks.service"
+        "rescue.target"
+        "emergency.target"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${bootBin} cap-tpm2-pcr --pcr 7";
+      };
+    };
+
     boot.initrd.luks.devices."state" = {
       device = "/dev/disk/by-partlabel/MINOS-STATE";
       allowDiscards = true;
@@ -271,23 +299,20 @@ in
       enable = true;
       device = cfg.diskDevice;
     };
-    systemd.repart = lib.mkIf cfg.autoRepart {
-      enable = true;
-      partitions = {
-        "10-esp.conf" = {
-          Type = "esp";
-          Format = "vfat";
-          Label = "MINOS-ESP";
-          SizeMinBytes = "1G";
-          SizeMaxBytes = "1G";
-        };
-        "20-state.conf" = {
-          Type = "linux-generic";
-          Format = "xfs";
-          Label = "MINOS-STATE";
-          Encrypt = if cfg.tpm2AutoUnlock then "tpm2" else "key-file";
-          MakeDirectories = "/persist /persist/current /cache /cache/uxp /cache/uxp/db /cache/uxp/blobs /home";
-        };
+    systemd.repart.partitions = lib.mkIf cfg.autoRepart {
+      "10-esp" = {
+        Type = "esp";
+        Format = "vfat";
+        Label = "MINOS-ESP";
+        SizeMinBytes = "1G";
+        SizeMaxBytes = "1G";
+      };
+      "20-state" = {
+        Type = "linux-generic";
+        Format = "xfs";
+        Label = "MINOS-STATE";
+        Encrypt = if cfg.tpm2AutoUnlock then "tpm2" else "key-file";
+        MakeDirectories = "/persist /persist/current /cache /cache/uxp /cache/uxp/db /cache/uxp/blobs /home";
       };
     };
 
@@ -375,7 +400,10 @@ in
         "boot.mount"
         "mnt-state.mount"
       ];
-      unitConfig.ConditionPathExists = "/boot/EFI/Linux/.firstboot-tpm2.key";
+      unitConfig = {
+        ConditionPathExists = "/boot/EFI/Linux/.firstboot-tpm2.key";
+        ConditionKernelCommandLine = "!minos.rescue=1";
+      };
       path = [
         pkgs.systemd
         pkgs.cryptsetup
@@ -431,11 +459,10 @@ in
 
     # Per-user LUKS2 encrypted home images stored under /mnt/state/home (luksSuspend on sleep).
     services.homed.enable = true;
-    environment.etc."systemd/homed.conf".text = ''
-      [Home]
-      DefaultStorage=luks
-      DefaultFileSystemType=ext4
-    '';
+    services.homed.settings.Home = {
+      DefaultStorage = "luks";
+      DefaultFileSystemType = "ext4";
+    };
 
     # Ephemeral system account hosting the Wayland graphical first-boot onboarding session.
     users.groups.minos-setup = { };

@@ -20,9 +20,9 @@ use uxp_boot::repo::{
     pull_and_stage_update,
 };
 use uxp_boot::secure_boot::{
-    HardwareVaultRecord, ensure_device_secure_boot_keys, escrow_hardware_vault_to_uxp_fabric,
-    generate_luks_recovery_key, load_hardware_vault, provision_esp_secure_boot,
-    save_hardware_vault,
+    HardwareVaultRecord, cap_tpm2_pcr, ensure_device_secure_boot_keys,
+    escrow_hardware_vault_to_uxp_fabric, generate_luks_recovery_key, load_hardware_vault,
+    provision_esp_secure_boot, save_hardware_vault,
 };
 use uxp_boot::stage::{StageUpdateOptions, stage_update};
 use uxp_boot::{BootError, atomic_write_bytes, atomic_write_private_bytes, encode_hex};
@@ -42,6 +42,7 @@ BOOT & LIFECYCLE COMMANDS:
   gen-recovery-key  Generate a high-entropy 8x8-char LUKS2 recovery key for TPM2 zero-setup install
   escrow-secrets    Escrow local hardware-vault.json (LUKS2 recovery + SB keys) to personal UXP fabric
   firstboot-setupd  Run one-time graphical first-boot systemd-homed account provisioning socket
+  cap-tpm2-pcr      Extend a TPM2 PCR with a rescue-mode cap digest (blocks PCR-sealed unlock)
   gc                Garbage-collect unpinned CAS blobs and EROFS images
 
 HYBRID OTA UPDATE COMMANDS:
@@ -123,6 +124,7 @@ fn run_cli(args: &[String]) -> Result<(), BootError> {
         "gen-recovery-key" => cmd_gen_recovery_key(&args[1..]),
         "escrow-secrets" => cmd_escrow_secrets(&args[1..]),
         "firstboot-setupd" => cmd_firstboot_setupd(&args[1..]),
+        "cap-tpm2-pcr" => cmd_cap_tpm2_pcr(&args[1..]),
         "gc" => cmd_gc(&args[1..]),
         other => Err(BootError::Cmdline(format!(
             "unknown command {other:?} (run `uxp-boot --help`)"
@@ -994,6 +996,32 @@ fn cmd_firstboot_setupd(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
     run_firstboot_setupd(&socket_path, &state_dir)
+}
+
+fn cmd_cap_tpm2_pcr(args: &[String]) -> Result<(), BootError> {
+    let mut pcr: u32 = 7;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pcr" => {
+                let raw = next_arg(args, &mut i, "--pcr")?;
+                pcr = raw
+                    .parse::<u32>()
+                    .map_err(|_| BootError::Cmdline(format!("invalid --pcr {raw:?}")))?;
+            }
+            "-h" | "--help" => {
+                println!("Usage: uxp-boot cap-tpm2-pcr [--pcr <N>]");
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown cap-tpm2-pcr flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    cap_tpm2_pcr(pcr)
 }
 
 #[cfg(test)]

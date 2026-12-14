@@ -6,6 +6,7 @@
   bareMetalConfig,
   uxpBoot,
   generation ? 1,
+  publisherSeedFile ? null,
 }:
 let
   system = pkgs.stdenv.hostPlatform.system;
@@ -91,7 +92,10 @@ let
           --output="$out"
       '';
 
-  # 4. Build a ready-to-seed Generation 1 static repository (re-signable with offline keys via `publish-update.sh`)
+  # 4. Build a ready-to-seed Generation 1 static repository.
+  # WARNING: When `publisherSeedFile == null`, this signs with an ephemeral/anonymous keypair;
+  # anonymous bootstrap repos MUST be re-signed via `publish-update.sh` with the user's offline
+  # OS Release Publisher key (`publisher.seed`) before production deployment.
   bootstrapRepo =
     pkgs.runCommand "minos-bootstrap-repo-gen${toString generation}"
       {
@@ -99,7 +103,16 @@ let
       }
       ''
         mkdir -p "$TMPDIR/keys" "$out"
-        uxp-boot keygen --out "$TMPDIR/keys" >/dev/null
+        ${
+          if publisherSeedFile != null then
+            ''SEED_FILE="${publisherSeedFile}"''
+          else
+            ''
+              # Ephemeral anonymous bootstrap keygen (re-signed via `publish-update.sh` with offline publisher key)
+              uxp-boot keygen --out "$TMPDIR/keys" >/dev/null
+              SEED_FILE="$TMPDIR/keys/publisher.seed"
+            ''
+        }
         uxp-boot publish \
           --repo "$out" \
           --store-root /nix/store \
@@ -109,7 +122,7 @@ let
           --gen "${toString generation}" \
           --channel stable \
           --arch "${system}" \
-          --seed "$TMPDIR/keys/publisher.seed"
+          --seed "$SEED_FILE"
         cp "${systemdBootEfi}" "$out/ukis/systemd-boot${efiArch}.efi"
       '';
 in

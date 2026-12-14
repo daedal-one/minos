@@ -52,7 +52,6 @@ let
     ) cfg.publisherPublicKeys}
     for cand in \
       "$STATE_DIR/persist/current/etc/minos/publisher.pub" \
-      "$STATE_DIR/cache/uxp/publisher.pub" \
       "/etc/minos/publisher.pub"; do
       if [ -r "$cand" ]; then
         PUBKEY_ARGS+=(--pubkey "$cand")

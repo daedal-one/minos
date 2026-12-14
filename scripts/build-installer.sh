@@ -50,37 +50,37 @@ if [ ! -f "$REPO_DIR/releases/gen-1.json" ]; then
 fi
 
 # 2. Build the bootable x86_64 zero-setup USB appliance installer ISO
+REPO_ABS="$(CDPATH= cd -- "$REPO_DIR" && pwd)"
 if [ -z "$REMOTE_HOST" ]; then
   echo "Building bootable x86_64 zero-setup USB installer ISO..."
-  ISO_OUT="$(nix build --no-link --print-out-paths --impure --expr "
-    let
-      flake = builtins.getFlake \"path:$MINOS_REPO\";
-    in
-      (flake.lib.mkSignedInstallerIso {
-        system = \"x86_64-linux\";
-        repoPath = ${REPO_DIR};
-      }).config.system.build.isoImage
-  ")"
+  ISO_OUT="$(nix build --no-link --print-out-paths --impure \
+    --argstr flakePath "$MINOS_REPO" \
+    --argstr repoPath "$REPO_ABS" \
+    --expr '{ flakePath, repoPath }: ((builtins.getFlake ("path:" + flakePath)).lib.mkSignedInstallerIso { system = "x86_64-linux"; repoPath = /. + repoPath; }).config.system.build.isoImage'
+  )"
   cp -f "$ISO_OUT"/iso/*.iso "$OUT_ISO"
   chmod 0644 "$OUT_ISO"
 else
   echo "Building bootable x86_64 zero-setup USB installer ISO on $REMOTE_HOST..."
-  REMOTE_BASE="/tmp/minos-release-build"
-  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo'"
+  REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
+  trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' && chmod 0700 '$REMOTE_BASE'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
-  rsync -az "$REPO_DIR/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
+  rsync -az "$REPO_ABS/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
 
-  REMOTE_ISO="$(ssh "$REMOTE_HOST" "nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 --expr '
-    let
-      flake = builtins.getFlake \"path:$REMOTE_BASE/minos\";
-    in
-      (flake.lib.mkSignedInstallerIso {
-        system = \"x86_64-linux\";
-        repoPath = $REMOTE_BASE/repo;
-      }).config.system.build.isoImage
-  ' --override-input uxp path:$REMOTE_BASE/uxp-src --no-write-lock-file")"
-  REMOTE_ISO_FILE="$(ssh "$REMOTE_HOST" "ls '$REMOTE_ISO'/iso/*.iso | head -n1")"
+  REMOTE_ISO="$(ssh "$REMOTE_HOST" "bash -s -- $(printf '%q' "$REMOTE_BASE")" <<'REMOTE_EOF'
+set -euo pipefail
+REMOTE_DIR="$1"
+nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 \
+  --override-input uxp "path:$REMOTE_DIR/uxp-src" \
+  --no-write-lock-file \
+  --argstr flakePath "$REMOTE_DIR/minos" \
+  --argstr repoPath "$REMOTE_DIR/repo" \
+  --expr '{ flakePath, repoPath }: ((builtins.getFlake ("path:" + flakePath)).lib.mkSignedInstallerIso { system = "x86_64-linux"; repoPath = /. + repoPath; }).config.system.build.isoImage'
+REMOTE_EOF
+  )"
+  REMOTE_ISO_FILE="$(ssh "$REMOTE_HOST" "ls $(printf '%q' "$REMOTE_ISO")/iso/*.iso | head -n1")"
   rsync -az --progress "$REMOTE_HOST:$REMOTE_ISO_FILE" "$OUT_ISO"
 fi
 
