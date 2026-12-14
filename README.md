@@ -18,18 +18,30 @@ MinOS maintains **zero downstream patches** to COSMIC components and individual 
 2. **AI & Automation:** `uxp-mcp-bridge` wraps Craft MCP servers behind UXP capability tokens (`/uxp/dev/<host>/ipc/mcp`).
 3. **Desktop UX:** Out-of-tree `libcosmic` binaries (`minos-launcher` and `cosmic-applet-uxp`).
 
+## Zero-Setup Installation & Personal UXP Fabric Updates
+
+Physical installation (`minos-tik`) follows **openSUSE Aeon's upstream `tik` zero-setup appliance flow**, adapted from Aeon's raw Btrfs/`kiwi` image deployment to MinOS's verified two-partition `uxp-boot` architecture:
+
+- **Appliance USB Deploy (`minos-tik`):** Auto-launches on `tty1` with zero partitioning, timezone, user, or URL prompts—auto-detecting internal non-USB storage, asking for a single wipe confirmation, using **TPM 2.0 auto-seal + a 256-bit LUKS2 recovery key** by default (or a passphrase fallback when no TPM 2.0 is present), generating unique **on-device UEFI Secure Boot keys** (`PK`/`KEK`/`db`) inside encrypted `/mnt/state`, and locally PE-signing Generation 1 after verifying the dedicated `ML-DSA-65` OS Release Publisher signature.
+- **First-Boot Graphical Onboarding & UXP Vault Escrow:** Boot #1 seals TPM 2.0 PCR 7 to the live post-reboot Secure Boot state and opens native COSMIC onboarding (`minos-launcher --first-boot`) to provision an encrypted `systemd-homed` `.home` account, pair with your personal UXP fabric in one click, and automatically escrow the LUKS2 recovery key and Secure Boot fingerprints into `.vault/hardware/<device_id>.json`.
+- **Personal UXP Fabric OTA Updates:** New generations (`./scripts/publish-update.sh --gen <N>`) distribute directly over your personal UXP fabric (`~/UXP-Shared/os` -> `/uxp/dev/<publisher>/fs/os`) with no external update URLs; devices verify the OS Release Publisher's `ML-DSA-65` signature (kept separate from the UXP Fabric Admin key), delta-fetch changed CAS blobs, reflink-checkpoint `/persist`, and locally PE-sign the staged UKI with their own `db.key`.
+
 ## Layout
 
 ```text
 minos/
-├── flake.nix                  # Pins nixpkgs, upstream storytold/* flakes, NixOS modules & crates
+├── flake.nix                  # Pins nixpkgs, ArtCraft forks, UXP, NixOS profiles & crates
 ├── Cargo.toml                 # Rust workspace for MinOS native components
 ├── crates/
+│   ├── uxp-boot/              # Verified initrd mount (@uxp-casd), EROFS/CAS builder, on-device SB & OTA
 │   ├── uxp-mcp-bridge/        # Agent-agnostic, capability-gated MCP gateway over UXP
-│   ├── cosmic-applet-uxp/     # Panel applet: fabric peers, active AI leases, revoke, Profile-U
-│   └── minos-launcher/        # Unified launcher + HUD + voice entrypoint (libcosmic)
+│   ├── uxp-clipd/             # UXP clipboard sync daemon
+│   ├── cosmic-applet-uxp/     # Panel applet: fabric peers, AI leases, Profile-U shares & OS updates
+│   └── minos-launcher/        # Unified launcher, HUD, voice entrypoint & first-boot onboarding
 ├── nixos/
-│   └── modules/               # Declarative NixOS modules (COSMIC, UXP, Craft apps, MinOS UX)
+│   ├── modules/               # Declarative NixOS modules (COSMIC, UXP, Craft apps, bare-metal, updates)
+│   └── profiles/              # Bare-metal, zero-setup USB installer (`minos-tik`), and VM profiles
+├── scripts/                   # OS Publisher keygen, UXP fabric release publisher & USB ISO builder
 └── docs/
     ├── system-architecture.md # Disk layout, XFS/OverlayFS/EROFS/FUSE stack, UKI boot, updates & threat model
     └── ux-architecture.md     # Unified launcher/HUD, voice-first model, and UXP trust UX
