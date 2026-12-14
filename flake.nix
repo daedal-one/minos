@@ -223,7 +223,13 @@
         in
         {
           inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway;
-          uxp-boot = mkCrate pkgs "uxp-boot";
+          uxp-boot = (mkCrate pkgs "uxp-boot").overrideAttrs (old: {
+            nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
+              pkgs.openssl
+              pkgs.efitools
+              pkgs.sbsigntool
+            ];
+          });
           bare-metal-erofs = release.erofsBundle;
           bare-metal-uki = release.uki;
           bare-metal-rescue-uki = release.rescueUki;
