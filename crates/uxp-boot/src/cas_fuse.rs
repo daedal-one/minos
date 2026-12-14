@@ -21,9 +21,10 @@ use crate::initrd::CasStore;
 use crate::{BootError, decode_hex_32, encode_hex};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 pub const ROOT_INO: u64 = 1;
@@ -42,13 +43,18 @@ pub struct VerifiedBlobEntry {
     mtime_nsec: u32,
 }
 
+#[derive(Debug, Default)]
+struct ResolverIndex {
+    next_ino: u64,
+    by_cid: HashMap<[u8; 32], u64>,
+    by_ino: HashMap<u64, VerifiedBlobEntry>,
+}
+
 /// Cross-platform CAS resolver backing `@uxp-casd`.
 pub struct CasResolver {
     pub store: CasStore,
     pub upstreams: Vec<String>,
-    next_ino: u64,
-    by_cid: HashMap<[u8; 32], u64>,
-    by_ino: HashMap<u64, VerifiedBlobEntry>,
+    index: Mutex<ResolverIndex>,
 }
 
 impl CasResolver {
@@ -56,9 +62,11 @@ impl CasResolver {
         Self {
             store,
             upstreams,
-            next_ino: FIRST_BLOB_INO,
-            by_cid: HashMap::new(),
-            by_ino: HashMap::new(),
+            index: Mutex::new(ResolverIndex {
+                next_ino: FIRST_BLOB_INO,
+                by_cid: HashMap::new(),
+                by_ino: HashMap::new(),
+            }),
         }
     }
 
@@ -82,13 +90,23 @@ impl CasResolver {
         }
     }
 
-    pub fn get_by_ino(&self, ino: u64) -> Option<&VerifiedBlobEntry> {
-        self.by_ino.get(&ino)
+    pub fn get_by_ino(&self, ino: u64) -> Option<VerifiedBlobEntry> {
+        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        index.by_ino.get(&ino).cloned()
+    }
+
+    /// Assign or return the stable inode number for `cid`.
+    pub fn intern_blob_ino(&self, cid: [u8; 32]) -> u64 {
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        intern_blob_ino_locked(&mut index, cid)
     }
 
     /// Resolve, verify (or lazily fetch + verify), and cache a blob under `expected_shard`.
+    ///
+    /// Upstream hydration and streaming BLAKE3 verification run without holding `self.index` so
+    /// slow cold fetches never stall concurrent warm `/nix/store` lookups.
     pub fn lookup_blob(
-        &mut self,
+        &self,
         expected_shard: u8,
         name: &str,
     ) -> Result<Option<VerifiedBlobEntry>, BootError> {
@@ -117,26 +135,24 @@ impl CasResolver {
         let (mtime_sec, mtime_nsec) = file_mtime(&meta);
         let size = meta.len();
 
-        if let Some(&ino) = self.by_cid.get(&cid)
-            && let Some(existing) = self.by_ino.get(&ino)
-            && existing.size == size
-            && existing.mtime_sec == mtime_sec
-            && existing.mtime_nsec == mtime_nsec
         {
-            return Ok(Some(existing.clone()));
+            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&ino) = index.by_cid.get(&cid)
+                && let Some(existing) = index.by_ino.get(&ino)
+                && existing.size == size
+                && existing.mtime_sec == mtime_sec
+                && existing.mtime_nsec == mtime_nsec
+            {
+                return Ok(Some(existing.clone()));
+            }
         }
 
-        // Stream-verify BLAKE3 digest in 64 KiB chunks so large blobs never spike initrd RAM.
+        // Stream-verify BLAKE3 digest in 64 KiB chunks outside the lock so large blobs / slow disks
+        // never spike initrd RAM or block warm cached lookups.
         verify_blob_file_streaming(&path, &cid, &cid_hex)?;
 
-        let ino = if let Some(&existing_ino) = self.by_cid.get(&cid) {
-            existing_ino
-        } else {
-            let assigned = self.next_ino;
-            self.next_ino += 1;
-            self.by_cid.insert(cid, assigned);
-            assigned
-        };
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let ino = intern_blob_ino_locked(&mut index, cid);
 
         let entry = VerifiedBlobEntry {
             ino,
@@ -147,7 +163,7 @@ impl CasResolver {
             mtime_sec,
             mtime_nsec,
         };
-        self.by_ino.insert(ino, entry.clone());
+        index.by_ino.insert(ino, entry.clone());
         Ok(Some(entry))
     }
 
@@ -175,6 +191,17 @@ impl CasResolver {
     }
 }
 
+fn intern_blob_ino_locked(index: &mut ResolverIndex, cid: [u8; 32]) -> u64 {
+    if let Some(&existing_ino) = index.by_cid.get(&cid) {
+        existing_ino
+    } else {
+        let assigned = index.next_ino;
+        index.next_ino += 1;
+        index.by_cid.insert(cid, assigned);
+        assigned
+    }
+}
+
 fn file_mtime(meta: &fs::Metadata) -> (u64, u32) {
     match meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
         Some(d) => (d.as_secs(), d.subsec_nanos()),
@@ -182,13 +209,13 @@ fn file_mtime(meta: &fs::Metadata) -> (u64, u32) {
     }
 }
 
-/// Stream-verify a file on disk against its expected 32-byte BLAKE3 CID using 64 KiB buffers.
-pub fn verify_blob_file_streaming(
+/// Stream-verify an already-opened file against its expected 32-byte BLAKE3 CID.
+pub fn verify_file_digest_matches(
+    file: &mut File,
     path: &Path,
     expected_cid: &[u8; 32],
     cid_hex: &str,
 ) -> Result<u64, BootError> {
-    let mut file = File::open(path).map_err(|e| BootError::io(path, e))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -208,10 +235,105 @@ pub fn verify_blob_file_streaming(
     Ok(total)
 }
 
+/// Stream-verify a file on disk against its expected 32-byte BLAKE3 CID using 64 KiB buffers.
+pub fn verify_blob_file_streaming(
+    path: &Path,
+    expected_cid: &[u8; 32],
+    cid_hex: &str,
+) -> Result<u64, BootError> {
+    let mut file = File::open(path).map_err(|e| BootError::io(path, e))?;
+    verify_file_digest_matches(&mut file, path, expected_cid, cid_hex)
+}
+
+/// Open a backing `File` for a verified blob entry, always re-verifying its BLAKE3 digest on open.
+///
+/// For blobs `<= MAX_SEALED_MEMFD_BYTES` on Linux when `use_sealed_memfd` is enabled, copies into
+/// a sealed `memfd` and fails closed on `IntegrityMismatch` or I/O errors (falling back to
+/// verified direct `File` open only if `memfd_create` itself returns `ENOSYS`).
+pub fn open_verified_backing_file(
+    blob: &VerifiedBlobEntry,
+    use_sealed_memfd: bool,
+) -> Result<File, BootError> {
+    #[cfg(target_os = "linux")]
+    if use_sealed_memfd && blob.size <= MAX_SEALED_MEMFD_BYTES {
+        match linux_fuse::create_sealed_memfd(blob) {
+            Ok(mem_file) => return Ok(mem_file),
+            Err(BootError::Io { path, source })
+                if path == Path::new("memfd_create")
+                    && source.raw_os_error() == Some(libc::ENOSYS) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_sealed_memfd;
+
+    open_and_verify_backing_file(blob)
+}
+
+fn open_and_verify_backing_file(blob: &VerifiedBlobEntry) -> Result<File, BootError> {
+    let mut file = File::open(&blob.path).map_err(|e| BootError::io(&blob.path, e))?;
+    verify_file_digest_matches(&mut file, &blob.path, &blob.cid, &blob.cid_hex)?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| BootError::io(&blob.path, e))?;
+    Ok(file)
+}
+
+/// Collect `FUSE_READDIR` entries for `nodeid`, interning blob inodes in `resolver` so
+/// `d_ino == st_ino` across `FUSE_READDIR` and `FUSE_LOOKUP`.
+pub fn build_readdir_entries(resolver: &CasResolver, nodeid: u64) -> Vec<(u64, u32, String)> {
+    let mut out = Vec::new();
+    if nodeid == ROOT_INO {
+        out.push((ROOT_INO, libc::DT_DIR as u32, ".".into()));
+        out.push((ROOT_INO, libc::DT_DIR as u32, "..".into()));
+        for shard in 0u8..=255 {
+            out.push((
+                CasResolver::shard_to_ino(shard),
+                libc::DT_DIR as u32,
+                format!("{shard:02x}"),
+            ));
+        }
+    } else if let Some(shard) = CasResolver::ino_to_shard(nodeid) {
+        out.push((nodeid, libc::DT_DIR as u32, ".".into()));
+        out.push((ROOT_INO, libc::DT_DIR as u32, "..".into()));
+        let shard_dir = resolver.store.blobs_dir.join(format!("{shard:02x}"));
+        if let Ok(rd) = fs::read_dir(shard_dir) {
+            let mut names: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect();
+            names.sort();
+            for name in names {
+                if let Ok(cid) = decode_hex_32(&name)
+                    && cid[0] == shard
+                {
+                    let ino = resolver.intern_blob_ino(cid);
+                    out.push((ino, libc::DT_REG as u32, name));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Fetch a relative repository path (e.g. `channels/x86_64-linux/stable.json` or `blobs/ab/<cid>`)
 /// from a live `uxp-agent` control socket (`uxp-sock://<sock>::home/<prefix>` or
-/// `uxp-sock://<sock>::peer/<peer>/<prefix>`), a mounted `/uxp` path, or a local directory.
+/// `uxp-sock://<sock>::peer/<peer>/<prefix>`), an HTTPS URL (`http://` requires
+/// `UXP_CAS_ALLOW_INSECURE_HTTP=1`), a mounted `/uxp` path, or a local directory.
 pub fn fetch_upstream_object(source: &str, rel_path: &str) -> Result<Vec<u8>, BootError> {
+    let allow_insecure = std::env::var("UXP_CAS_ALLOW_INSECURE_HTTP")
+        .ok()
+        .as_deref()
+        == Some("1");
+    fetch_upstream_object_with_options(source, rel_path, allow_insecure)
+}
+
+/// Variant of `fetch_upstream_object` accepting an explicit insecure-HTTP override for tests.
+pub fn fetch_upstream_object_with_options(
+    source: &str,
+    rel_path: &str,
+    allow_insecure_http: bool,
+) -> Result<Vec<u8>, BootError> {
     let trimmed = source.trim().trim_end_matches('/');
     let clean_rel = rel_path.trim_start_matches('/');
 
@@ -219,19 +341,35 @@ pub fn fetch_upstream_object(source: &str, rel_path: &str) -> Result<Vec<u8>, Bo
         return fetch_via_uxp_agent_socket(rest, clean_rel);
     }
 
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") && !allow_insecure_http {
+        return Err(BootError::Cmdline(format!(
+            "refusing insecure http:// upstream URL {trimmed:?}; use https:// or set UXP_CAS_ALLOW_INSECURE_HTTP=1"
+        )));
+    }
+
+    if lower.starts_with("https://") || lower.starts_with("http://") {
         let url = format!("{trimmed}/{clean_rel}");
+        let proto = if allow_insecure_http {
+            "=http,https"
+        } else {
+            "=https"
+        };
         let out = Command::new("curl")
             .args([
                 "-fsSL",
+                "--proto",
+                proto,
+                "--proto-redir",
+                proto,
                 "--connect-timeout",
                 "10",
                 "--max-time",
-                "60",
+                "20",
                 "--max-filesize",
                 "268435456",
                 "--retry",
-                "2",
+                "1",
                 &url,
             ])
             .output()
@@ -349,6 +487,8 @@ pub mod linux_fuse {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::FileExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
 
     // FUSE 7.x opcodes
     const FUSE_LOOKUP: u32 = 1;
@@ -395,16 +535,34 @@ pub mod linux_fuse {
 
     struct OpenHandle {
         file: File,
+        fuse_dev: Arc<File>,
         backing_id: Option<i32>,
     }
 
+    impl Drop for OpenHandle {
+        fn drop(&mut self) {
+            if let Some(bid) = self.backing_id {
+                close_passthrough(self.fuse_dev.as_raw_fd(), bid);
+            }
+        }
+    }
+
+    struct FuseJob {
+        opcode: u32,
+        unique: u64,
+        nodeid: u64,
+        body: Vec<u8>,
+    }
+
     /// Mount `/dev/fuse` at `mount_dir` and serve verified CAS blobs until unmounted.
-    pub fn serve_cas_fuse(mut resolver: CasResolver, mount_dir: &Path) -> Result<(), BootError> {
-        let mut fuse_dev = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/fuse")
-            .map_err(|e| BootError::io("/dev/fuse", e))?;
+    pub fn serve_cas_fuse(resolver: CasResolver, mount_dir: &Path) -> Result<(), BootError> {
+        let fuse_dev = Arc::new(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fuse")
+                .map_err(|e| BootError::io("/dev/fuse", e))?,
+        );
 
         let opts = format!(
             "fd={},rootmode=40000,user_id=0,group_id=0,allow_other,default_permissions",
@@ -412,18 +570,52 @@ pub mod linux_fuse {
         );
         mount_fuse_fs("uxp-casd", mount_dir, "fuse.uxp-casd", &opts)?;
 
-        let mut passthrough_enabled = false;
-        let mut next_fh: u64 = 1;
-        let mut handles: HashMap<u64, OpenHandle> = HashMap::new();
-        let mut buf = vec![0u8; 256 * 1024];
+        let resolver = Arc::new(resolver);
+        let passthrough_enabled = Arc::new(AtomicBool::new(false));
+        let next_fh = Arc::new(AtomicU64::new(1));
+        let handles: Arc<Mutex<HashMap<u64, Arc<OpenHandle>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
-        loop {
-            let n = match fuse_dev.read(&mut buf) {
-                Ok(0) => break,
+        const WORKER_COUNT: usize = 4;
+        let (tx, rx) = mpsc::channel::<FuseJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(WORKER_COUNT);
+        for _ in 0..WORKER_COUNT {
+            let rx = Arc::clone(&rx);
+            let resolver = Arc::clone(&resolver);
+            let fuse_dev = Arc::clone(&fuse_dev);
+            let handles = Arc::clone(&handles);
+            let next_fh = Arc::clone(&next_fh);
+            let passthrough_enabled = Arc::clone(&passthrough_enabled);
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else { break };
+                    handle_fuse_job(
+                        job,
+                        &resolver,
+                        &fuse_dev,
+                        &handles,
+                        &next_fh,
+                        passthrough_enabled.load(Ordering::Acquire),
+                    );
+                }
+            }));
+        }
+
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut destroy_unique: Option<u64> = None;
+
+        let loop_res: Result<(), BootError> = loop {
+            let n = match (&*fuse_dev).read(&mut buf) {
+                Ok(0) => break Ok(()),
                 Ok(n) => n,
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => break,
-                Err(e) => return Err(BootError::io("/dev/fuse", e)),
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => break Ok(()),
+                Err(e) => break Err(BootError::io("/dev/fuse", e)),
             };
             if n < 40 {
                 continue;
@@ -439,294 +631,333 @@ pub mod linux_fuse {
                 FUSE_FORGET | FUSE_BATCH_FORGET => continue,
 
                 FUSE_INIT => {
-                    if body.len() < 16 {
-                        write_error(&mut fuse_dev, unique, libc::EINVAL);
-                        continue;
-                    }
-                    let in_minor = u32::from_ne_bytes(body[4..8].try_into().unwrap());
-                    let in_flags = u32::from_ne_bytes(body[12..16].try_into().unwrap());
-                    let in_flags2 = if (in_flags & FUSE_INIT_EXT) != 0 && body.len() >= 20 {
-                        u32::from_ne_bytes(body[16..20].try_into().unwrap())
-                    } else {
-                        0
-                    };
-
-                    let mut out_flags = in_flags
-                        & (FUSE_ASYNC_READ
-                            | FUSE_BIG_WRITES
-                            | FUSE_MAX_PAGES
-                            | FUSE_CACHE_SYMLINKS
-                            | FUSE_INIT_EXT);
-                    let mut out_flags2 = 0u32;
-                    let mut max_stack_depth = 0u32;
-
-                    if (in_flags & FUSE_INIT_EXT) != 0 && (in_flags2 & FUSE_PASSTHROUGH_FLAG2) != 0
-                    {
-                        out_flags |= FUSE_INIT_EXT;
-                        out_flags2 |= FUSE_PASSTHROUGH_FLAG2;
-                        max_stack_depth = 1;
-                        passthrough_enabled = true;
-                    }
-
-                    // fuse_init_out is 64 bytes (total packet 80 bytes with 16-byte header)
-                    let mut out = [0u8; 64];
-                    out[0..4].copy_from_slice(&7u32.to_ne_bytes()); // major = 7
-                    out[4..8].copy_from_slice(&in_minor.min(40).to_ne_bytes());
-                    out[8..12].copy_from_slice(&(1024u32 * 1024).to_ne_bytes()); // max_readahead 1 MiB
-                    out[12..16].copy_from_slice(&out_flags.to_ne_bytes());
-                    out[16..18].copy_from_slice(&64u16.to_ne_bytes()); // max_background
-                    out[18..20].copy_from_slice(&48u16.to_ne_bytes()); // congestion_threshold
-                    out[20..24].copy_from_slice(&(128u32 * 1024).to_ne_bytes()); // max_write
-                    out[24..28].copy_from_slice(&1u32.to_ne_bytes()); // time_gran
-                    out[28..30].copy_from_slice(&32u16.to_ne_bytes()); // max_pages (128 KiB)
-                    out[32..36].copy_from_slice(&out_flags2.to_ne_bytes());
-                    out[36..40].copy_from_slice(&max_stack_depth.to_ne_bytes());
-                    write_reply(&mut fuse_dev, unique, &out);
-                }
-
-                FUSE_LOOKUP => {
-                    let name_bytes = body.split(|&b| b == 0).next().unwrap_or(&[]);
-                    let Ok(name) = std::str::from_utf8(name_bytes) else {
-                        write_error(&mut fuse_dev, unique, libc::ENOENT);
-                        continue;
-                    };
-
-                    if nodeid == ROOT_INO {
-                        if let Some(shard) = CasResolver::parse_shard_name(name) {
-                            let ino = CasResolver::shard_to_ino(shard);
-                            let entry = encode_entry_out(ino, libc::S_IFDIR | 0o555, 2, 0);
-                            write_reply(&mut fuse_dev, unique, &entry);
-                        } else {
-                            write_error(&mut fuse_dev, unique, libc::ENOENT);
-                        }
-                    } else if let Some(shard) = CasResolver::ino_to_shard(nodeid) {
-                        match resolver.lookup_blob(shard, name) {
-                            Ok(Some(blob)) => {
-                                let entry =
-                                    encode_entry_out(blob.ino, libc::S_IFREG | 0o444, 1, blob.size);
-                                write_reply(&mut fuse_dev, unique, &entry);
-                            }
-                            Ok(None) => write_error(&mut fuse_dev, unique, libc::ENOENT),
-                            Err(BootError::IntegrityMismatch { cid }) => {
-                                tracing::error!(cid = %cid, "CAS integrity mismatch; failing closed with EIO");
-                                write_error(&mut fuse_dev, unique, libc::EIO);
-                            }
-                            Err(e) => {
-                                tracing::warn!("CAS lookup error: {e}");
-                                write_error(&mut fuse_dev, unique, libc::EIO);
-                            }
-                        }
-                    } else {
-                        write_error(&mut fuse_dev, unique, libc::ENOENT);
-                    }
-                }
-
-                FUSE_GETATTR => {
-                    if nodeid == ROOT_INO {
-                        let attr = encode_attr_out(ROOT_INO, libc::S_IFDIR | 0o555, 258, 0);
-                        write_reply(&mut fuse_dev, unique, &attr);
-                    } else if CasResolver::ino_to_shard(nodeid).is_some() {
-                        let attr = encode_attr_out(nodeid, libc::S_IFDIR | 0o555, 2, 0);
-                        write_reply(&mut fuse_dev, unique, &attr);
-                    } else if let Some(blob) = resolver.get_by_ino(nodeid) {
-                        let attr = encode_attr_out(blob.ino, libc::S_IFREG | 0o444, 1, blob.size);
-                        write_reply(&mut fuse_dev, unique, &attr);
-                    } else {
-                        write_error(&mut fuse_dev, unique, libc::ENOENT);
-                    }
-                }
-
-                // OverlayFS checks xattrs on lower layers; MUST return ENODATA (not ENOSYS).
-                FUSE_GETXATTR | FUSE_LISTXATTR => {
-                    write_error(&mut fuse_dev, unique, libc::ENODATA);
-                }
-
-                FUSE_ACCESS => {
-                    if body.len() >= 4 {
-                        let mask = u32::from_ne_bytes(body[0..4].try_into().unwrap()) as i32;
-                        if (mask & libc::W_OK) != 0 {
-                            write_error(&mut fuse_dev, unique, libc::EROFS);
-                        } else {
-                            write_reply(&mut fuse_dev, unique, &[]);
-                        }
-                    } else {
-                        write_reply(&mut fuse_dev, unique, &[]);
-                    }
-                }
-
-                FUSE_OPEN => {
-                    if body.len() < 4 {
-                        write_error(&mut fuse_dev, unique, libc::EINVAL);
-                        continue;
-                    }
-                    let flags = u32::from_ne_bytes(body[0..4].try_into().unwrap()) as i32;
-                    if (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0 {
-                        write_error(&mut fuse_dev, unique, libc::EROFS);
-                        continue;
-                    }
-                    let Some(blob) = resolver.get_by_ino(nodeid).cloned() else {
-                        write_error(&mut fuse_dev, unique, libc::ENOENT);
-                        continue;
-                    };
-
-                    let backing_file = match open_verified_backing_file(&blob, passthrough_enabled)
-                    {
-                        Ok(f) => f,
-                        Err(BootError::IntegrityMismatch { .. }) => {
-                            write_error(&mut fuse_dev, unique, libc::EIO);
-                            continue;
-                        }
-                        Err(_) => {
-                            write_error(&mut fuse_dev, unique, libc::EIO);
-                            continue;
-                        }
-                    };
-
-                    let mut open_flags = FOPEN_KEEP_CACHE;
-                    let mut backing_id_out: i32 = 0;
-                    let mut registered_backing: Option<i32> = None;
-
-                    if passthrough_enabled {
-                        if let Some(bid) =
-                            try_register_passthrough(fuse_dev.as_raw_fd(), backing_file.as_raw_fd())
-                        {
-                            open_flags |= FOPEN_PASSTHROUGH;
-                            backing_id_out = bid;
-                            registered_backing = Some(bid);
-                        }
-                    }
-
-                    let fh = next_fh;
-                    next_fh += 1;
-                    handles.insert(
-                        fh,
-                        OpenHandle {
-                            file: backing_file,
-                            backing_id: registered_backing,
-                        },
-                    );
-
-                    let mut out = [0u8; 16];
-                    out[0..8].copy_from_slice(&fh.to_ne_bytes());
-                    out[8..12].copy_from_slice(&open_flags.to_ne_bytes());
-                    out[12..16].copy_from_slice(&backing_id_out.to_ne_bytes());
-                    write_reply(&mut fuse_dev, unique, &out);
-                }
-
-                FUSE_READ => {
-                    if body.len() < 20 {
-                        write_error(&mut fuse_dev, unique, libc::EINVAL);
-                        continue;
-                    }
-                    let fh = u64::from_ne_bytes(body[0..8].try_into().unwrap());
-                    let offset = u64::from_ne_bytes(body[8..16].try_into().unwrap());
-                    let size = u32::from_ne_bytes(body[16..20].try_into().unwrap()) as usize;
-
-                    let Some(handle) = handles.get(&fh) else {
-                        write_error(&mut fuse_dev, unique, libc::EBADF);
-                        continue;
-                    };
-
-                    let cap = size.min(128 * 1024);
-                    let mut data = vec![0u8; cap];
-                    match read_full_at(&handle.file, &mut data, offset) {
-                        Ok(read_n) => {
-                            write_reply(&mut fuse_dev, unique, &data[..read_n]);
-                        }
-                        Err(_) => write_error(&mut fuse_dev, unique, libc::EIO),
-                    }
-                }
-
-                FUSE_FLUSH => {
-                    write_reply(&mut fuse_dev, unique, &[]);
-                }
-
-                FUSE_RELEASE => {
-                    if body.len() >= 8 {
-                        let fh = u64::from_ne_bytes(body[0..8].try_into().unwrap());
-                        if let Some(handle) = handles.remove(&fh)
-                            && let Some(bid) = handle.backing_id
-                        {
-                            close_passthrough(fuse_dev.as_raw_fd(), bid);
-                        }
-                    }
-                    write_reply(&mut fuse_dev, unique, &[]);
-                }
-
-                FUSE_OPENDIR => {
-                    if nodeid == ROOT_INO || CasResolver::ino_to_shard(nodeid).is_some() {
-                        let out = [0u8; 16];
-                        write_reply(&mut fuse_dev, unique, &out);
-                    } else {
-                        write_error(&mut fuse_dev, unique, libc::ENOTDIR);
-                    }
-                }
-
-                FUSE_READDIR => {
-                    if body.len() < 20 {
-                        write_error(&mut fuse_dev, unique, libc::EINVAL);
-                        continue;
-                    }
-                    let offset = u64::from_ne_bytes(body[8..16].try_into().unwrap()) as usize;
-                    let max_size = u32::from_ne_bytes(body[16..20].try_into().unwrap()) as usize;
-
-                    let entries = collect_dir_entries(&resolver, nodeid);
-                    let mut out = Vec::new();
-                    for (idx, (ino, typ, name)) in entries.iter().enumerate().skip(offset) {
-                        let rec = encode_dirent(*ino, (idx + 1) as u64, *typ, name.as_bytes());
-                        if out.len() + rec.len() > max_size {
-                            break;
-                        }
-                        out.extend_from_slice(&rec);
-                    }
-                    write_reply(&mut fuse_dev, unique, &out);
-                }
-
-                FUSE_RELEASEDIR => {
-                    write_reply(&mut fuse_dev, unique, &[]);
-                }
-
-                FUSE_STATFS => {
-                    let mut out = [0u8; 80];
-                    out[40..44].copy_from_slice(&4096u32.to_ne_bytes()); // bsize
-                    out[44..48].copy_from_slice(&255u32.to_ne_bytes()); // namelen
-                    out[48..52].copy_from_slice(&4096u32.to_ne_bytes()); // frsize
-                    write_reply(&mut fuse_dev, unique, &out);
+                    handle_fuse_init(&fuse_dev, unique, body, &passthrough_enabled);
                 }
 
                 FUSE_DESTROY => {
-                    for (_, handle) in handles.drain() {
-                        if let Some(bid) = handle.backing_id {
-                            close_passthrough(fuse_dev.as_raw_fd(), bid);
-                        }
-                    }
-                    write_reply(&mut fuse_dev, unique, &[]);
-                    break;
+                    destroy_unique = Some(unique);
+                    break Ok(());
                 }
 
                 _ => {
-                    write_error(&mut fuse_dev, unique, libc::ENOSYS);
+                    let _ = tx.send(FuseJob {
+                        opcode,
+                        unique,
+                        nodeid,
+                        body: body.to_vec(),
+                    });
                 }
             }
+        };
+
+        drop(tx);
+        for worker in workers {
+            let _ = worker.join();
         }
-        Ok(())
+        {
+            let mut guard = handles.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+        }
+        if let Some(unique) = destroy_unique {
+            write_reply(&fuse_dev, unique, &[]);
+        }
+        loop_res
     }
 
-    fn open_verified_backing_file(
-        blob: &VerifiedBlobEntry,
-        use_sealed_memfd: bool,
-    ) -> Result<File, BootError> {
-        if use_sealed_memfd && blob.size <= MAX_SEALED_MEMFD_BYTES {
-            if let Ok(mem_file) = create_sealed_memfd(blob) {
-                return Ok(mem_file);
+    fn handle_fuse_init(
+        fuse_dev: &File,
+        unique: u64,
+        body: &[u8],
+        passthrough_enabled: &AtomicBool,
+    ) {
+        if body.len() < 16 {
+            write_error(fuse_dev, unique, libc::EINVAL);
+            return;
+        }
+        let in_minor = u32::from_ne_bytes(body[4..8].try_into().unwrap());
+        let in_flags = u32::from_ne_bytes(body[12..16].try_into().unwrap());
+        let in_flags2 = if (in_flags & FUSE_INIT_EXT) != 0 && body.len() >= 20 {
+            u32::from_ne_bytes(body[16..20].try_into().unwrap())
+        } else {
+            0
+        };
+
+        let mut out_flags = in_flags
+            & (FUSE_ASYNC_READ
+                | FUSE_BIG_WRITES
+                | FUSE_MAX_PAGES
+                | FUSE_CACHE_SYMLINKS
+                | FUSE_INIT_EXT);
+        let mut out_flags2 = 0u32;
+        let mut max_stack_depth = 0u32;
+
+        if (in_flags & FUSE_INIT_EXT) != 0 && (in_flags2 & FUSE_PASSTHROUGH_FLAG2) != 0 {
+            out_flags |= FUSE_INIT_EXT;
+            out_flags2 |= FUSE_PASSTHROUGH_FLAG2;
+            max_stack_depth = 1;
+            passthrough_enabled.store(true, Ordering::Release);
+        }
+
+        // fuse_init_out is 64 bytes (total packet 80 bytes with 16-byte header)
+        let mut out = [0u8; 64];
+        out[0..4].copy_from_slice(&7u32.to_ne_bytes()); // major = 7
+        out[4..8].copy_from_slice(&in_minor.min(40).to_ne_bytes());
+        out[8..12].copy_from_slice(&(1024u32 * 1024).to_ne_bytes()); // max_readahead 1 MiB
+        out[12..16].copy_from_slice(&out_flags.to_ne_bytes());
+        out[16..18].copy_from_slice(&64u16.to_ne_bytes()); // max_background
+        out[18..20].copy_from_slice(&48u16.to_ne_bytes()); // congestion_threshold
+        out[20..24].copy_from_slice(&(128u32 * 1024).to_ne_bytes()); // max_write
+        out[24..28].copy_from_slice(&1u32.to_ne_bytes()); // time_gran
+        out[28..30].copy_from_slice(&32u16.to_ne_bytes()); // max_pages (128 KiB)
+        out[32..36].copy_from_slice(&out_flags2.to_ne_bytes());
+        out[36..40].copy_from_slice(&max_stack_depth.to_ne_bytes());
+        write_reply(fuse_dev, unique, &out);
+    }
+
+    fn handle_fuse_job(
+        job: FuseJob,
+        resolver: &CasResolver,
+        fuse_dev: &Arc<File>,
+        handles: &Mutex<HashMap<u64, Arc<OpenHandle>>>,
+        next_fh: &AtomicU64,
+        passthrough_enabled: bool,
+    ) {
+        let FuseJob {
+            opcode,
+            unique,
+            nodeid,
+            body,
+        } = job;
+        match opcode {
+            FUSE_LOOKUP => {
+                let name_bytes = body.split(|&b| b == 0).next().unwrap_or(&[]);
+                let Ok(name) = std::str::from_utf8(name_bytes) else {
+                    write_error(fuse_dev, unique, libc::ENOENT);
+                    return;
+                };
+
+                if nodeid == ROOT_INO {
+                    if let Some(shard) = CasResolver::parse_shard_name(name) {
+                        let ino = CasResolver::shard_to_ino(shard);
+                        let entry = encode_entry_out(ino, libc::S_IFDIR | 0o555, 2, 0);
+                        write_reply(fuse_dev, unique, &entry);
+                    } else {
+                        write_error(fuse_dev, unique, libc::ENOENT);
+                    }
+                } else if let Some(shard) = CasResolver::ino_to_shard(nodeid) {
+                    match resolver.lookup_blob(shard, name) {
+                        Ok(Some(blob)) => {
+                            let entry =
+                                encode_entry_out(blob.ino, libc::S_IFREG | 0o444, 1, blob.size);
+                            write_reply(fuse_dev, unique, &entry);
+                        }
+                        Ok(None) => write_error(fuse_dev, unique, libc::ENOENT),
+                        Err(BootError::IntegrityMismatch { cid }) => {
+                            tracing::error!(
+                                cid = %cid,
+                                "CAS integrity mismatch; failing closed with EIO"
+                            );
+                            write_error(fuse_dev, unique, libc::EIO);
+                        }
+                        Err(e) => {
+                            tracing::warn!("CAS lookup error: {e}");
+                            write_error(fuse_dev, unique, libc::EIO);
+                        }
+                    }
+                } else {
+                    write_error(fuse_dev, unique, libc::ENOENT);
+                }
+            }
+
+            FUSE_GETATTR => {
+                if nodeid == ROOT_INO {
+                    let attr = encode_attr_out(ROOT_INO, libc::S_IFDIR | 0o555, 258, 0);
+                    write_reply(fuse_dev, unique, &attr);
+                } else if CasResolver::ino_to_shard(nodeid).is_some() {
+                    let attr = encode_attr_out(nodeid, libc::S_IFDIR | 0o555, 2, 0);
+                    write_reply(fuse_dev, unique, &attr);
+                } else if let Some(blob) = resolver.get_by_ino(nodeid) {
+                    let attr = encode_attr_out(blob.ino, libc::S_IFREG | 0o444, 1, blob.size);
+                    write_reply(fuse_dev, unique, &attr);
+                } else {
+                    write_error(fuse_dev, unique, libc::ENOENT);
+                }
+            }
+
+            // OverlayFS checks xattrs on lower layers; MUST return ENODATA (not ENOSYS).
+            FUSE_GETXATTR | FUSE_LISTXATTR => {
+                write_error(fuse_dev, unique, libc::ENODATA);
+            }
+
+            FUSE_ACCESS => {
+                if body.len() >= 4 {
+                    let mask = u32::from_ne_bytes(body[0..4].try_into().unwrap()) as i32;
+                    if (mask & libc::W_OK) != 0 {
+                        write_error(fuse_dev, unique, libc::EROFS);
+                    } else {
+                        write_reply(fuse_dev, unique, &[]);
+                    }
+                } else {
+                    write_reply(fuse_dev, unique, &[]);
+                }
+            }
+
+            FUSE_OPEN => {
+                if body.len() < 4 {
+                    write_error(fuse_dev, unique, libc::EINVAL);
+                    return;
+                }
+                let flags = u32::from_ne_bytes(body[0..4].try_into().unwrap()) as i32;
+                if (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0 {
+                    write_error(fuse_dev, unique, libc::EROFS);
+                    return;
+                }
+                let Some(blob) = resolver.get_by_ino(nodeid) else {
+                    write_error(fuse_dev, unique, libc::ENOENT);
+                    return;
+                };
+
+                let backing_file = match open_verified_backing_file(&blob, passthrough_enabled) {
+                    Ok(f) => f,
+                    Err(BootError::IntegrityMismatch { cid }) => {
+                        tracing::error!(
+                            cid = %cid,
+                            "CAS integrity mismatch on open; failing closed with EIO"
+                        );
+                        write_error(fuse_dev, unique, libc::EIO);
+                        return;
+                    }
+                    Err(_) => {
+                        write_error(fuse_dev, unique, libc::EIO);
+                        return;
+                    }
+                };
+
+                let mut open_flags = FOPEN_KEEP_CACHE;
+                let mut backing_id_out: i32 = 0;
+                let mut registered_backing: Option<i32> = None;
+
+                if passthrough_enabled {
+                    if let Some(bid) =
+                        try_register_passthrough(fuse_dev.as_raw_fd(), backing_file.as_raw_fd())
+                    {
+                        open_flags |= FOPEN_PASSTHROUGH;
+                        backing_id_out = bid;
+                        registered_backing = Some(bid);
+                    }
+                }
+
+                let fh = next_fh.fetch_add(1, Ordering::Relaxed);
+                let handle = Arc::new(OpenHandle {
+                    file: backing_file,
+                    fuse_dev: Arc::clone(fuse_dev),
+                    backing_id: registered_backing,
+                });
+                handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(fh, handle);
+
+                let mut out = [0u8; 16];
+                out[0..8].copy_from_slice(&fh.to_ne_bytes());
+                out[8..12].copy_from_slice(&open_flags.to_ne_bytes());
+                out[12..16].copy_from_slice(&backing_id_out.to_ne_bytes());
+                write_reply(fuse_dev, unique, &out);
+            }
+
+            FUSE_READ => {
+                if body.len() < 20 {
+                    write_error(fuse_dev, unique, libc::EINVAL);
+                    return;
+                }
+                let fh = u64::from_ne_bytes(body[0..8].try_into().unwrap());
+                let offset = u64::from_ne_bytes(body[8..16].try_into().unwrap());
+                let size = u32::from_ne_bytes(body[16..20].try_into().unwrap()) as usize;
+
+                let handle = {
+                    let guard = handles.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.get(&fh).cloned()
+                };
+                let Some(handle) = handle else {
+                    write_error(fuse_dev, unique, libc::EBADF);
+                    return;
+                };
+
+                let cap = size.min(128 * 1024);
+                let mut data = vec![0u8; cap];
+                match read_full_at(&handle.file, &mut data, offset) {
+                    Ok(read_n) => {
+                        write_reply(fuse_dev, unique, &data[..read_n]);
+                    }
+                    Err(_) => write_error(fuse_dev, unique, libc::EIO),
+                }
+            }
+
+            FUSE_FLUSH => {
+                write_reply(fuse_dev, unique, &[]);
+            }
+
+            FUSE_RELEASE => {
+                if body.len() >= 8 {
+                    let fh = u64::from_ne_bytes(body[0..8].try_into().unwrap());
+                    let _removed = handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&fh);
+                }
+                write_reply(fuse_dev, unique, &[]);
+            }
+
+            FUSE_OPENDIR => {
+                if nodeid == ROOT_INO || CasResolver::ino_to_shard(nodeid).is_some() {
+                    let out = [0u8; 16];
+                    write_reply(fuse_dev, unique, &out);
+                } else {
+                    write_error(fuse_dev, unique, libc::ENOTDIR);
+                }
+            }
+
+            FUSE_READDIR => {
+                if body.len() < 20 {
+                    write_error(fuse_dev, unique, libc::EINVAL);
+                    return;
+                }
+                let offset = u64::from_ne_bytes(body[8..16].try_into().unwrap()) as usize;
+                let max_size = u32::from_ne_bytes(body[16..20].try_into().unwrap()) as usize;
+
+                let entries = build_readdir_entries(resolver, nodeid);
+                let mut out = Vec::new();
+                for (idx, (ino, typ, name)) in entries.iter().enumerate().skip(offset) {
+                    let rec = encode_dirent(*ino, (idx + 1) as u64, *typ, name.as_bytes());
+                    if out.len() + rec.len() > max_size {
+                        break;
+                    }
+                    out.extend_from_slice(&rec);
+                }
+                write_reply(fuse_dev, unique, &out);
+            }
+
+            FUSE_RELEASEDIR => {
+                write_reply(fuse_dev, unique, &[]);
+            }
+
+            FUSE_STATFS => {
+                let mut out = [0u8; 80];
+                out[40..44].copy_from_slice(&4096u32.to_ne_bytes()); // bsize
+                out[44..48].copy_from_slice(&255u32.to_ne_bytes()); // namelen
+                out[48..52].copy_from_slice(&4096u32.to_ne_bytes()); // frsize
+                write_reply(fuse_dev, unique, &out);
+            }
+
+            _ => {
+                write_error(fuse_dev, unique, libc::ENOSYS);
             }
         }
-        File::open(&blob.path).map_err(|e| BootError::io(&blob.path, e))
     }
 
     /// Copy warm blobs `<= 16 MiB` into a write/resize-sealed Linux `memfd` and verify BLAKE3
     /// while copying so CAS bytes can never be mutated behind a `FUSE_PASSTHROUGH` FD.
-    fn create_sealed_memfd(blob: &VerifiedBlobEntry) -> Result<File, BootError> {
+    pub(super) fn create_sealed_memfd(blob: &VerifiedBlobEntry) -> Result<File, BootError> {
         let cname = CString::new("uxp-cas-blob").unwrap();
         let fd = unsafe {
             libc::memfd_create(
@@ -742,12 +973,19 @@ pub mod linux_fuse {
 
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
         loop {
             let n = disk_file
                 .read(&mut buf)
                 .map_err(|e| BootError::io(&blob.path, e))?;
             if n == 0 {
                 break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_SEALED_MEMFD_BYTES {
+                return Err(BootError::IntegrityMismatch {
+                    cid: blob.cid_hex.clone(),
+                });
             }
             hasher.update(&buf[..n]);
             mem_file
@@ -766,6 +1004,9 @@ pub mod linux_fuse {
         if rc < 0 {
             return Err(BootError::io("fcntl(F_ADD_SEALS)", std::io::Error::last_os_error()));
         }
+        mem_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| BootError::io("memfd", e))?;
         Ok(mem_file)
     }
 
@@ -804,41 +1045,6 @@ pub mod linux_fuse {
             }
         }
         Ok(total)
-    }
-
-    fn collect_dir_entries(resolver: &CasResolver, nodeid: u64) -> Vec<(u64, u32, String)> {
-        let mut out = Vec::new();
-        if nodeid == ROOT_INO {
-            out.push((ROOT_INO, libc::DT_DIR as u32, ".".into()));
-            out.push((ROOT_INO, libc::DT_DIR as u32, "..".into()));
-            for shard in 0u8..=255 {
-                out.push((
-                    CasResolver::shard_to_ino(shard),
-                    libc::DT_DIR as u32,
-                    format!("{shard:02x}"),
-                ));
-            }
-        } else if let Some(shard) = CasResolver::ino_to_shard(nodeid) {
-            out.push((nodeid, libc::DT_DIR as u32, ".".into()));
-            out.push((ROOT_INO, libc::DT_DIR as u32, "..".into()));
-            let shard_dir = resolver.store.blobs_dir.join(format!("{shard:02x}"));
-            if let Ok(rd) = fs::read_dir(shard_dir) {
-                let mut names: Vec<String> = rd
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .collect();
-                names.sort();
-                for (i, name) in names.into_iter().enumerate() {
-                    out.push((
-                        FIRST_BLOB_INO + (u64::from(shard) << 24) + i as u64,
-                        libc::DT_REG as u32,
-                        name,
-                    ));
-                }
-            }
-        }
-        out
     }
 
     fn encode_dirent(ino: u64, off: u64, typ: u32, name: &[u8]) -> Vec<u8> {
@@ -885,7 +1091,7 @@ pub mod linux_fuse {
         out
     }
 
-    fn write_reply(fuse_dev: &mut File, unique: u64, payload: &[u8]) {
+    fn write_reply(mut fuse_dev: &File, unique: u64, payload: &[u8]) {
         let total_len = (16 + payload.len()) as u32;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&total_len.to_ne_bytes());
@@ -895,7 +1101,7 @@ pub mod linux_fuse {
         let _ = fuse_dev.write_vectored(&slices);
     }
 
-    fn write_error(fuse_dev: &mut File, unique: u64, errno: i32) {
+    fn write_error(mut fuse_dev: &File, unique: u64, errno: i32) {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&16u32.to_ne_bytes());
         hdr[4..8].copy_from_slice(&(-errno.abs()).to_ne_bytes());
@@ -952,7 +1158,7 @@ mod tests {
         let cid_b = upstream_store.write_verified_blob(payload_b).unwrap();
         let hex_b = encode_hex(&cid_b);
 
-        let mut resolver =
+        let resolver =
             CasResolver::new(local_store.clone(), vec![upstream_repo.to_string_lossy().into()]);
 
         // 1. Warm lookup verifies and assigns stable inode
@@ -975,5 +1181,159 @@ mod tests {
         fs::write(local_store.blob_path(&hex_a), b"TAMPERED BYTES!!").unwrap();
         let err = resolver.lookup_blob(cid_a[0], &hex_a).unwrap_err();
         assert!(matches!(err, BootError::IntegrityMismatch { .. }));
+    }
+
+    #[test]
+    fn open_verified_backing_file_rejects_post_lookup_corruption_for_small_and_large_blobs() {
+        let tmp = TempDir::new().unwrap();
+        let store = CasStore::new(tmp.path().join("blobs"));
+        let resolver = CasResolver::new(store.clone(), Vec::new());
+
+        // 1. Small blob (<= 16 MiB)
+        let small_payload = vec![0x42u8; 4096];
+        let small_cid = store.write_verified_blob(&small_payload).unwrap();
+        let small_hex = encode_hex(&small_cid);
+        let small_entry = resolver
+            .lookup_blob(small_cid[0], &small_hex)
+            .unwrap()
+            .expect("small blob should resolve");
+
+        // 2. Large blob (> 16 MiB)
+        let mut large_payload = vec![0x55u8; (MAX_SEALED_MEMFD_BYTES as usize) + 128];
+        large_payload[0] = 0xAA;
+        let large_cid = store.write_verified_blob(&large_payload).unwrap();
+        let large_hex = encode_hex(&large_cid);
+        let large_entry = resolver
+            .lookup_blob(large_cid[0], &large_hex)
+            .unwrap()
+            .expect("large blob should resolve");
+
+        // Uncorrupted opens succeed and verify cleanly
+        {
+            let mut f = open_verified_backing_file(&small_entry, true).unwrap();
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got, small_payload);
+        }
+        {
+            let mut f = open_verified_backing_file(&large_entry, true).unwrap();
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got.len(), large_payload.len());
+            assert_eq!(got[0], 0xAA);
+        }
+
+        // Flip 1 byte on disk (preserving exact file size) AFTER lookup_blob cached the entry!
+        let mut corrupt_small = small_payload;
+        corrupt_small[123] ^= 0xff;
+        fs::write(&small_entry.path, &corrupt_small).unwrap();
+
+        let mut corrupt_large = large_payload;
+        corrupt_large[MAX_SEALED_MEMFD_BYTES as usize + 10] ^= 0xff;
+        fs::write(&large_entry.path, &corrupt_large).unwrap();
+
+        assert!(matches!(
+            open_verified_backing_file(&small_entry, true),
+            Err(BootError::IntegrityMismatch { .. })
+        ));
+        assert!(matches!(
+            open_verified_backing_file(&small_entry, false),
+            Err(BootError::IntegrityMismatch { .. })
+        ));
+        assert!(matches!(
+            open_verified_backing_file(&large_entry, true),
+            Err(BootError::IntegrityMismatch { .. })
+        ));
+
+        // Direct verify_file_digest_matches check
+        let mut f = File::open(&small_entry.path).unwrap();
+        assert!(matches!(
+            verify_file_digest_matches(&mut f, &small_entry.path, &small_entry.cid, &small_entry.cid_hex),
+            Err(BootError::IntegrityMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn readdir_and_lookup_assign_identical_inodes() {
+        let tmp = TempDir::new().unwrap();
+        let store = CasStore::new(tmp.path().join("blobs"));
+
+        // Find two payloads landing in the same 0x00..=0xff shard
+        let mut seen: HashMap<u8, (Vec<u8>, [u8; 32])> = HashMap::new();
+        let mut pair = None;
+        for i in 0u64..10_000 {
+            let payload = format!("shard-collision-probe-{i}").into_bytes();
+            let cid = *blake3::hash(&payload).as_bytes();
+            if let Some((prev_payload, prev_cid)) = seen.get(&cid[0]) {
+                pair = Some(((prev_payload.clone(), *prev_cid), (payload, cid)));
+                break;
+            }
+            seen.insert(cid[0], (payload, cid));
+        }
+        let ((p1, cid1), (p2, cid2)) = pair.expect("should find two blobs sharing a shard");
+        assert_eq!(cid1[0], cid2[0]);
+        let shard = cid1[0];
+        let shard_ino = CasResolver::shard_to_ino(shard);
+
+        store.write_verified_blob(&p1).unwrap();
+        store.write_verified_blob(&p2).unwrap();
+        let hex1 = encode_hex(&cid1);
+        let hex2 = encode_hex(&cid2);
+
+        // Order A: FUSE_READDIR first, then FUSE_LOOKUP
+        let resolver_a = CasResolver::new(store.clone(), Vec::new());
+        let entries_a = build_readdir_entries(&resolver_a, shard_ino);
+        let d_ino1 = entries_a
+            .iter()
+            .find(|(_, _, n)| n == &hex1)
+            .map(|(ino, _, _)| *ino)
+            .expect("hex1 in readdir");
+        let d_ino2 = entries_a
+            .iter()
+            .find(|(_, _, n)| n == &hex2)
+            .map(|(ino, _, _)| *ino)
+            .expect("hex2 in readdir");
+        let st_ino1 = resolver_a.lookup_blob(shard, &hex1).unwrap().unwrap().ino;
+        let st_ino2 = resolver_a.lookup_blob(shard, &hex2).unwrap().unwrap().ino;
+        assert_eq!(d_ino1, st_ino1);
+        assert_eq!(d_ino2, st_ino2);
+        assert_ne!(d_ino1, d_ino2);
+
+        // Order B: FUSE_LOOKUP on one blob first, then FUSE_READDIR, then FUSE_LOOKUP on second
+        let resolver_b = CasResolver::new(store, Vec::new());
+        let st_b1 = resolver_b.lookup_blob(shard, &hex1).unwrap().unwrap().ino;
+        let entries_b = build_readdir_entries(&resolver_b, shard_ino);
+        let d_b1 = entries_b
+            .iter()
+            .find(|(_, _, n)| n == &hex1)
+            .map(|(ino, _, _)| *ino)
+            .unwrap();
+        let d_b2 = entries_b
+            .iter()
+            .find(|(_, _, n)| n == &hex2)
+            .map(|(ino, _, _)| *ino)
+            .unwrap();
+        let st_b2 = resolver_b.lookup_blob(shard, &hex2).unwrap().unwrap().ino;
+        assert_eq!(d_b1, st_b1);
+        assert_eq!(d_b2, st_b2);
+    }
+
+    #[test]
+    fn fetch_upstream_object_rejects_insecure_http_by_default() {
+        let err = fetch_upstream_object_with_options(
+            "http://127.0.0.1:9/repo",
+            "blobs/00/deadbeef",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BootError::Cmdline(_)));
+
+        let err_upper = fetch_upstream_object_with_options(
+            "HTTP://example.com/repo",
+            "blobs/00/deadbeef",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_upper, BootError::Cmdline(_)));
     }
 }

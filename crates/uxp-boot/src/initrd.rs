@@ -131,6 +131,9 @@ impl CasStore {
 /// Verify cmdline authorization, prepare `/run/uxp/os.erofs`, and build the mount plan.
 pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootError> {
     let cmdline: BootCmdline = parse_cmdline_file(&opts.cmdline_path)?;
+    validate_mount_path_component("minos.state", &cmdline.state_dir)?;
+    validate_mount_path_component("run-dir", &opts.run_dir)?;
+
     let mut state_dir = cmdline.state_dir.clone();
     if !state_dir.exists() {
         let under_sysroot = opts.sysroot.join(
@@ -142,6 +145,8 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
             state_dir = under_sysroot;
         }
     }
+    validate_mount_path_component("state_dir", &state_dir)?;
+
     let mut effective_cmdline = cmdline.clone();
     effective_cmdline.state_dir = state_dir.clone();
 
@@ -152,9 +157,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
     let mut effective_keys = opts.trusted_keys.clone();
     if effective_keys.is_empty() {
         let persisted_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
-        if persisted_pub.exists()
-            && let Ok(loaded) = crate::release::load_public_keys(&[persisted_pub])
-        {
+        if let Some(loaded) = load_trusted_persisted_pubkeys(&persisted_pub) {
             effective_keys = loaded;
         }
     }
@@ -184,6 +187,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
     }
 
     let os_erofs_path = opts.run_dir.join("os.erofs");
+    let os_erofs_mount_dir = opts.run_dir.join("os.erofs.mnt");
     let cas_mount_dir = opts.run_dir.join("cas");
     // Always pass the canonical post-switch-root `/mnt/state/cache/uxp/blobs` path to `@uxp-casd`
     // (bridged in initrd via `/mnt/state -> /sysroot/mnt/state`) so `@uxp-casd` keeps working
@@ -197,7 +201,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
     let sysroot_nix_store = opts.sysroot.join("nix/store");
     let overlay_options = format!(
         "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}",
-        os_erofs_path.display(),
+        os_erofs_mount_dir.display(),
         cas_mount_dir.display()
     );
 
@@ -251,6 +255,69 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         upstreams: opts.upstreams.clone(),
         restored_persist_from,
     })
+}
+
+fn validate_mount_path_component(label: &str, path: &Path) -> Result<(), BootError> {
+    let raw = path.to_string_lossy();
+    if raw.contains(',') || raw.contains(':') || raw.contains('\n') || raw.contains('\0') {
+        return Err(BootError::Cmdline(format!(
+            "{label} path {path:?} contains forbidden mount option character (',', ':', '\\n', or '\\0')"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b',' | b':' | b'\n' | b'\0'))
+        {
+            return Err(BootError::Cmdline(format!(
+                "{label} path contains forbidden mount option byte"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Load `persist/current/etc/minos/publisher.pub` only if it is a regular, non-symlink file with
+/// safe ownership/permissions (and NEVER fall back to mutable `cache/uxp/publisher.pub`).
+fn load_trusted_persisted_pubkeys(persisted_pub: &Path) -> Option<Vec<[u8; PUBKEY_LEN]>> {
+    let meta = fs::symlink_metadata(persisted_pub).ok()?;
+    if !meta.file_type().is_file() {
+        tracing::warn!(
+            path = %persisted_pub.display(),
+            "ignoring non-regular persisted publisher.pub"
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        let mode = meta.mode();
+        if euid == 0 {
+            if meta.uid() != 0 || (mode & 0o022) != 0 {
+                tracing::warn!(
+                    path = %persisted_pub.display(),
+                    uid = meta.uid(),
+                    mode = format_args!("{mode:o}"),
+                    "ignoring persisted publisher.pub not strictly root-owned"
+                );
+                return None;
+            }
+        } else if (meta.uid() != 0 && meta.uid() != euid) || (mode & 0o002) != 0 {
+            tracing::warn!(
+                path = %persisted_pub.display(),
+                uid = meta.uid(),
+                mode = format_args!("{mode:o}"),
+                "ignoring world-writable or foreign-owned persisted publisher.pub"
+            );
+            return None;
+        }
+    }
+    crate::release::load_public_keys(&[persisted_pub.to_path_buf()]).ok()
 }
 
 fn load_candidate_release(
@@ -447,6 +514,53 @@ mod linux_exec {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    struct MountGuard {
+        child: Option<Child>,
+        mounted_paths: Vec<PathBuf>,
+        committed: bool,
+    }
+
+    impl MountGuard {
+        fn new(child: Child) -> Self {
+            Self {
+                child: Some(child),
+                mounted_paths: Vec::new(),
+                committed: false,
+            }
+        }
+
+        fn push_mount(&mut self, path: PathBuf) {
+            self.mounted_paths.push(path);
+        }
+
+        fn commit(mut self) {
+            self.committed = true;
+            self.child = None;
+            self.mounted_paths.clear();
+        }
+    }
+
+    impl Drop for MountGuard {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            for mp in self.mounted_paths.iter().rev() {
+                if let Ok(c_mp) = CString::new(mp.as_os_str().as_bytes()) {
+                    unsafe {
+                        let _ = libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH);
+                    }
+                }
+            }
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
     pub fn execute_mounts(plan: &MountPlan) -> Result<(), BootError> {
         // In systemd-initrd, `fileSystems."/mnt/state".neededForBoot = true` mounts XFS at
@@ -460,24 +574,32 @@ mod linux_exec {
 
         let exe = std::env::current_exe().map_err(|e| BootError::io("self", e))?;
         let mut cmd = build_casd_command(&exe, plan);
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| BootError::Command(format!("failed to spawn {}: {e}", plan.casd_arg0)))?;
+        let mut guard = MountGuard::new(child);
 
-        // Wait deterministically up to 5s for @uxp-casd to mount /run/uxp/cas before stacking OverlayFS.
+        // Poll `/proc/mounts` every 20ms up to 5s until `/run/uxp/cas` appears OR `@uxp-casd` exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut mounted = false;
-        for _ in 0..500 {
+        loop {
             if is_mountpoint(&plan.cas_mount_dir) {
                 mounted = true;
                 break;
             }
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Some(child_ref) = guard.child.as_mut()
+                && let Ok(Some(status)) = child_ref.try_wait()
+            {
+                guard.child = None;
                 return Err(BootError::Command(format!(
                     "{} exited prematurely with status {status}",
                     plan.casd_arg0
                 )));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         if !mounted {
             return Err(BootError::Command(format!(
@@ -486,10 +608,12 @@ mod linux_exec {
                 plan.cas_mount_dir.display()
             )));
         }
+        guard.push_mount(plan.cas_mount_dir.clone());
 
         fs::create_dir_all(&plan.sysroot).map_err(|e| BootError::io(&plan.sysroot, e))?;
         if !is_mountpoint(&plan.sysroot) {
             sys_mount("none", &plan.sysroot, "tmpfs", 0, Some("mode=0755"))?;
+            guard.push_mount(plan.sysroot.clone());
         }
 
         let erofs_mnt = plan
@@ -507,21 +631,18 @@ mod linux_exec {
         if !erofs_status.success() {
             return Err(BootError::Command("failed to mount EROFS metadata image".into()));
         }
+        guard.push_mount(erofs_mnt);
 
         fs::create_dir_all(&plan.sysroot_nix_store)
             .map_err(|e| BootError::io(&plan.sysroot_nix_store, e))?;
-        let overlay_opts = format!(
-            "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}",
-            erofs_mnt.display(),
-            plan.cas_mount_dir.display()
-        );
         sys_mount(
             "overlay",
             &plan.sysroot_nix_store,
             "overlay",
             libc::MS_RDONLY,
-            Some(&overlay_opts),
+            Some(&plan.overlay_options),
         )?;
+        guard.push_mount(plan.sysroot_nix_store.clone());
 
         for bm in &plan.bind_mounts {
             if bm.is_file {
@@ -542,8 +663,10 @@ mod linux_exec {
                 fs::create_dir_all(&bm.target).map_err(|e| BootError::io(&bm.target, e))?;
             }
             sys_mount(&bm.source, &bm.target, "none", libc::MS_BIND, None)?;
+            guard.push_mount(bm.target.clone());
         }
 
+        guard.commit();
         Ok(())
     }
 
@@ -701,7 +824,7 @@ mod tests {
 
         let expected_overlay = format!(
             "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}",
-            run_dir.join("os.erofs").display(),
+            run_dir.join("os.erofs.mnt").display(),
             run_dir.join("cas").display()
         );
         assert_eq!(plan.overlay_options, expected_overlay);
@@ -713,5 +836,135 @@ mod tests {
             .collect();
         assert_eq!(argv[0], "--casd");
         assert_eq!(plan.sysroot_nix_store, sysroot.join("nix/store"));
+    }
+
+    #[test]
+    fn initrd_rejects_comma_and_colon_in_state_dir_and_run_dir() {
+        let tmp = TempDir::new().unwrap();
+        let cid_hex = encode_hex(&digest(10));
+
+        for bad in ["state,rw", "state:upper", "state\nbad"] {
+            let cmdline_file = tmp.path().join("cmdline-bad-state");
+            let bad_state = tmp.path().join(bad);
+            fs::write(
+                &cmdline_file,
+                format!(
+                    "minos.gen=1 minos.cid={cid_hex} \"minos.state={}\"",
+                    bad_state.display()
+                ),
+            )
+            .unwrap();
+            let err = prepare_initrd_plan(&InitrdMountOptions {
+                cmdline_path: cmdline_file,
+                sysroot: tmp.path().join("sysroot"),
+                run_dir: tmp.path().join("run/uxp"),
+                dry_run: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(matches!(err, BootError::Cmdline(_)), "expected Cmdline error for {bad:?}, got {err:?}");
+        }
+
+        assert!(matches!(
+            validate_mount_path_component("state_dir", Path::new("/tmp/a\0b")),
+            Err(BootError::Cmdline(_))
+        ));
+
+        for bad in ["run,dir", "run:dir", "run\ndir"] {
+            let cmdline_file = tmp.path().join("cmdline-ok-state");
+            let ok_state = tmp.path().join("ok-state");
+            fs::create_dir_all(&ok_state).unwrap();
+            fs::write(
+                &cmdline_file,
+                format!("minos.gen=1 minos.cid={cid_hex} minos.state={}", ok_state.display()),
+            )
+            .unwrap();
+            let err = prepare_initrd_plan(&InitrdMountOptions {
+                cmdline_path: cmdline_file,
+                sysroot: tmp.path().join("sysroot"),
+                run_dir: tmp.path().join(bad),
+                dry_run: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(matches!(err, BootError::Cmdline(_)), "expected Cmdline error for {bad:?}, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn initrd_ignores_mutable_cache_publisher_pub_and_uses_persisted_root_pub() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let run_dir = tmp.path().join("run/uxp");
+        let sysroot = tmp.path().join("sysroot");
+        let cmdline_file = tmp.path().join("cmdline");
+
+        let seed = [0x99; 32];
+        let pk = public_key_from_seed(&seed);
+        let cid1 = digest(1);
+        let cid1_hex = encode_hex(&cid1);
+
+        let rel1 = sign_release(
+            ReleaseStatement {
+                generation: 1,
+                root_cid: cid1,
+                uki_hash: digest(101),
+                timestamp: 1000,
+            },
+            &seed,
+        )
+        .unwrap();
+        let rel_path = tmp.path().join("release.json");
+        crate::atomic_write_json(&rel_path, &rel1).unwrap();
+
+        ensure_state_layout(&state).unwrap();
+        // Place publisher.pub ONLY in mutable cache/uxp/publisher.pub -> MUST be ignored!
+        let mutable_pub = state.join("cache/uxp/publisher.pub");
+        fs::write(&mutable_pub, pk).unwrap();
+
+        fs::write(
+            &cmdline_file,
+            format!("minos.gen=1 minos.cid={cid1_hex} minos.state={}", state.display()),
+        )
+        .unwrap();
+
+        let err = prepare_initrd_plan(&InitrdMountOptions {
+            cmdline_path: cmdline_file.clone(),
+            sysroot: sysroot.clone(),
+            run_dir: run_dir.clone(),
+            release_path: Some(rel_path.clone()),
+            trusted_keys: vec![],
+            upstreams: vec![],
+            dry_run: true,
+            now: 1000,
+        })
+        .unwrap_err();
+        assert!(matches!(err, BootError::InvalidSignature));
+
+        // Now place publisher.pub under persist/current/etc/minos/publisher.pub -> admitted!
+        let persisted_pub = state.join("persist/current/etc/minos/publisher.pub");
+        fs::create_dir_all(persisted_pub.parent().unwrap()).unwrap();
+        fs::write(&persisted_pub, pk).unwrap();
+
+        let plan = prepare_initrd_plan(&InitrdMountOptions {
+            cmdline_path: cmdline_file,
+            sysroot,
+            run_dir: run_dir.clone(),
+            release_path: Some(rel_path),
+            trusted_keys: vec![],
+            upstreams: vec![],
+            dry_run: true,
+            now: 1000,
+        })
+        .unwrap();
+        assert_eq!(plan.generation, 1);
+        assert_eq!(
+            plan.overlay_options,
+            format!(
+                "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}",
+                run_dir.join("os.erofs.mnt").display(),
+                run_dir.join("cas").display()
+            )
+        );
     }
 }
