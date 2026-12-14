@@ -104,11 +104,7 @@ if [ -z "$REMOTE_HOST" ]; then
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.system.build.initialRamdisk" --out-link "$WORK/initrd"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel" --out-link "$WORK/kernel"
 
-  ROOT_CID="$("$WORK/uxp-boot/bin/uxp-boot" build-erofs \
-    --store-root /nix/store \
-    --paths-file "$WORK/erofs/store-paths" \
-    --blobs "$WORK/blobs" \
-    --out "$WORK/os.erofs")"
+  ROOT_CID="$(cat "$WORK/erofs/root-cid")"
 
   EFI_ARCH="x64"
   [ "$ARCH" = "aarch64-linux" ] && EFI_ARCH="aa64"
@@ -117,24 +113,29 @@ if [ -z "$REMOTE_HOST" ]; then
 
   echo "[2/3] Assembling canonical UKIs for generation $GEN (cid=$ROOT_CID)..."
   STUB_DRV="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemd.outPath")"
+  nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemdUkify" --out-link "$WORK/ukify"
+  BASE_PARAMS="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" --apply 'ps: builtins.concatStringsSep " " (builtins.filter (p: !(builtins.substring 0 10 p == "minos.gen=") && !(builtins.substring 0 10 p == "minos.cid=")) ps)' "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelParams")"
+  UNAME_VER="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel.modDirVersion")"
   STUB="$STUB_DRV/lib/systemd/boot/efi/linux${EFI_ARCH}.efi.stub"
   SDBOOT="$STUB_DRV/lib/systemd/boot/efi/systemd-boot${EFI_ARCH}.efi"
-  CMDLINE="init=$(readlink -f "$WORK/toplevel")/init iommu.strict=1 minos.state=/mnt/state minos.gen=$GEN minos.cid=$ROOT_CID"
+  CMDLINE="init=$(readlink -f "$WORK/toplevel")/init $BASE_PARAMS minos.gen=$GEN minos.cid=$ROOT_CID"
 
-  nix shell nixpkgs#systemdUkify -c ukify build \
+  "$WORK/ukify/bin/ukify" build \
     --linux="$KERNEL_IMG" \
     --initrd="$WORK/initrd/initrd" \
     --stub="$STUB" \
     --os-release="@$WORK/toplevel/etc/os-release" \
     --cmdline="$CMDLINE" \
+    --uname="$UNAME_VER" \
     --output="$WORK/minos-gen${GEN}.efi"
 
-  nix shell nixpkgs#systemdUkify -c ukify build \
+  "$WORK/ukify/bin/ukify" build \
     --linux="$KERNEL_IMG" \
     --initrd="$WORK/initrd/initrd" \
     --stub="$STUB" \
     --os-release="@$WORK/toplevel/etc/os-release" \
     --cmdline="$CMDLINE minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none" \
+    --uname="$UNAME_VER" \
     --output="$WORK/minos-rescue.efi"
 
   echo "[3/3] Signing release with dedicated OS Publisher ML-DSA-65 key & publishing to $REPO_DIR..."

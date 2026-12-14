@@ -217,7 +217,7 @@ fn provision_homed_account(req: &mut FirstBootUserRequest, state_dir: &Path) -> 
             .arg("--fs-type=ext4")
             .arg(format!("--image-path={}", image_path.display()))
             .arg(format!("--real-name={real_name}"))
-            .arg("--member-of=wheel,video,audio,networkmanager,input")
+            .arg("--member-of=wheel,users,video,audio,networkmanager,input")
             .env("NEWPASSWORD", &req.password)
             .stdin(Stdio::null())
             .output();
@@ -246,7 +246,44 @@ fn provision_homed_account(req: &mut FirstBootUserRequest, state_dir: &Path) -> 
     let marker = minos_var.join("setup-complete");
     atomic_write_bytes(&marker, format!("{user}\n").as_bytes())
         .map_err(|e| format!("Failed writing setup-complete marker: {e}"))?;
+
+    #[cfg(unix)]
+    ensure_uxp_mountpoint_owner(&user);
+
     Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_uxp_mountpoint_owner(user: &str) {
+    use std::ffi::CString;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mount_dir = Path::new("/uxp");
+    let Ok(meta) = fs::symlink_metadata(mount_dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(out) = Command::new("id").args(["-u", user]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(uid) = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<libc::uid_t>()
+    else {
+        return;
+    };
+    if let Ok(c_path) = CString::new("/uxp") {
+        let rc = unsafe { libc::chown(c_path.as_ptr(), uid, 0) };
+        if rc != 0 {
+            tracing::warn!("failed setting /uxp ownership to uid {uid}");
+        }
+    }
+    let _ = fs::set_permissions(mount_dir, fs::Permissions::from_mode(0o755));
 }
 
 #[cfg(test)]

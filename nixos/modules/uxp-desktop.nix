@@ -16,7 +16,7 @@ in
     mountOwner = lib.mkOption {
       type = lib.types.str;
       default = if config.users.users ? minos then "minos" else "root";
-      description = "Owner of the UXP mountpoint; when \"root\", uses sticky 1777 so unprivileged users can mount via fusermount3.";
+      description = "Owner of the UXP mountpoint; when \"root\", defaults to 0755 root:root and reassigns ownership to the provisioned primary MinOS homed user before greetd starts.";
     };
 
     fabric = {
@@ -182,9 +182,33 @@ in
       programs.fuse.userAllowOther = true;
       systemd.tmpfiles.rules = [
         (if cfg.mountOwner == "root"
-         then "d ${cfg.mountPoint} 1777 root users -"
+         then "d ${cfg.mountPoint} 0755 root root -"
          else "d ${cfg.mountPoint} 0755 ${cfg.mountOwner} users -")
       ];
+
+      systemd.services.minos-uxp-mountpoint = lib.mkIf (cfg.mountOwner == "root") {
+        description = "Assign UXP FUSE mountpoint ownership to primary MinOS homed account";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "systemd-tmpfiles-setup.service" "systemd-homed.service" ];
+        before = [ "greetd.service" "display-manager.service" ];
+        path = [ pkgs.coreutils pkgs.util-linux pkgs.gnugrep ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          SETUP_COMPLETE="/mnt/state/persist/current/var/lib/minos/setup-complete"
+          if [ -r "$SETUP_COMPLETE" ]; then
+            owner="$(head -n1 "$SETUP_COMPLETE" | tr -d '[:space:]')"
+            if printf '%s' "$owner" | grep -Eq '^[a-z_][a-z0-9_-]{0,30}$'; then
+              uid="$(id -u "$owner" 2>/dev/null || true)"
+              if [ -n "$uid" ] && ! mountpoint -q ${lib.escapeShellArg cfg.mountPoint}; then
+                install -d -m 0755 -o "$uid" -g 0 ${lib.escapeShellArg cfg.mountPoint}
+              fi
+            fi
+          fi
+        '';
+      };
 
       environment.systemPackages =
         lib.optional (cfg.fabric.agentPackage != null) cfg.fabric.agentPackage

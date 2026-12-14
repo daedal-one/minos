@@ -313,6 +313,19 @@ pub fn sign_efi_with_device_key_if_available(
     let out_tmp = sb_dir.join(format!(".sbsign-out-{pid}.efi"));
     atomic_write_private_bytes(&in_tmp, efi_bytes)?;
 
+    if has_binary("sbverify")
+        && Command::new("sbverify")
+            .arg("--cert")
+            .arg(&db_crt)
+            .arg(&in_tmp)
+            .output()
+            .map(|r| r.status.success())
+            .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&in_tmp);
+        return Ok(efi_bytes.to_vec());
+    }
+
     let out = Command::new("sbsign")
         .arg("--key")
         .arg(&db_key)
