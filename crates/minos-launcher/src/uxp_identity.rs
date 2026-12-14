@@ -22,7 +22,7 @@ use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PUBKEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
@@ -94,6 +94,47 @@ pub fn fabric_id_string(fabric_kid: &Kid) -> String {
     format!("f-{}", b32(fabric_kid))
 }
 
+/// Decode a 26-character lowercase/uppercase RFC 4648 base32 string into a 16-byte `Kid`.
+pub fn decode_b32_16(s: &str) -> Option<Kid> {
+    if s.len() != 26 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut idx = 0usize;
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        let val = match b {
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'2'..=b'7' => u32::from(b - b'2') + 26,
+            _ => return None,
+        };
+        buf = (buf << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            if idx >= 16 {
+                return None;
+            }
+            out[idx] = ((buf >> bits) & 0xff) as u8;
+            idx += 1;
+        }
+    }
+    if idx != 16 || bits != 2 || (buf & 0b11) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decode a canonical `f-<26 base32 chars>` FabricID into its 16-byte `Kid`.
+pub fn kid_from_fabric_id(fabric_id: &str) -> Option<Kid> {
+    fabric_id
+        .strip_prefix("f-")
+        .or_else(|| fabric_id.strip_prefix("F-"))
+        .and_then(decode_b32_16)
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -159,6 +200,8 @@ pub struct QuicEndpoint {
     pub alpn: Vec<String>,
     pub addr: String,
     pub port: u16,
+    #[serde(default)]
+    pub priority: u32,
 }
 
 /// Decoded `uxp-enrol:` invitation (ADR-0011: pins 32-byte `admin_key_hash = H(admin pubkey)`).
@@ -231,8 +274,16 @@ impl EnrolInvite {
                 };
                 let addr = field(2).and_then(|x| x.as_text()).map(str::to_string);
                 let port = uint(field(3)).and_then(|p| u16::try_from(p).ok());
+                let priority = uint(field(4))
+                    .and_then(|p| u32::try_from(p).ok())
+                    .unwrap_or(0);
                 if let (Some(addr), Some(port)) = (addr, port) {
-                    endpoints.push(QuicEndpoint { alpn, addr, port });
+                    endpoints.push(QuicEndpoint {
+                        alpn,
+                        addr,
+                        port,
+                        priority,
+                    });
                 }
             }
         }
@@ -319,13 +370,23 @@ pub struct PairingStatus {
     pub candidates: Vec<PairingCandidate>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatusSummary {
+    #[serde(default)]
+    pub device_name: String,
+    pub device_id: String,
+    pub fabric_id: String,
+    #[serde(default)]
+    pub algorithm: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UxpIdentity {
     pub version: u32,
     pub algorithm: String,
     pub device_name: String,
     pub device_id: String,
-    /// Raw 1,952-byte ML-DSA-65 public key (base64url).
+    /// Raw 1,952-byte ML-DSA-65 public key (base64url), empty when `agent_managed == true`.
     pub public_key: String,
     /// 32-byte ML-DSA-65 deterministic seed (base64url). Never leaves this device.
     secret_key: String,
@@ -334,6 +395,8 @@ pub struct UxpIdentity {
     pub role: String,
     pub fabric: FabricMembership,
     pub created_at: u64,
+    #[serde(default)]
+    pub agent_managed: bool,
 }
 
 impl UxpIdentity {
@@ -415,11 +478,77 @@ impl UxpIdentity {
         peer_device_id: &str,
     ) -> Result<Self, IdentityError> {
         let device_seed = random_seed()?;
-        let fabric_kid = kid_from_fabric_id(fabric_id);
+        let fabric_kid = kid_from_fabric_id(fabric_id).unwrap_or_else(|| {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&blake3::hash(fabric_id.as_bytes()).as_bytes()[..16]);
+            k
+        });
         Self::assemble(
             device_name,
             device_seed,
             &fabric_kid,
+            FabricMembership::Enrolled {
+                fabric_id: fabric_id.to_string(),
+                peer_name: peer_name.to_string(),
+                peer_device_id: peer_device_id.to_string(),
+            },
+        )
+    }
+
+    /// Record the running `uxp-agent`'s real identity without inventing a throwaway keypair.
+    pub fn from_agent_summary(
+        summary: &AgentStatusSummary,
+        fabric: FabricMembership,
+    ) -> Result<Self, IdentityError> {
+        let dev_id = summary.device_id.trim();
+        let fab_id = summary.fabric_id.trim();
+        if dev_id.is_empty() || fab_id.is_empty() {
+            return Err(IdentityError::Format(
+                "uxp-agent status missing device_id or fabric_id".into(),
+            ));
+        }
+        let dev_name = summary.device_name.trim();
+        let device_name = if dev_name.is_empty() {
+            Self::default_device_name()
+        } else {
+            dev_name.to_string()
+        };
+        let algorithm = if summary.algorithm.trim().is_empty() {
+            "ml-dsa-65".to_string()
+        } else {
+            summary.algorithm.trim().to_string()
+        };
+        Ok(Self {
+            version: 2,
+            algorithm,
+            device_name,
+            device_id: dev_id.to_string(),
+            public_key: String::new(),
+            secret_key: String::new(),
+            enrol_pop: String::new(),
+            role: "full".into(),
+            fabric,
+            created_at: now_unix(),
+            agent_managed: true,
+        })
+    }
+
+    /// Record an enrolled fabric identity using the real `device_id` from `uxp-agent`.
+    pub fn create_enrolled_with_device_id(
+        device_name: &str,
+        device_id: &str,
+        fabric_id: &str,
+        peer_name: &str,
+        peer_device_id: &str,
+    ) -> Result<Self, IdentityError> {
+        let summary = AgentStatusSummary {
+            device_name: device_name.to_string(),
+            device_id: device_id.to_string(),
+            fabric_id: fabric_id.to_string(),
+            algorithm: "ml-dsa-65".into(),
+        };
+        Self::from_agent_summary(
+            &summary,
             FabricMembership::Enrolled {
                 fabric_id: fabric_id.to_string(),
                 peer_name: peer_name.to_string(),
@@ -447,6 +576,7 @@ impl UxpIdentity {
             role: "full".into(),
             fabric,
             created_at: now_unix(),
+            agent_managed: false,
         })
     }
 
@@ -475,10 +605,16 @@ impl UxpIdentity {
                 id.algorithm
             )));
         }
-        // Self-check: the stored seed must match the advertised DeviceID.
-        let pk = id.public_key_bytes()?;
-        if device_id(&pk) != id.device_id {
-            return Err(IdentityError::Format("device_id does not match key".into()));
+        if !id.agent_managed {
+            // Self-check: the stored seed must match the advertised DeviceID.
+            let pk = id.public_key_bytes()?;
+            if device_id(&pk) != id.device_id {
+                return Err(IdentityError::Format("device_id does not match key".into()));
+            }
+        } else if id.device_id.trim().is_empty() {
+            return Err(IdentityError::Format(
+                "agent-managed identity missing device_id".into(),
+            ));
         }
         Ok(Some(id))
     }
@@ -514,16 +650,32 @@ pub fn default_agent_socket() -> PathBuf {
     PathBuf::from(home).join(".config/uxp/uxp-agent.sock")
 }
 
+const MAX_AGENT_RPC_LINE_BYTES: usize = 1024 * 1024;
+
 #[cfg(unix)]
 fn agent_socket_rpc(
     socket_path: &Path,
     req: &serde_json::Value,
     default_err: &str,
 ) -> Result<serde_json::Value, IdentityError> {
-    use std::io::{BufRead, BufReader, Write};
+    agent_socket_rpc_with_timeout(socket_path, req, default_err, None)
+}
+
+#[cfg(unix)]
+fn agent_socket_rpc_with_timeout(
+    socket_path: &Path,
+    req: &serde_json::Value,
+    default_err: &str,
+    timeout: Option<Duration>,
+) -> Result<serde_json::Value, IdentityError> {
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)?;
+    if let Some(t) = timeout {
+        stream.set_read_timeout(Some(t))?;
+        stream.set_write_timeout(Some(t))?;
+    }
     let mut line = serde_json::to_string(req).map_err(|e| IdentityError::Format(e.to_string()))?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;
@@ -531,7 +683,14 @@ fn agent_socket_rpc(
 
     let mut reader = BufReader::new(stream);
     let mut reply = String::new();
-    reader.read_line(&mut reply)?;
+    (&mut reader)
+        .take((MAX_AGENT_RPC_LINE_BYTES + 1) as u64)
+        .read_line(&mut reply)?;
+    if reply.len() > MAX_AGENT_RPC_LINE_BYTES {
+        return Err(IdentityError::Format(
+            "uxp-agent response exceeded maximum line size".into(),
+        ));
+    }
     let val: serde_json::Value =
         serde_json::from_str(reply.trim()).map_err(|e| IdentityError::Format(e.to_string()))?;
     if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
@@ -558,11 +717,29 @@ pub fn join_via_agent_socket(socket_path: &Path, uri: &str) -> Result<serde_json
 /// Query the local `uxp-agent` status over its Unix socket.
 #[cfg(unix)]
 pub fn query_agent_status(socket_path: &Path) -> Result<serde_json::Value, IdentityError> {
-    agent_socket_rpc(
+    agent_socket_rpc_with_timeout(
         socket_path,
         &serde_json::json!({ "cmd": "status" }),
         "uxp-agent status failed",
+        Some(Duration::from_secs(1)),
     )
+}
+
+/// Query a concise `AgentStatusSummary` from `uxp-agent` with a 1s read/write timeout.
+#[cfg(unix)]
+pub fn agent_status_via_socket(sock: &Path) -> Result<AgentStatusSummary, String> {
+    let val = query_agent_status(sock).map_err(|e| e.to_string())?;
+    let summary: AgentStatusSummary =
+        serde_json::from_value(val).map_err(|e| format!("invalid uxp-agent status: {e}"))?;
+    if summary.device_id.trim().is_empty() || summary.fabric_id.trim().is_empty() {
+        return Err("uxp-agent status missing device_id or fabric_id".into());
+    }
+    Ok(summary)
+}
+
+#[cfg(not(unix))]
+pub fn agent_status_via_socket(_sock: &Path) -> Result<AgentStatusSummary, String> {
+    Err("uxp-agent Unix socket unavailable on this platform".into())
 }
 
 /// Return the 6-digit SAS code for an in-progress join on the local `uxp-agent`, if any.
@@ -573,13 +750,6 @@ pub fn active_join_sas(socket_path: &Path) -> Option<String> {
         .get("sas")?
         .as_str()
         .map(str::to_string)
-}
-
-fn kid_from_fabric_id(fabric_id: &str) -> Kid {
-    *blake3::hash(fabric_id.as_bytes()).as_bytes()[..16]
-        .try_into()
-        .as_ref()
-        .unwrap_or(&[0u8; 16])
 }
 
 /// Put the local `uxp-agent` into explicit Pairing Mode (`"invite"` or `"join"`).
@@ -695,14 +865,22 @@ mod tests {
     }
 
     fn make_invite(exp: u64) -> String {
+        make_invite_with_priority(exp, None)
+    }
+
+    fn make_invite_with_priority(exp: u64, priority: Option<u32>) -> String {
         use ciborium::Value;
         let admin_pk = pubkey_from_seed(&[3u8; 32]);
         let admin_kh = key_hash(&admin_pk);
-        let ep = Value::Map(vec![
+        let mut ep_fields = vec![
             (Value::Integer(1.into()), Value::Array(vec![Value::Text("uxp/1".into())])),
             (Value::Integer(2.into()), Value::Text("10.0.2.2".into())),
             (Value::Integer(3.into()), Value::Integer(7443.into())),
-        ]);
+        ];
+        if let Some(p) = priority {
+            ep_fields.push((Value::Integer(4.into()), Value::Integer(p.into())));
+        }
+        let ep = Value::Map(ep_fields);
         let invite = Value::Map(vec![
             (Value::Integer(1.into()), Value::Integer(1.into())),
             (Value::Integer(2.into()), Value::Bytes(vec![9u8; 16])),
@@ -721,9 +899,115 @@ mod tests {
         let inv = EnrolInvite::parse(&make_invite(now_unix() + 600)).unwrap();
         assert_eq!(inv.endpoints[0].addr, "10.0.2.2");
         assert_eq!(inv.endpoints[0].port, 7443);
+        assert_eq!(inv.endpoints[0].priority, 0);
         let id = UxpIdentity::create_joining("vm", &inv).unwrap();
         assert_eq!(id.fabric.fabric_id(), fabric_id_string(&[9u8; 16]));
         assert!(matches!(id.fabric, FabricMembership::PendingEnrol { .. }));
+    }
+
+    #[test]
+    fn kid_from_fabric_id_roundtrips_and_endpoint_priority_roundtrips() {
+        let kid_bytes: Kid = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let fid = fabric_id_string(&kid_bytes);
+        assert_eq!(kid_from_fabric_id(&fid), Some(kid_bytes));
+        assert_eq!(kid_from_fabric_id(&fid.to_ascii_uppercase()), Some(kid_bytes));
+        assert_eq!(kid_from_fabric_id("f-demo1234"), None);
+        assert_eq!(kid_from_fabric_id("d-aaaaaaaaaaaaaaaaaaaaaaaaaa"), None);
+
+        let inv = EnrolInvite::parse(&make_invite_with_priority(now_unix() + 600, Some(42))).unwrap();
+        assert_eq!(inv.endpoints[0].priority, 42);
+    }
+
+    #[test]
+    fn agent_managed_identity_roundtrips_without_throwaway_keypair() {
+        let dir = tmpdir("agent-managed");
+        let path = dir.join("uxp-identity.json");
+        let kid_bytes: Kid = [7u8; 16];
+        let fid = fabric_id_string(&kid_bytes);
+        let id = UxpIdentity::create_enrolled_with_device_id(
+            "minos-laptop",
+            "d-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &fid,
+            "macbook",
+            "d-bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap();
+        assert!(id.agent_managed);
+        assert_eq!(id.device_id, "d-aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(id.public_key.is_empty());
+        id.save_to(&path).unwrap();
+        let loaded = UxpIdentity::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded, id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_status_summary_deserializes_and_creates_identity() {
+        let fab = fabric_id_string(&[5u8; 16]);
+        let json = serde_json::json!({
+            "device_name": "minos-node",
+            "device_id": "d-cccccccccccccccccccccccccc",
+            "fabric_id": fab,
+            "algorithm": "ml-dsa-65"
+        });
+        let summary: AgentStatusSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(summary.device_name, "minos-node");
+        assert_eq!(summary.device_id, "d-cccccccccccccccccccccccccc");
+        assert_eq!(summary.fabric_id, fab);
+
+        let id = UxpIdentity::from_agent_summary(
+            &summary,
+            FabricMembership::Standalone {
+                fabric_id: summary.fabric_id.clone(),
+                root_public_key: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(id.agent_managed);
+        assert_eq!(id.device_id, summary.device_id);
+        assert_eq!(id.fabric.fabric_id(), summary.fabric_id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_socket_status_summary_roundtrip() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tmpdir("status-summary");
+        let sock = dir.join("uxp-agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let fab = fabric_id_string(&[5u8; 16]);
+        let fab_srv = fab.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.get("cmd").and_then(|v| v.as_str()), Some("status"));
+            let resp = serde_json::json!({
+                "ok": true,
+                "result": {
+                    "device_name": "minos-node",
+                    "device_id": "d-cccccccccccccccccccccccccc",
+                    "fabric_id": fab_srv,
+                    "algorithm": "ml-dsa-65"
+                }
+            });
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let summary = agent_status_via_socket(&sock).unwrap();
+        assert_eq!(summary.device_name, "minos-node");
+        assert_eq!(summary.device_id, "d-cccccccccccccccccccccccccc");
+        assert_eq!(summary.fabric_id, fab);
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

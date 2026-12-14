@@ -105,7 +105,7 @@ User / App Process
       │      - Loads device key & rollback watermark from /mnt/state
       │      - If UKI pins an already-admitted local generation (normal/fallback boot):
       │        resumes pinned generation directly from distd_store (works 100% offline)
-      │      - If UKI pins a newly staged generation: verifies Ed25519 publisher signature
+      │      - If UKI pins a newly staged generation: verifies ML-DSA-65 publisher signature
       │        + rollback watermark, prefetches metadata closure (HAVE) if needed
       │      - Generates /run/uxp/os.erofs with `/<2 hex>/<cid>` redirects
       │      - Starts `@uxp-casd` over /mnt/state/cache/uxp/blobs
@@ -131,7 +131,7 @@ User / App Process
 OS and kernel updates are **atomic and reboot-only** (no live replacement of `/nix/store`):
 
 ### Update Flow (`N` → `N+1`)
-1. **Publish on `builder`:** `builder` builds the NixOS closure (including its matching kernel + initrd + signed UKI), publishes the closure to `uxp://.../dev/<builder>/fs/os/gen/<N+1>`, signs the V3 release statement with an **offline Ed25519 publisher key**, and signs the UKI with the **offline Secure Boot key**.
+1. **Publish on `builder`:** `builder` builds the NixOS closure (including its matching kernel + initrd + signed UKI), publishes the closure to `uxp://.../dev/<builder>/fs/os/gen/<N+1>`, signs the V3 release statement with an **offline ML-DSA-65 publisher key**, and signs the UKI with the **offline Secure Boot key**.
 2. **Stage on Client:**
    - Client verifies the publisher signature and monotonic sequence number against its durable rollback watermark.
    - `distd_store` admits generation `N+1` (pinned alongside blessed generation `N`) and optionally pre-hydrates the boot-critical closure.
@@ -161,7 +161,7 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
 | **Evil Maid on unencrypted FAT32 ESP** *(kernel/initrd/cmdline tampering)* | Custom Secure Boot keys + signed UKIs (`systemd-stub` ignores external `cmdline` overrides under Secure Boot). | Keep Secure Boot signing private key **off the laptop**; exclude `minos-rescue.efi` from TPM2 auto-unlock; set `editor no` in `loader.conf`. |
 | **Evil Maid UKI downgrade** *(replaying an older still-signed UKI)* | `distd` durable rollback watermark blocks older remote releases. | Revoke old PCR 11 phase signatures (or update `dbx`) when retiring vulnerable kernels. |
 | **Physical access to sleeping laptop** *(cold boot / DMA / wake)* | `systemd-homed` (`luks`) runs `luksSuspend` on sleep, wiping user home & UXP keys from RAM. | Enable strict IOMMU (`iommu.strict=1`) against Thunderbolt/PCIe DMA; use TPM2 salted session encryption (`systemd-cryptenroll`) against SPI/LPC bus sniffing. |
-| **Compromised `builder` or network MITM** | Explicit QUIC TLS / UXP Ed25519 pinning (no TOFU). OS admission requires an offline Ed25519 publisher signature + monotonic watermark (separate from UXP fetch tokens). | Keep OS publisher Ed25519 private key separate from `builder`'s runtime host key. |
+| **Compromised `builder` or network MITM** | Explicit QUIC TLS / UXP ML-DSA-65 pinning (no TOFU). OS admission requires an offline ML-DSA-65 publisher signature + monotonic watermark (separate from UXP fetch tokens). | Keep OS publisher ML-DSA-65 private key separate from `builder`'s runtime host key. |
 | **XFS disk corruption / local blob tampering** | `@uxp-casd` verifies every chunk's BLAKE3 hash against its verified Merkle tree node (`EIO` on mismatch); warm files served via sealed `memfd`s. | Fails closed (`EIO`), never executes tampered bytes. |
 | **Compromised AI agent or userspace app** | Ephemeral `tmpfs` `/` + read-only `/nix/store`; agents have zero ambient access to `$HOME` and run behind holder-bound, caveated UXP leases in `uxp-mcp-bridge` with 1-click panic revoke in `cosmic-applet-uxp`. | Unprivileged persistence is confined to the active user's `.home` volume while logged in. |
 

@@ -8,22 +8,33 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const DEFAULT_WHISPER_MODEL_FILENAME: &str = "ggml-tiny.en.bin";
 const DEFAULT_WHISPER_MODEL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin";
+const DEFAULT_WHISPER_MODEL_SHA256: &str =
+    "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f";
 
 const DEFAULT_PIPER_MODEL_FILENAME: &str = "en_US-lessac-medium.onnx";
 const DEFAULT_PIPER_CONFIG_FILENAME: &str = "en_US-lessac-medium.onnx.json";
 const DEFAULT_PIPER_MODEL_URL: &str =
     "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx";
+const DEFAULT_PIPER_MODEL_SHA256: &str =
+    "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f";
 const DEFAULT_PIPER_CONFIG_URL: &str =
     "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json";
+
+pub const MAX_VOICE_MODEL_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_VOICE_CONFIG_BYTES: usize = 1024 * 1024;
+
+static TMP_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceRoute {
@@ -71,22 +82,68 @@ pub fn select_voice_route(peers: &[VoicePeer], max_offload_rtt_ms: u32) -> Voice
     }
 }
 
+fn tokenize_consent_words(transcript: &str) -> Vec<String> {
+    transcript
+        .split_whitespace()
+        .filter_map(|raw| {
+            let normalized = raw.replace('’', "'");
+            let stripped = normalized
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .to_lowercase();
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(stripped)
+            }
+        })
+        .collect()
+}
+
 /// Parse short spoken replies when `minos-launcher` is paused on a Consent Card.
 pub fn parse_voice_consent(transcript: &str) -> Option<VoiceConsentReply> {
-    let lower = transcript
-        .trim()
-        .trim_matches(|c: char| c.is_ascii_punctuation())
-        .to_lowercase();
-    if lower.contains("cancel") || lower.contains("deny") || lower == "no" || lower == "stop" {
+    const NEGATION_TOKENS: &[&str] = &[
+        "no", "not", "don't", "dont", "never", "deny", "cancel", "stop", "reject", "decline",
+        "abort",
+    ];
+
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens = tokenize_consent_words(trimmed);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // Any negation token immediately denies, even if an affirmative word also appears.
+    if tokens.iter().any(|t| NEGATION_TOKENS.contains(&t.as_str())) {
         return Some(VoiceConsentReply::Deny);
     }
-    if lower.contains("session") || lower.contains("ten minutes") || lower.contains("10 minutes") {
-        return Some(VoiceConsentReply::AllowSession);
+
+    // Questions never grant consent.
+    if trimmed.contains('?')
+        || matches!(
+            tokens.first().map(String::as_str),
+            Some("what" | "why" | "how" | "which")
+        )
+    {
+        return None;
     }
-    if lower == "allow" || lower == "yes" || lower == "confirm" || lower == "go ahead" {
-        return Some(VoiceConsentReply::AllowOnce);
+
+    let phrase = tokens.join(" ");
+    match phrase.as_str() {
+        "allow session"
+        | "allow for session"
+        | "allow this session"
+        | "allow for this session"
+        | "allow always"
+        | "allow for 10 minutes"
+        | "allow for ten minutes" => Some(VoiceConsentReply::AllowSession),
+        "allow" | "allow once" | "yes" | "confirm" | "approve" | "go ahead" => {
+            Some(VoiceConsentReply::AllowOnce)
+        }
+        _ => None,
     }
-    None
 }
 
 /// Return the user's persistent voice model cache directory (`~/.local/share/minos/voice`).
@@ -101,10 +158,117 @@ pub fn voice_models_dir() -> PathBuf {
     PathBuf::from(home).join(".local/share/minos/voice")
 }
 
-/// Return the runtime temporary directory for transient PipeWire WAV buffers.
+/// Return the private runtime temporary directory for transient PipeWire WAV buffers.
 pub fn voice_runtime_dir() -> PathBuf {
-    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(base).join("minos")
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("minos-voice");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache/minos-voice");
+        }
+    }
+    #[cfg(unix)]
+    let uid_tag = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid_tag = 0u32;
+    std::env::temp_dir().join(format!("minos-voice-{uid_tag}"))
+}
+
+fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing non-directory or symlink at {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+            }
+            Err(e) => {
+                return Err(format!("failed to inspect {}: {e}", dir.display()));
+            }
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed setting 0700 on {}: {e}", dir.display()))?;
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed verifying {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("{} is not a real directory", dir.display()));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "{} is owned by uid {} (expected {euid})",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(format!(
+                "{} has overly permissive mode {:o}",
+                dir.display(),
+                meta.mode() & 0o777
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))
+    }
+}
+
+fn ensure_voice_runtime_dir() -> Result<PathBuf, String> {
+    let dir = voice_runtime_dir();
+    ensure_private_dir_0700(&dir)?;
+    Ok(dir)
+}
+
+fn create_private_file_0600(path: &Path) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| format!("failed creating private file {}: {e}", path.display()))
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 pub fn stt_model_path() -> PathBuf {
@@ -132,6 +296,71 @@ pub fn is_stt_model_cached() -> bool {
     p.exists() && p.metadata().map(|m| m.len() > 1024 * 1024).unwrap_or(false)
 }
 
+pub fn enforce_https_and_size(
+    url: &str,
+    content_length: Option<u64>,
+    max_bytes: usize,
+    allow_http_for_tests: bool,
+) -> Result<(), String> {
+    let allowed = url.starts_with("https://") || (allow_http_for_tests && url.starts_with("http://"));
+    if !allowed {
+        return Err(format!(
+            "refusing insecure voice model URL (https:// required): {url}"
+        ));
+    }
+    if let Some(len) = content_length
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "voice model response size {len} bytes exceeds limit of {max_bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+
+pub fn format_sha256_hex(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn verify_sha256_hex(actual_hex: &str, expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid expected SHA-256 hex digest".into());
+    }
+    let actual = actual_hex.trim().to_ascii_lowercase();
+    if actual != expected {
+        return Err(format!(
+            "voice model SHA-256 mismatch: expected {expected}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_pinned_model_sha256(
+    url: &str,
+    default_url: &str,
+    default_sha256: &str,
+    env_var: &str,
+) -> Result<String, String> {
+    if let Ok(val) = std::env::var(env_var) {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    if url == default_url {
+        Ok(default_sha256.to_string())
+    } else {
+        Err(format!(
+            "{env_var} is required when overriding the default model URL"
+        ))
+    }
+}
+
 /// Ensure the local `whisper.cpp` model exists, downloading it atomically on first use.
 pub async fn ensure_stt_model() -> Result<PathBuf, String> {
     let dest = stt_model_path();
@@ -140,7 +369,13 @@ pub async fn ensure_stt_model() -> Result<PathBuf, String> {
     }
     let url = std::env::var("MINOS_WHISPER_MODEL_URL")
         .unwrap_or_else(|_| DEFAULT_WHISPER_MODEL_URL.to_string());
-    download_model_atomic(&url, &dest).await?;
+    let expected_sha = resolve_pinned_model_sha256(
+        &url,
+        DEFAULT_WHISPER_MODEL_URL,
+        DEFAULT_WHISPER_MODEL_SHA256,
+        "MINOS_WHISPER_MODEL_SHA256",
+    )?;
+    download_model_atomic(&url, &dest, MAX_VOICE_MODEL_BYTES, Some(&expected_sha), false).await?;
     Ok(dest)
 }
 
@@ -150,27 +385,64 @@ pub async fn ensure_tts_model() -> Result<PathBuf, String> {
     if !onnx.exists() {
         let url = std::env::var("MINOS_PIPER_MODEL_URL")
             .unwrap_or_else(|_| DEFAULT_PIPER_MODEL_URL.to_string());
-        download_model_atomic(&url, &onnx).await?;
+        let expected_sha = resolve_pinned_model_sha256(
+            &url,
+            DEFAULT_PIPER_MODEL_URL,
+            DEFAULT_PIPER_MODEL_SHA256,
+            "MINOS_PIPER_MODEL_SHA256",
+        )?;
+        download_model_atomic(&url, &onnx, MAX_VOICE_MODEL_BYTES, Some(&expected_sha), false).await?;
     }
     if !cfg.exists() {
         let url = std::env::var("MINOS_PIPER_CONFIG_URL")
             .unwrap_or_else(|_| DEFAULT_PIPER_CONFIG_URL.to_string());
-        download_model_atomic(&url, &cfg).await?;
+        let expected_sha = std::env::var("MINOS_PIPER_CONFIG_SHA256")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        download_model_atomic(
+            &url,
+            &cfg,
+            MAX_VOICE_CONFIG_BYTES,
+            expected_sha.as_deref(),
+            true,
+        )
+        .await?;
     }
     Ok(onnx)
 }
 
-async fn download_model_atomic(url: &str, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
+async fn download_model_atomic(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    expected_sha256: Option<&str>,
+    require_json: bool,
+) -> Result<(), String> {
+    download_model_atomic_inner(url, dest, max_bytes, expected_sha256, require_json, false).await
+}
+
+async fn download_model_atomic_inner(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    expected_sha256: Option<&str>,
+    require_json: bool,
+    allow_http_for_tests: bool,
+) -> Result<(), String> {
+    enforce_https_and_size(url, None, max_bytes, allow_http_for_tests)?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("destination {} has no parent directory", dest.display()))?;
+    ensure_private_dir_0700(parent)?;
+
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -181,14 +453,54 @@ async fn download_model_atomic(url: &str, dest: &Path) -> Result<(), String> {
             resp.status()
         ));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("failed reading voice model stream: {e}"))?;
+    enforce_https_and_size(url, resp.content_length(), max_bytes, allow_http_for_tests)?;
 
-    let tmp = dest.with_extension(format!("part.{}", std::process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let seq = TMP_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.part.{}.{seq}", std::process::id()));
+    let mut file = create_private_file_0600(&tmp)?;
+    let mut cleanup = RemoveOnDrop::new(tmp.clone());
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: usize = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading voice model stream: {e}"))?
+    {
+        total_bytes = total_bytes
+            .checked_add(chunk.len())
+            .ok_or_else(|| "voice model download size overflow".to_string())?;
+        if total_bytes > max_bytes {
+            return Err(format!(
+                "voice model stream exceeded {max_bytes} byte limit"
+            ));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
+    }
+    file.flush()
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("failed syncing {}: {e}", tmp.display()))?;
+    drop(file);
+
+    let actual_hex = format_sha256_hex(&hasher.finalize());
+    if let Some(expected) = expected_sha256 {
+        verify_sha256_hex(&actual_hex, expected)?;
+    }
+    if require_json {
+        let raw = fs::read(&tmp)
+            .map_err(|e| format!("failed reading config {}: {e}", tmp.display()))?;
+        serde_json::from_slice::<serde_json::Value>(&raw)
+            .map_err(|e| format!("voice config at {url} is not valid JSON: {e}"))?;
+    }
+
     fs::rename(&tmp, dest).map_err(|e| format!("failed finalizing {}: {e}", dest.display()))?;
+    cleanup.disarm();
     Ok(())
 }
 
@@ -232,14 +544,17 @@ pub fn discover_voice_peers(uxp_root: &Path) -> Vec<VoicePeer> {
 pub struct VoiceRecorder {
     child: Child,
     wav_path: PathBuf,
+    stopped: bool,
+    delete_on_drop: bool,
 }
 
 impl VoiceRecorder {
     pub fn start() -> Result<Self, String> {
-        let dir = voice_runtime_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("failed creating {}: {e}", dir.display()))?;
+        let dir = ensure_voice_runtime_dir()?;
         let wav_path = dir.join("voice-input.wav");
         let _ = fs::remove_file(&wav_path);
+        // Pre-create with mode 0600 inside the 0700 runtime directory.
+        drop(create_private_file_0600(&wav_path)?);
 
         let child = Command::new("pw-record")
             .args([
@@ -253,12 +568,18 @@ impl VoiceRecorder {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
+                let _ = fs::remove_file(&wav_path);
                 format!(
                     "Unable to start PipeWire microphone capture (`pw-record`): {e}"
                 )
             })?;
 
-        Ok(Self { child, wav_path })
+        Ok(Self {
+            child,
+            wav_path,
+            stopped: false,
+            delete_on_drop: true,
+        })
     }
 
     pub fn wav_path(&self) -> &Path {
@@ -270,8 +591,10 @@ impl VoiceRecorder {
         sample_wav_waveform_bars(&self.wav_path).unwrap_or_else(|| "▂▃▅▃▂▁▂▃".into())
     }
 
-    /// Gracefully stop `pw-record` (`SIGINT` finalizes the WAV header) and return the WAV path.
-    pub fn stop(mut self) -> Result<PathBuf, String> {
+    fn terminate_child(&mut self) {
+        if self.stopped {
+            return;
+        }
         #[cfg(unix)]
         {
             let pid = self.child.id().to_string();
@@ -279,13 +602,37 @@ impl VoiceRecorder {
         }
         for _ in 0..30 {
             if let Ok(Some(_)) = self.child.try_wait() {
-                return Ok(self.wav_path);
+                self.stopped = true;
+                return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        Ok(self.wav_path)
+        self.stopped = true;
+    }
+
+    /// Gracefully stop `pw-record` (`SIGINT` finalizes the WAV header) and return the WAV path.
+    pub fn stop(mut self) -> Result<PathBuf, String> {
+        self.terminate_child();
+        self.delete_on_drop = false;
+        Ok(self.wav_path.clone())
+    }
+
+    /// Stop recording and immediately delete the temporary WAV file.
+    pub fn cancel(mut self) {
+        self.terminate_child();
+        self.delete_on_drop = true;
+        let _ = fs::remove_file(&self.wav_path);
+    }
+}
+
+impl Drop for VoiceRecorder {
+    fn drop(&mut self) {
+        self.terminate_child();
+        if self.delete_on_drop {
+            let _ = fs::remove_file(&self.wav_path);
+        }
     }
 }
 
@@ -326,21 +673,26 @@ pub fn sample_wav_waveform_bars(wav_path: &Path) -> Option<String> {
     Some(out)
 }
 
-/// Transcribe recorded 16 kHz WAV audio: tries UXP peer offload first when `route` is
-/// `VoiceRoute::Offloaded`, falling back seamlessly to local `whisper.cpp` (auto-downloading
-/// `ggml-tiny.en.bin` on first use).
+/// Transcribe recorded 16 kHz WAV audio: tries UXP peer offload first when `allow_remote_offload`
+/// is `true` and `route` is `VoiceRoute::Offloaded`, falling back seamlessly to local `whisper.cpp`
+/// (auto-downloading the SHA-256-verified `ggml-tiny.en.bin` on first use).
+///
+/// Always deletes `wav_path` immediately once transcription finishes or fails.
 pub async fn transcribe_recorded_wav(
     wav_path: &Path,
     route: &VoiceRoute,
     agent_sock: &Path,
+    allow_remote_offload: bool,
 ) -> Result<String, String> {
+    let _wav_cleanup = RemoveOnDrop::new(wav_path.to_path_buf());
     let meta = fs::metadata(wav_path)
         .map_err(|e| format!("recorded audio missing at {}: {e}", wav_path.display()))?;
     if meta.len() <= 128 {
         return Err("No microphone audio captured (check your input device in COSMIC Sound settings).".into());
     }
 
-    if let VoiceRoute::Offloaded { peer } = route
+    if allow_remote_offload
+        && let VoiceRoute::Offloaded { peer } = route
         && let Ok(remote_text) = try_offload_transcribe_via_uxp(wav_path, peer, agent_sock)
         && !remote_text.trim().is_empty()
     {
@@ -462,66 +814,85 @@ pub fn clean_whisper_transcript(raw: &str) -> String {
     parts.join(" ")
 }
 
-fn standalone_piper_tarball_url() -> Option<&'static str> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz")
-    } else {
-        None
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
     }
-}
-
-async fn resolve_or_download_piper_bin() -> Option<PathBuf> {
-    if Command::new("piper")
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+    #[cfg(unix)]
     {
-        return Some(PathBuf::from("piper"));
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
     }
-    let local_bin = voice_models_dir().join("piper/piper");
-    if local_bin.exists() {
-        return Some(local_bin);
-    }
-    let url = standalone_piper_tarball_url()?;
-    let tar_path = voice_models_dir().join("piper_standalone.tar.gz");
-    download_model_atomic(url, &tar_path).await.ok()?;
-    let dest_dir = voice_models_dir();
-    let ok = Command::new("tar")
-        .arg("-xzf")
-        .arg(&tar_path)
-        .arg("-C")
-        .arg(&dest_dir)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let _ = fs::remove_file(&tar_path);
-    if ok && local_bin.exists() {
-        Some(local_bin)
-    } else {
-        None
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
-/// Speak a short plain-text confirmation aloud using local `piper` + PipeWire `pw-play`
-/// (downloading the standalone C++ `piper` runtime + ONNX voice on first use so the base OS
-/// closure stays free of Python/PyTorch).
+/// Resolve `piper` strictly from `MINOS_PIPER_BIN` or `PATH` (packaged by NixOS).
+pub fn resolve_piper_bin() -> Result<PathBuf, String> {
+    if let Ok(explicit) = std::env::var("MINOS_PIPER_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if is_executable_file(&path) {
+                return Ok(path);
+            }
+            return Err(format!(
+                "MINOS_PIPER_BIN ({}) is not an executable file",
+                path.display()
+            ));
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("piper");
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("`piper` TTS executable not found in MINOS_PIPER_BIN or PATH (must be packaged by NixOS)".into())
+}
+
+/// Speak a short plain-text confirmation aloud using the NixOS-packaged `piper` + PipeWire
+/// `pw-play` (with SHA-256-verified ONNX voice downloaded on first use).
 pub async fn speak_reply_best_effort(text: String) {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
         return;
     }
-    let Some(piper_bin) = resolve_or_download_piper_bin().await else {
-        return;
+    let piper_bin = match resolve_piper_bin() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "TTS unavailable");
+            return;
+        }
     };
-    let Ok(onnx_path) = ensure_tts_model().await else {
-        return;
+    let onnx_path = match ensure_tts_model().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "TTS voice model unavailable");
+            return;
+        }
     };
-    let out_wav = voice_runtime_dir().join("voice-reply.wav");
+    let runtime_dir = match ensure_voice_runtime_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "voice runtime directory unavailable");
+            return;
+        }
+    };
+    let out_wav = runtime_dir.join("voice-reply.wav");
     let _ = tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_file(&out_wav);
+        if create_private_file_0600(&out_wav).is_err() {
+            return;
+        }
+        let _cleanup = RemoveOnDrop::new(out_wav.clone());
         let Ok(mut child) = Command::new(&piper_bin)
             .arg("--model")
             .arg(&onnx_path)
@@ -552,6 +923,9 @@ pub async fn speak_reply_best_effort(text: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn offloads_to_fastest_gpu_peer_within_rtt_else_stays_local() {
@@ -588,12 +962,148 @@ mod tests {
     #[test]
     fn parses_spoken_consent_replies_with_punctuation() {
         assert_eq!(parse_voice_consent("Allow."), Some(VoiceConsentReply::AllowOnce));
+        assert_eq!(parse_voice_consent("yes"), Some(VoiceConsentReply::AllowOnce));
+        assert_eq!(parse_voice_consent("allow once"), Some(VoiceConsentReply::AllowOnce));
+        assert_eq!(parse_voice_consent("confirm!"), Some(VoiceConsentReply::AllowOnce));
+        assert_eq!(parse_voice_consent("approve"), Some(VoiceConsentReply::AllowOnce));
+        assert_eq!(
+            parse_voice_consent("allow for session"),
+            Some(VoiceConsentReply::AllowSession)
+        );
+        assert_eq!(
+            parse_voice_consent("allow this session"),
+            Some(VoiceConsentReply::AllowSession)
+        );
+        assert_eq!(
+            parse_voice_consent("allow always"),
+            Some(VoiceConsentReply::AllowSession)
+        );
         assert_eq!(
             parse_voice_consent("allow for 10 minutes!"),
             Some(VoiceConsentReply::AllowSession)
         );
+        // Negation & question hardening:
+        assert_eq!(
+            parse_voice_consent("don't allow this session"),
+            Some(VoiceConsentReply::Deny)
+        );
+        assert_eq!(
+            parse_voice_consent("never approve"),
+            Some(VoiceConsentReply::Deny)
+        );
+        assert_eq!(
+            parse_voice_consent("what is this session?"),
+            None
+        );
+        assert_eq!(
+            parse_voice_consent("why would I allow this session"),
+            None
+        );
         assert_eq!(parse_voice_consent("Cancel!"), Some(VoiceConsentReply::Deny));
         assert_eq!(parse_voice_consent("hmm wait"), None);
+    }
+
+    #[test]
+    fn verify_sha256_hex_and_enforce_https_and_size() {
+        let digest = format_sha256_hex(&Sha256::digest(b"hello minos"));
+        assert!(verify_sha256_hex(&digest, &digest.to_uppercase()).is_ok());
+        assert!(verify_sha256_hex(&digest, &"0".repeat(64)).is_err());
+        assert!(verify_sha256_hex(&digest, "not-hex").is_err());
+
+        assert!(enforce_https_and_size("https://example.org/model.bin", Some(1024), 2048, false).is_ok());
+        assert!(enforce_https_and_size("http://example.org/model.bin", Some(1024), 2048, false).is_err());
+        assert!(enforce_https_and_size("http://127.0.0.1:8080/model.bin", Some(1024), 2048, true).is_ok());
+        assert!(
+            enforce_https_and_size(
+                "https://example.org/model.bin",
+                Some((MAX_VOICE_MODEL_BYTES as u64) + 1),
+                MAX_VOICE_MODEL_BYTES,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_piper_bin_fails_cleanly_without_download_and_accepts_executable() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_bin = std::env::var_os("MINOS_PIPER_BIN");
+        let prev_path = std::env::var_os("PATH");
+
+        let dir = std::env::temp_dir().join(format!("minos-piper-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            std::env::remove_var("MINOS_PIPER_BIN");
+            std::env::set_var("PATH", &dir);
+        }
+        let err = resolve_piper_bin().expect_err("must fail cleanly without piper");
+        assert!(err.contains("NixOS"), "unexpected error: {err}");
+
+        let fake_piper = dir.join("piper");
+        fs::write(&fake_piper, "#!/bin/sh\nexit 0\n").unwrap();
+        // Non-executable should still fail.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_piper, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(resolve_piper_bin().is_err());
+            fs::set_permissions(&fake_piper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(resolve_piper_bin().unwrap(), fake_piper);
+
+        unsafe {
+            std::env::set_var("MINOS_PIPER_BIN", &fake_piper);
+        }
+        assert_eq!(resolve_piper_bin().unwrap(), fake_piper);
+
+        unsafe {
+            match prev_bin {
+                Some(v) => std::env::set_var("MINOS_PIPER_BIN", v),
+                None => std::env::remove_var("MINOS_PIPER_BIN"),
+            }
+            match prev_path {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_runtime_dir_uses_private_0700_dir() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let dir = std::env::temp_dir().join(format!("minos-rt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        }
+        let rt = ensure_voice_runtime_dir().unwrap();
+        assert_eq!(rt, dir.join("minos-voice"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&rt).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let wav = rt.join("voice-input.wav");
+        drop(create_private_file_0600(&wav).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&wav).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

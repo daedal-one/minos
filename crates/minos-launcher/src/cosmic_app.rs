@@ -27,8 +27,9 @@ use crate::intent::{
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{
-    EnrolInvite, FabricMembership, PairingCandidate, PairingStatus, UxpIdentity, active_join_sas,
-    default_agent_socket, join_via_agent_socket, pair_peer_via_socket, pairing_status_via_socket,
+    AgentStatusSummary, EnrolInvite, FabricMembership, PairingCandidate, PairingStatus,
+    UxpIdentity, active_join_sas, agent_status_via_socket, default_agent_socket,
+    join_via_agent_socket, pair_peer_via_socket, pairing_status_via_socket,
     start_pairing_via_socket, stop_pairing_via_socket,
 };
 use crate::voice::{
@@ -217,7 +218,7 @@ pub enum Message {
     UxpPollPairing,
     UxpPairCandidate(String),
     UxpToggleManualInvite,
-    UxpJoinFinished(Result<(String, String, String), String>),
+    UxpJoinFinished(Result<(String, String, String, Option<AgentStatusSummary>), String>),
     HardwareVaultEscrowed(Option<String>),
     FbRealNameChanged(String),
     FbUsernameChanged(String),
@@ -592,7 +593,23 @@ impl cosmic::Application for MinosApp {
                 }
                 let path = UxpIdentity::default_path();
                 let created = match self.uxp_mode {
-                    UxpSetupMode::Standalone => UxpIdentity::create_standalone(name, &path),
+                    UxpSetupMode::Standalone => {
+                        if let Ok(mut summary) = agent_status_via_socket(&default_agent_socket()) {
+                            if summary.device_name.trim().is_empty() {
+                                summary.device_name = name.to_string();
+                            }
+                            let fabric_id = summary.fabric_id.clone();
+                            UxpIdentity::from_agent_summary(
+                                &summary,
+                                FabricMembership::Standalone {
+                                    fabric_id,
+                                    root_public_key: String::new(),
+                                },
+                            )
+                        } else {
+                            UxpIdentity::create_standalone(name, &path)
+                        }
+                    }
                     UxpSetupMode::Join => EnrolInvite::parse(&self.uxp_invite)
                         .and_then(|inv| UxpIdentity::create_joining(name, &inv)),
                 };
@@ -633,7 +650,7 @@ impl cosmic::Application for MinosApp {
                 self.uxp_joining = false;
                 self.uxp_join_sas = None;
                 match res {
-                    Ok((peer, peer_id, fabric_id)) => {
+                    Ok((peer, peer_id, fabric_id, agent_summary)) => {
                         self.uxp_pairing_active = false;
                         self.uxp_pairing_candidates.clear();
                         let name = if self.uxp_device_name.trim().is_empty() {
@@ -641,7 +658,40 @@ impl cosmic::Application for MinosApp {
                         } else {
                             self.uxp_device_name.trim().to_string()
                         };
-                        if let Ok(id) = UxpIdentity::create_enrolled(&name, &fabric_id, &peer, &peer_id) {
+                        let created = if let Some(summary) = agent_summary {
+                            let eff_name = if summary.device_name.trim().is_empty() {
+                                name
+                            } else {
+                                summary.device_name
+                            };
+                            let eff_fabric = if summary.fabric_id.trim().is_empty() {
+                                fabric_id
+                            } else {
+                                summary.fabric_id
+                            };
+                            UxpIdentity::create_enrolled_with_device_id(
+                                &eff_name,
+                                &summary.device_id,
+                                &eff_fabric,
+                                &peer,
+                                &peer_id,
+                            )
+                        } else if let Some(existing) = self
+                            .uxp_identity
+                            .as_ref()
+                            .filter(|id| !id.device_id.trim().is_empty())
+                        {
+                            UxpIdentity::create_enrolled_with_device_id(
+                                &name,
+                                &existing.device_id,
+                                &fabric_id,
+                                &peer,
+                                &peer_id,
+                            )
+                        } else {
+                            UxpIdentity::create_enrolled(&name, &fabric_id, &peer, &peer_id)
+                        };
+                        if let Ok(id) = created {
                             let _ = id.save_to(&UxpIdentity::default_path());
                             self.uxp_identity = Some(id);
                         }
@@ -901,7 +951,7 @@ impl cosmic::Application for MinosApp {
             }
             Message::EscapePressed => {
                 if let Some(rec) = self.voice_recorder.take() {
-                    let _ = rec.stop();
+                    rec.cancel();
                     self.inline_status.clear();
                     return Task::none();
                 }
@@ -989,8 +1039,11 @@ impl cosmic::Application for MinosApp {
                         requested_scope,
                         call,
                     }) => {
+                        let preview = format_consent_args_preview(&call.arguments)
+                            .map(|p| format!(" [{p}]"))
+                            .unwrap_or_default();
                         let msg = format!(
-                            "⚠ Confirm {tool} on @{peer} ({requested_scope}): {reason}"
+                            "⚠ Confirm {tool} on @{peer} ({requested_scope}): {reason}{preview}"
                         );
                         if speak_voice {
                             spoken_text = Some(format!(
@@ -1086,7 +1139,12 @@ impl cosmic::Application for MinosApp {
                     match rec.stop() {
                         Ok(wav_path) => {
                             self.voice_transcribing = true;
-                            let route = self.voice_route.clone();
+                            let allow_remote_offload = self.pending_consent.is_none();
+                            let route = if allow_remote_offload {
+                                self.voice_route.clone()
+                            } else {
+                                VoiceRoute::Local
+                            };
                             let agent_sock = default_agent_socket();
                             if matches!(route, VoiceRoute::Local) && !is_stt_model_cached() {
                                 self.inline_status =
@@ -1096,8 +1154,13 @@ impl cosmic::Application for MinosApp {
                                     format!("✦ Transcribing ({})…", route.label());
                             }
                             return cosmic::task::future(async move {
-                                let res =
-                                    transcribe_recorded_wav(&wav_path, &route, &agent_sock).await;
+                                let res = transcribe_recorded_wav(
+                                    &wav_path,
+                                    &route,
+                                    &agent_sock,
+                                    allow_remote_offload,
+                                )
+                                .await;
                                 cosmic::Action::App(Message::VoiceTranscribed(res))
                             });
                         }
@@ -1110,7 +1173,7 @@ impl cosmic::Application for MinosApp {
 
                 let uxp_root =
                     PathBuf::from(std::env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
-                self.voice_route = if self.voice_offload {
+                self.voice_route = if self.voice_offload && self.pending_consent.is_none() {
                     let peers = discover_voice_peers(&uxp_root);
                     select_voice_route(&peers, 50)
                 } else {
@@ -1551,6 +1614,9 @@ impl MinosApp {
     }
 
     fn hide_launcher(&mut self) -> Task<Message> {
+        if let Some(rec) = self.voice_recorder.take() {
+            rec.cancel();
+        }
         let Some(id) = self.launcher_surface.take() else {
             return Task::none();
         };
@@ -1911,6 +1977,13 @@ impl MinosApp {
             );
             if let Some(ref pending) = self.pending_consent {
                 if pending.target == DispatchTarget::InlineLauncher {
+                    let mut consent_col = column::with_capacity(2).spacing(6);
+                    if let Some(preview) = format_consent_args_preview(&pending.call.arguments) {
+                        consent_col = consent_col.push(text::caption(format!(
+                            "{} on @{}: {}",
+                            pending.tool, pending.peer, preview
+                        )));
+                    }
                     let consent_row = row::with_capacity(2)
                         .spacing(8)
                         .push(
@@ -1921,7 +1994,7 @@ impl MinosApp {
                             .on_press(Message::ConfirmConsent),
                         )
                         .push(button::standard("Cancel").on_press(Message::CancelConsent));
-                    col = col.push(consent_row);
+                    col = col.push(consent_col.push(consent_row));
                 }
             }
             col = col.push(button::text("Clear").on_press(Message::ClearInline));
@@ -2026,7 +2099,14 @@ impl MinosApp {
             }
             if let Some(ref pending) = self.pending_consent {
                 if pending.target == DispatchTarget::ChatDrawer {
-                    msgs = msgs.push(
+                    let mut consent_col = column::with_capacity(2).spacing(6);
+                    if let Some(preview) = format_consent_args_preview(&pending.call.arguments) {
+                        consent_col = consent_col.push(text::caption(format!(
+                            "{} on @{}: {}",
+                            pending.tool, pending.peer, preview
+                        )));
+                    }
+                    consent_col = consent_col.push(
                         row::with_capacity(2)
                             .spacing(8)
                             .push(
@@ -2037,6 +2117,12 @@ impl MinosApp {
                                 .on_press(Message::ConfirmConsent),
                             )
                             .push(button::standard("Cancel").on_press(Message::CancelConsent)),
+                    );
+                    msgs = msgs.push(
+                        container(consent_col)
+                            .padding(10)
+                            .width(Length::Fill)
+                            .class(theme::Container::Card),
                     );
                 }
             }
@@ -2443,14 +2529,46 @@ fn stop_pairing_task() -> Task<Message> {
     })
 }
 
+fn format_consent_args_preview(args: &serde_json::Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(obj) = args.as_object() {
+        for key in ["command", "cwd", "to", "path", "body"] {
+            if let Some(val) = obj.get(key) {
+                let rendered = match val {
+                    serde_json::Value::String(s) => s.trim().to_string(),
+                    other => other.to_string(),
+                };
+                if !rendered.is_empty() {
+                    parts.push(format!("{key}: {rendered}"));
+                }
+            }
+        }
+        if parts.is_empty() && !obj.is_empty() {
+            if let Ok(raw) = serde_json::to_string(obj) {
+                parts.push(raw);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&parts.join(" · "), 160))
+    }
+}
+
 fn spawn_join_rpc_task<F>(op: F) -> Task<Message>
 where
     F: FnOnce() -> Result<serde_json::Value, crate::uxp_identity::IdentityError> + Send + 'static,
 {
     cosmic::task::future(async move {
-        let res = tokio::task::spawn_blocking(op).await;
+        let res = tokio::task::spawn_blocking(move || {
+            let val = op()?;
+            let summary = agent_status_via_socket(&default_agent_socket()).ok();
+            Ok::<_, crate::uxp_identity::IdentityError>((val, summary))
+        })
+        .await;
         let msg = match res {
-            Ok(Ok(val)) => {
+            Ok(Ok((val, summary))) => {
                 let peer = val
                     .get("joined_peer")
                     .and_then(|v| v.as_str())
@@ -2466,7 +2584,7 @@ where
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                Message::UxpJoinFinished(Ok((peer, peer_id, fabric_id)))
+                Message::UxpJoinFinished(Ok((peer, peer_id, fabric_id, summary)))
             }
             Ok(Err(e)) => Message::UxpJoinFinished(Err(e.to_string())),
             Err(e) => Message::UxpJoinFinished(Err(e.to_string())),
