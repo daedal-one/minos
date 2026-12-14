@@ -151,11 +151,35 @@ pub fn sync_dir(dir: &Path) -> Result<(), BootError> {
 
 /// Atomically write bytes to `target` via sibling temp file + `sync_all` + `rename` + `sync_dir`.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), BootError> {
+    atomic_write_bytes_inner(target, bytes, false)
+}
+
+/// Atomically write secret/private bytes to `target` with `0600` file permissions from creation
+/// (no `0644` -> `chmod 0600` race window) and `0700` for any newly created parent directories.
+pub fn atomic_write_private_bytes(target: &Path, bytes: &[u8]) -> Result<(), BootError> {
+    atomic_write_bytes_inner(target, bytes, true)
+}
+
+fn atomic_write_bytes_inner(target: &Path, bytes: &[u8], private: bool) -> Result<(), BootError> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
+    if private {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| BootError::io(parent, e))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
+    } else {
+        fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
+    }
 
     let name = target
         .file_name()
@@ -164,19 +188,34 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), BootError> 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
 
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| BootError::io(&tmp_path, e))?;
+    let write_res: Result<(), BootError> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        if private {
+            opts.create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+        } else {
+            opts.create(true).truncate(true);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| BootError::io(&tmp_path, e))?;
         file.write_all(bytes)
             .map_err(|e| BootError::io(&tmp_path, e))?;
         file.sync_all().map_err(|e| BootError::io(&tmp_path, e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
-    fs::rename(&tmp_path, target).map_err(|e| BootError::io(target, e))?;
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BootError::io(target, e));
+    }
     sync_dir(parent)?;
     Ok(())
 }
@@ -187,6 +226,14 @@ pub fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), B
         .map_err(|e| BootError::ReleaseFormat(format!("JSON serialization failed: {e}")))?;
     bytes.push(b'\n');
     atomic_write_bytes(target, &bytes)
+}
+
+/// Atomically serialize JSON and persist via `atomic_write_private_bytes` (`0600`).
+pub fn atomic_write_private_json<T: Serialize>(target: &Path, value: &T) -> Result<(), BootError> {
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| BootError::ReleaseFormat(format!("JSON serialization failed: {e}")))?;
+    bytes.push(b'\n');
+    atomic_write_private_bytes(target, &bytes)
 }
 
 /// Ensure the base `/mnt/state` directory layout exists.
@@ -201,4 +248,28 @@ pub fn ensure_state_layout(state_dir: &Path) -> Result<(), BootError> {
         fs::create_dir_all(&dir).map_err(|e| BootError::io(&dir, e))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn atomic_write_private_bytes_creates_0600_file_and_0700_new_parent() {
+        let tmp = TempDir::new().unwrap();
+        let secret_dir = tmp.path().join("private-keys");
+        let secret_file = secret_dir.join("publisher.seed");
+        atomic_write_private_bytes(&secret_file, b"top-secret-seed\n").unwrap();
+
+        assert_eq!(fs::read(&secret_file).unwrap(), b"top-secret-seed\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = fs::metadata(&secret_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+    }
 }

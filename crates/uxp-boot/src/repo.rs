@@ -15,7 +15,8 @@
 
 use crate::cas_fuse::fetch_upstream_object;
 use crate::erofs::{
-    ErofsOptions, ManifestBlob, build_erofs_from_store_paths, validate_erofs_superblock,
+    ErofsOptions, ManifestBlob, build_erofs_from_store_paths, extract_cas_redirect_cids,
+    validate_erofs_superblock,
 };
 use crate::initrd::CasStore;
 use crate::release::{
@@ -24,9 +25,10 @@ use crate::release::{
 };
 use crate::stage::{StageUpdateOptions, StageUpdateResult, stage_update};
 use crate::{
-    BootError, atomic_write_bytes, atomic_write_json, decode_hex_32, encode_hex,
-    ensure_state_layout, hex32_serde,
+    BootError, atomic_write_bytes, atomic_write_json, atomic_write_private_bytes, decode_hex_32,
+    encode_hex, ensure_state_layout, hex32_serde,
 };
+use zeroize::Zeroize;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -121,13 +123,11 @@ pub fn generate_publisher_keypair(out_dir: &Path) -> Result<(PathBuf, PathBuf), 
     let seed_path = out_dir.join("publisher.seed");
     let pub_path = out_dir.join("publisher.pub");
 
-    atomic_write_bytes(&seed_path, format!("{}\n", encode_hex(&seed)).as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&seed_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| BootError::io(&seed_path, e))?;
-    }
+    let mut seed_text = format!("{}\n", encode_hex(&seed));
+    let write_res = atomic_write_private_bytes(&seed_path, seed_text.as_bytes());
+    seed.zeroize();
+    seed_text.zeroize();
+    write_res?;
     atomic_write_bytes(&pub_path, format!("{}\n", encode_hex(&pubkey)).as_bytes())?;
     Ok((seed_path, pub_path))
 }
@@ -293,27 +293,38 @@ pub fn discover_hybrid_sources(uxp_root: Option<&Path>, configured_sources: &[St
 }
 
 #[cfg(unix)]
+fn is_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
 fn discover_live_uxp_socket_sources() -> Vec<String> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
     let mut sockets = Vec::new();
     if let Ok(explicit) = std::env::var("UXP_AGENT_SOCKET") {
         let p = PathBuf::from(explicit);
-        if p.exists() {
+        if is_unix_socket(&p) {
             sockets.push(p);
         }
     }
     if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(rt).join("uxp-agent.sock");
-        if p.exists() && !sockets.contains(&p) {
+        if is_unix_socket(&p) && !sockets.contains(&p) {
             sockets.push(p);
         }
     }
     if let Ok(entries) = fs::read_dir("/run/user") {
         for entry in entries.flatten() {
             let p = entry.path().join("uxp-agent.sock");
-            if p.exists() && !sockets.contains(&p) {
+            if is_unix_socket(&p) && !sockets.contains(&p) {
                 sockets.push(p);
             }
         }
@@ -321,16 +332,27 @@ fn discover_live_uxp_socket_sources() -> Vec<String> {
 
     let mut out = Vec::new();
     for sock in sockets {
+        if !is_unix_socket(&sock) {
+            continue;
+        }
         let sock_str = sock.to_string_lossy();
         let Ok(mut stream) = UnixStream::connect(&sock) else {
             continue;
         };
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let timeout = Some(Duration::from_secs(5));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
         if stream.write_all(b"{\"cmd\":\"status\"}\n").is_err() {
             continue;
         }
         let mut line = String::new();
-        if BufReader::new(stream).read_line(&mut line).is_err() {
+        if BufReader::new((&stream).take(MAX_AGENT_LINE_BYTES))
+            .read_line(&mut line)
+            .is_err()
+        {
+            continue;
+        }
+        if line.len() as u64 >= MAX_AGENT_LINE_BYTES && !line.ends_with('\n') {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
@@ -545,16 +567,35 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
     let erofs_rel = format!("images/{root_cid_hex}.erofs");
     let erofs_bytes = fetch_from_any_verified(&all_sources, &erofs_rel, &release.statement.root_cid)?;
     validate_erofs_superblock(&erofs_bytes)?;
+    let erofs_cids = extract_cas_redirect_cids(&erofs_bytes)?;
 
-    // 2. Fetch GenerationManifest and delta-hydrate missing CAS blobs
+    // 2. Fetch GenerationManifest and authenticate its blob list against signed EROFS redirects
     let manifest_rel = format!("manifests/{root_cid_hex}.json");
     let manifest_bytes = fetch_first_available(&all_sources, &manifest_rel)?;
-    let manifest: GenerationManifest = serde_json::from_slice(&manifest_bytes)
+    let mut manifest: GenerationManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| BootError::ReleaseFormat(format!("invalid generation manifest: {e}")))?;
     if manifest.root_cid != release.statement.root_cid || manifest.generation != target_gen {
         return Err(BootError::ReleaseFormat(
             "generation manifest does not match signed release statement".into(),
         ));
+    }
+    let mut manifest_cids = BTreeSet::new();
+    for blob in &mut manifest.blobs {
+        blob.cid = blob.cid.to_ascii_lowercase();
+        decode_hex_32(&blob.cid)?;
+        if !manifest_cids.insert(blob.cid.clone()) {
+            return Err(BootError::ReleaseFormat(format!(
+                "duplicate blob CID {} in generation manifest",
+                blob.cid
+            )));
+        }
+    }
+    if manifest_cids != erofs_cids {
+        return Err(BootError::ReleaseFormat(format!(
+            "generation manifest blob set does not match signed EROFS redirects (manifest={}, erofs={})",
+            manifest_cids.len(),
+            erofs_cids.len()
+        )));
     }
 
     let cas = CasStore::new(opts.state_dir.join("cache/uxp/blobs"));
@@ -688,18 +729,22 @@ pub fn gc_unpinned_store_objects(state_dir: &Path) -> Result<(usize, u64), BootE
     for pin in &wm.pinned {
         let root_hex = encode_hex(&pin.root_cid);
         let manifest_path = state_dir.join(format!("cache/uxp/manifests/{root_hex}.json"));
-        if !manifest_path.exists() {
-            // Safety invariant: if any pinned generation lacks a local manifest inventory,
-            // abort blob GC rather than risking deletion of blobs needed by that generation.
-            return Ok((0, 0));
-        }
         let raw = fs::read(&manifest_path).map_err(|e| BootError::io(&manifest_path, e))?;
         let manifest: GenerationManifest = serde_json::from_slice(&raw)
             .map_err(|e| BootError::ReleaseFormat(format!("invalid local manifest: {e}")))?;
+
+        let erofs_path = state_dir.join(format!("cache/uxp/images/{root_hex}.erofs"));
+        let erofs_bytes = fs::read(&erofs_path).map_err(|e| BootError::io(&erofs_path, e))?;
+        if blake3::hash(&erofs_bytes).as_bytes() != &pin.root_cid {
+            return Err(BootError::IntegrityMismatch { cid: root_hex });
+        }
+        let erofs_cids = extract_cas_redirect_cids(&erofs_bytes)?;
+
         keep_root_cids.insert(root_hex);
         for b in manifest.blobs {
-            keep_blobs.insert(b.cid);
+            keep_blobs.insert(b.cid.to_ascii_lowercase());
         }
+        keep_blobs.extend(erofs_cids);
     }
 
     let mut removed_count = 0usize;
@@ -968,5 +1013,169 @@ mod tests {
         // Second GC pass is idempotent (0 remaining orphans).
         let (removed, _freed) = gc_unpinned_store_objects(&state_dir).unwrap();
         assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn pull_and_stage_update_rejects_forged_empty_or_extra_blob_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("mnt/state");
+        let esp_dir = tmp.path().join("boot");
+
+        let seed = [0x51; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        let pkg = store_root.join("aaa-app-1.0");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("payload.bin"), vec![0xab; 4096]).unwrap();
+
+        let uki = tmp.path().join("uki1.efi");
+        fs::write(&uki, b"signed-uki-1").unwrap();
+
+        let pub1 = publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root,
+            store_paths: vec![pkg],
+            uki_path: uki,
+            rescue_uki_path: None,
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 1000,
+        })
+        .unwrap();
+
+        let manifest_path = repo_dir.join(format!("manifests/{}.json", pub1.root_cid_hex));
+        let valid_manifest: GenerationManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+
+        // 1. Forge `"blobs": []` while ChannelHead, EROFS, and UKI signatures remain valid.
+        let mut empty_manifest = valid_manifest.clone();
+        empty_manifest.blobs.clear();
+        atomic_write_json(&manifest_path, &empty_manifest).unwrap();
+
+        let err_empty = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            now: 1001,
+        })
+        .unwrap_err();
+        assert!(matches!(err_empty, BootError::ReleaseFormat(_)));
+
+        // 2. Forge an extra unreferenced junk blob CID in manifest.
+        let mut extra_manifest = valid_manifest;
+        extra_manifest.blobs.push(ManifestBlob {
+            cid: encode_hex(blake3::hash(b"junk-unreferenced-blob").as_bytes()),
+            size: 22,
+        });
+        atomic_write_json(&manifest_path, &extra_manifest).unwrap();
+
+        let err_extra = pull_and_stage_update(&PullUpdateOptions {
+            state_dir,
+            esp_dir,
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            now: 1002,
+        })
+        .unwrap_err();
+        assert!(matches!(err_extra, BootError::ReleaseFormat(_)));
+    }
+
+    #[test]
+    fn gc_normalizes_uppercase_manifests_and_fails_closed_when_pinned_artifact_missing() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("mnt/state");
+        let esp_dir = tmp.path().join("boot");
+
+        let seed = [0x52; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        let pkg = store_root.join("bbb-app-1.0");
+        fs::create_dir_all(&pkg).unwrap();
+        let active_bytes = vec![0xcd; 2048];
+        fs::write(pkg.join("active.bin"), &active_bytes).unwrap();
+        let active_cid = encode_hex(blake3::hash(&active_bytes).as_bytes());
+
+        let uki = tmp.path().join("uki1.efi");
+        fs::write(&uki, b"signed-uki-1").unwrap();
+
+        let pub1 = publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root,
+            store_paths: vec![pkg],
+            uki_path: uki,
+            rescue_uki_path: None,
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 1000,
+        })
+        .unwrap();
+
+        pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir,
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            now: 1001,
+        })
+        .unwrap();
+
+        let cas = CasStore::new(state_dir.join("cache/uxp/blobs"));
+        // Seed an unpinned orphan blob that should be deleted only when GC succeeds.
+        let orphan_cid = encode_hex(&cas.write_verified_blob(b"orphan-garbage").unwrap());
+        assert!(cas.blob_path(&orphan_cid).exists());
+
+        // Rewrite local manifest with uppercase hex CIDs; GC must normalize and keep active_cid.
+        let local_manifest_path =
+            state_dir.join(format!("cache/uxp/manifests/{}.json", pub1.root_cid_hex));
+        let mut local_manifest: GenerationManifest =
+            serde_json::from_slice(&fs::read(&local_manifest_path).unwrap()).unwrap();
+        for b in &mut local_manifest.blobs {
+            b.cid = b.cid.to_ascii_uppercase();
+        }
+        atomic_write_json(&local_manifest_path, &local_manifest).unwrap();
+
+        let (removed, _) = gc_unpinned_store_objects(&state_dir).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!cas.blob_path(&orphan_cid).exists());
+        assert!(cas.blob_path(&active_cid).exists());
+
+        // Plant another orphan blob, then remove the active manifest -> GC must fail closed without deleting!
+        let orphan2_cid = encode_hex(&cas.write_verified_blob(b"orphan-must-survive-err").unwrap());
+        fs::remove_file(&local_manifest_path).unwrap();
+        assert!(gc_unpinned_store_objects(&state_dir).is_err());
+        assert!(cas.blob_path(&orphan2_cid).exists());
+        assert!(cas.blob_path(&active_cid).exists());
+
+        // Restore manifest, then corrupt/remove EROFS image -> GC must also fail closed!
+        atomic_write_json(&local_manifest_path, &local_manifest).unwrap();
+        let erofs_path = state_dir.join(format!("cache/uxp/images/{}.erofs", pub1.root_cid_hex));
+        fs::write(&erofs_path, b"corrupt-erofs").unwrap();
+        assert!(gc_unpinned_store_objects(&state_dir).is_err());
+        assert!(cas.blob_path(&orphan2_cid).exists());
+        assert!(cas.blob_path(&active_cid).exists());
     }
 }

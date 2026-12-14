@@ -1,7 +1,7 @@
 //! Publisher-signed OS release verification and durable monotonic rollback watermarks.
 
 use crate::cmdline::BootCmdline;
-use crate::{BootError, atomic_write_json, encode_hex, hex32_serde};
+use crate::{BootError, atomic_write_private_json, encode_hex, hex32_serde};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use fips204::ml_dsa_65;
@@ -235,7 +235,7 @@ impl RollbackWatermark {
 
     pub fn save(&self, state_dir: &Path) -> Result<(), BootError> {
         let path = Self::path_for_state(state_dir);
-        atomic_write_json(&path, self)
+        atomic_write_private_json(&path, self)
     }
 
     pub fn find_pinned(&self, generation: u64) -> Option<&PinnedGeneration> {

@@ -14,7 +14,7 @@
 //! serves as a complete cryptographic Merkle root over the entire `/nix/store` generation.
 
 use crate::initrd::CasStore;
-use crate::{BootError, encode_hex};
+use crate::{BootError, decode_hex_32, encode_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -194,21 +194,306 @@ pub fn validate_erofs_superblock(bytes: &[u8]) -> Result<(), BootError> {
             bytes.len()
         )));
     }
-    let magic = u32::from_le_bytes(
-        bytes[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4]
-            .try_into()
-            .unwrap(),
-    );
+    let sb = &bytes[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
+    let magic = u32::from_le_bytes(sb[0..4].try_into().unwrap());
     if magic != EROFS_SUPER_MAGIC_V1 {
         return Err(erofs_err(format!(
             "invalid EROFS superblock magic {magic:#010x}"
         )));
     }
-    let blkszbits = bytes[EROFS_SUPER_OFFSET + 12];
+    let blkszbits = sb[12];
     if blkszbits != 12 {
         return Err(erofs_err(format!(
             "unsupported EROFS blkszbits {blkszbits} (expected 12)"
         )));
+    }
+    let blocks = u32::from_le_bytes(sb[36..40].try_into().unwrap()) as usize;
+    let total_block_bytes = blocks
+        .checked_mul(EROFS_BLOCK_SIZE)
+        .ok_or_else(|| erofs_err("EROFS block count overflow"))?;
+    if blocks == 0 || total_block_bytes > bytes.len() {
+        return Err(erofs_err(format!(
+            "invalid EROFS superblock blocks={blocks} for image size {}",
+            bytes.len()
+        )));
+    }
+    let meta_blkaddr = u32::from_le_bytes(sb[40..44].try_into().unwrap()) as usize;
+    let meta_offset = meta_blkaddr
+        .checked_mul(EROFS_BLOCK_SIZE)
+        .ok_or_else(|| erofs_err("EROFS meta_blkaddr overflow"))?;
+    if meta_offset >= bytes.len() {
+        return Err(erofs_err(format!(
+            "EROFS meta_blkaddr {meta_blkaddr} out of bounds for image size {}",
+            bytes.len()
+        )));
+    }
+    let root_nid = u16::from_le_bytes(sb[14..16].try_into().unwrap()) as usize;
+    let root_end = root_nid
+        .checked_mul(EROFS_SLOT_SIZE)
+        .and_then(|o| meta_offset.checked_add(o))
+        .and_then(|o| o.checked_add(EROFS_SLOT_SIZE))
+        .ok_or_else(|| erofs_err("EROFS root_nid offset overflow"))?;
+    if root_end > bytes.len() {
+        return Err(erofs_err(format!(
+            "EROFS root_nid {root_nid} out of bounds for image size {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Walk all directories, inodes, and `trusted.overlay.redirect` xattrs inside a verified EROFS v1
+/// image, returning the canonical lowercase 64-hex set of every referenced external CAS blob CID.
+pub fn extract_cas_redirect_cids(erofs_bytes: &[u8]) -> Result<BTreeSet<String>, BootError> {
+    validate_erofs_superblock(erofs_bytes)?;
+    let sb = &erofs_bytes[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
+    let root_nid = u16::from_le_bytes(sb[14..16].try_into().unwrap()) as u64;
+    let meta_blkaddr = u32::from_le_bytes(sb[40..44].try_into().unwrap()) as usize;
+    let xattr_blkaddr = u32::from_le_bytes(sb[44..48].try_into().unwrap()) as usize;
+    let meta_base = meta_blkaddr * EROFS_BLOCK_SIZE;
+
+    let mut cids = BTreeSet::new();
+    let mut visited_nids = BTreeSet::new();
+    let mut stack = vec![root_nid];
+
+    while let Some(nid) = stack.pop() {
+        if !visited_nids.insert(nid) {
+            continue;
+        }
+        let nid_usize = usize::try_from(nid).map_err(|_| erofs_err("EROFS nid overflow"))?;
+        let off = nid_usize
+            .checked_mul(EROFS_SLOT_SIZE)
+            .and_then(|o| meta_base.checked_add(o))
+            .ok_or_else(|| erofs_err("EROFS inode offset overflow"))?;
+        let min_end = off
+            .checked_add(32)
+            .ok_or_else(|| erofs_err("EROFS inode bounds overflow"))?;
+        if min_end > erofs_bytes.len() {
+            return Err(erofs_err(format!("EROFS inode nid={nid} out of bounds")));
+        }
+
+        let i_format = u16::from_le_bytes(erofs_bytes[off..off + 2].try_into().unwrap());
+        let is_extended = (i_format & 1) != 0;
+        let layout = (i_format >> 1) & 0x7;
+        let hdr_size = if is_extended {
+            EROFS_INODE_EXTENDED_SIZE
+        } else {
+            32
+        };
+        let hdr_end = off
+            .checked_add(hdr_size)
+            .ok_or_else(|| erofs_err("EROFS inode header overflow"))?;
+        if hdr_end > erofs_bytes.len() {
+            return Err(erofs_err(format!(
+                "EROFS extended inode nid={nid} truncated"
+            )));
+        }
+
+        let xattr_icount = u16::from_le_bytes(erofs_bytes[off + 2..off + 4].try_into().unwrap());
+        let i_mode = u16::from_le_bytes(erofs_bytes[off + 4..off + 6].try_into().unwrap());
+        let i_size: u64 = if is_extended {
+            u64::from_le_bytes(erofs_bytes[off + 8..off + 16].try_into().unwrap())
+        } else {
+            u32::from_le_bytes(erofs_bytes[off + 8..off + 12].try_into().unwrap()) as u64
+        };
+        let u_blkaddr = u32::from_le_bytes(erofs_bytes[off + 16..off + 20].try_into().unwrap());
+
+        let xattr_ibody_len = if xattr_icount == 0 {
+            0usize
+        } else {
+            12 + (xattr_icount as usize - 1) * 4
+        };
+        let xattr_end = hdr_end
+            .checked_add(xattr_ibody_len)
+            .ok_or_else(|| erofs_err("EROFS xattr ibody overflow"))?;
+        if xattr_end > erofs_bytes.len() {
+            return Err(erofs_err(format!(
+                "EROFS xattr ibody for nid={nid} out of bounds"
+            )));
+        }
+
+        if xattr_ibody_len > 0 {
+            let ibody = &erofs_bytes[hdr_end..xattr_end];
+            let shared_count = ibody[4] as usize;
+            let shared_bytes = shared_count * 4;
+            if 12 + shared_bytes > ibody.len() {
+                return Err(erofs_err("EROFS shared xattr header out of bounds"));
+            }
+            for s in 0..shared_count {
+                let idx = u32::from_le_bytes(
+                    ibody[12 + s * 4..12 + (s + 1) * 4].try_into().unwrap(),
+                ) as usize;
+                let shared_off = xattr_blkaddr
+                    .checked_mul(EROFS_BLOCK_SIZE)
+                    .and_then(|b| idx.checked_mul(4).and_then(|x| b.checked_add(x)))
+                    .ok_or_else(|| erofs_err("EROFS shared xattr offset overflow"))?;
+                if shared_off >= erofs_bytes.len() {
+                    return Err(erofs_err("EROFS shared xattr offset out of bounds"));
+                }
+                let _ = parse_erofs_xattr_entry(&erofs_bytes[shared_off..], &mut cids)?;
+            }
+
+            let mut pos = 12 + shared_bytes;
+            while pos < ibody.len() {
+                let consumed = parse_erofs_xattr_entry(&ibody[pos..], &mut cids)?;
+                pos += consumed;
+            }
+        }
+
+        if (i_mode & 0o170000) == S_IFDIR {
+            let dir_size = usize::try_from(i_size)
+                .map_err(|_| erofs_err("EROFS directory size overflow"))?;
+            match layout {
+                EROFS_INODE_LAYOUT_PLAIN => {
+                    let num_blocks = dir_size.div_ceil(EROFS_BLOCK_SIZE);
+                    for blk_idx in 0..num_blocks {
+                        let blk = (u_blkaddr as usize)
+                            .checked_add(blk_idx)
+                            .ok_or_else(|| erofs_err("EROFS directory block overflow"))?;
+                        let blk_off = blk
+                            .checked_mul(EROFS_BLOCK_SIZE)
+                            .ok_or_else(|| erofs_err("EROFS directory offset overflow"))?;
+                        let rem = dir_size - blk_idx * EROFS_BLOCK_SIZE;
+                        let blk_len = rem.min(EROFS_BLOCK_SIZE);
+                        let blk_end = blk_off
+                            .checked_add(blk_len)
+                            .ok_or_else(|| erofs_err("EROFS directory block bounds overflow"))?;
+                        if blk_end > erofs_bytes.len() {
+                            return Err(erofs_err("EROFS directory block out of bounds"));
+                        }
+                        parse_erofs_dir_block(&erofs_bytes[blk_off..blk_end], &mut stack)?;
+                    }
+                }
+                EROFS_INODE_LAYOUT_INLINE => {
+                    let full_blocks = dir_size / EROFS_BLOCK_SIZE;
+                    let tail_len = dir_size % EROFS_BLOCK_SIZE;
+                    for blk_idx in 0..full_blocks {
+                        let blk = (u_blkaddr as usize)
+                            .checked_add(blk_idx)
+                            .ok_or_else(|| erofs_err("EROFS inline directory block overflow"))?;
+                        let blk_off = blk
+                            .checked_mul(EROFS_BLOCK_SIZE)
+                            .ok_or_else(|| erofs_err("EROFS inline directory offset overflow"))?;
+                        let blk_end = blk_off
+                            .checked_add(EROFS_BLOCK_SIZE)
+                            .ok_or_else(|| erofs_err("EROFS inline directory end overflow"))?;
+                        if blk_end > erofs_bytes.len() {
+                            return Err(erofs_err("EROFS inline directory block out of bounds"));
+                        }
+                        parse_erofs_dir_block(&erofs_bytes[blk_off..blk_end], &mut stack)?;
+                    }
+                    if tail_len > 0 {
+                        let tail_end = xattr_end
+                            .checked_add(tail_len)
+                            .ok_or_else(|| erofs_err("EROFS inline directory tail overflow"))?;
+                        if tail_end > erofs_bytes.len() {
+                            return Err(erofs_err("EROFS inline directory tail out of bounds"));
+                        }
+                        parse_erofs_dir_block(&erofs_bytes[xattr_end..tail_end], &mut stack)?;
+                    }
+                }
+                other => {
+                    return Err(erofs_err(format!(
+                        "unsupported EROFS directory layout {other} for nid={nid}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(cids)
+}
+
+fn parse_erofs_xattr_entry(slice: &[u8], cids: &mut BTreeSet<String>) -> Result<usize, BootError> {
+    if slice.len() < 4 {
+        return Err(erofs_err("truncated EROFS xattr entry header"));
+    }
+    let name_len = slice[0] as usize;
+    let name_index = slice[1];
+    let value_len = u16::from_le_bytes([slice[2], slice[3]]) as usize;
+    let raw_len = 4usize
+        .checked_add(name_len)
+        .and_then(|n| n.checked_add(value_len))
+        .ok_or_else(|| erofs_err("EROFS xattr entry length overflow"))?;
+    let padded_len = align_up(raw_len, 4);
+    if padded_len > slice.len() {
+        return Err(erofs_err("truncated EROFS xattr entry payload"));
+    }
+    let name_suffix = &slice[4..4 + name_len];
+    let value = &slice[4 + name_len..4 + name_len + value_len];
+    if name_index == EROFS_XATTR_INDEX_TRUSTED && name_suffix == XATTR_OVERLAY_REDIRECT_SUFFIX {
+        cids.insert(parse_redirect_cid(value)?);
+    }
+    Ok(padded_len)
+}
+
+fn parse_redirect_cid(value: &[u8]) -> Result<String, BootError> {
+    let s = std::str::from_utf8(value)
+        .map_err(|_| erofs_err("non-UTF-8 trusted.overlay.redirect xattr"))?;
+    let rel = s.strip_prefix('/').ok_or_else(|| {
+        erofs_err(format!(
+            "trusted.overlay.redirect must start with '/': {s:?}"
+        ))
+    })?;
+    let (shard, cid_str) = rel.split_once('/').ok_or_else(|| {
+        erofs_err(format!(
+            "trusted.overlay.redirect must be '/<2-hex>/<64-hex>': {s:?}"
+        ))
+    })?;
+    if shard.len() != 2 || cid_str.len() != 64 {
+        return Err(erofs_err(format!(
+            "invalid CAS redirect path length in {s:?}"
+        )));
+    }
+    decode_hex_32(cid_str)?;
+    let cid_lower = cid_str.to_ascii_lowercase();
+    if shard.to_ascii_lowercase() != cid_lower[..2] {
+        return Err(erofs_err(format!(
+            "CAS redirect shard mismatch in {s:?}"
+        )));
+    }
+    Ok(cid_lower)
+}
+
+fn parse_erofs_dir_block(block: &[u8], stack: &mut Vec<u64>) -> Result<(), BootError> {
+    if block.len() < 12 {
+        return Err(erofs_err("truncated EROFS directory block"));
+    }
+    let nameoff_0 = u16::from_le_bytes(block[8..10].try_into().unwrap()) as usize;
+    if nameoff_0 < 12 || !nameoff_0.is_multiple_of(12) || nameoff_0 > block.len() {
+        return Err(erofs_err(format!(
+            "invalid EROFS dirent nameoff[0]={nameoff_0}"
+        )));
+    }
+    let count = nameoff_0 / 12;
+    for k in 0..count {
+        let entry_off = k * 12;
+        let child_nid = u64::from_le_bytes(block[entry_off..entry_off + 8].try_into().unwrap());
+        let start = u16::from_le_bytes(block[entry_off + 8..entry_off + 10].try_into().unwrap())
+            as usize;
+        let raw_end = if k + 1 < count {
+            u16::from_le_bytes(
+                block[(k + 1) * 12 + 8..(k + 1) * 12 + 10]
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+        } else {
+            block.len()
+        };
+        if start < nameoff_0 || start > raw_end || raw_end > block.len() {
+            return Err(erofs_err("invalid EROFS dirent name bounds"));
+        }
+        let raw_name = &block[start..raw_end];
+        let name = match raw_name.iter().position(|&b| b == 0) {
+            Some(nul) => &raw_name[..nul],
+            None => raw_name,
+        };
+        if name.is_empty() {
+            return Err(erofs_err("empty EROFS dirent name"));
+        }
+        if name != b"." && name != b".." {
+            stack.push(child_nid);
+        }
     }
     Ok(())
 }
@@ -380,7 +665,8 @@ fn ingest_host_tree(
         } else {
             let cid_hex = encode_hex(&blob_cid);
             let dst = cas.blob_path(&cid_hex);
-            if !dst.exists() {
+            let existing_valid = dst.exists() && cas.read_verified_blob(&blob_cid).is_ok();
+            if !existing_valid {
                 cas.write_verified_blob(&data)?;
             }
             seen_blobs.insert(cid_hex, size);
@@ -994,5 +1280,58 @@ mod tests {
                 .any(|w| w == b"1.0.0\n"),
             "EROFS image should contain inlined small file payload"
         );
+
+        let extracted = extract_cas_redirect_cids(&built1.erofs_bytes).unwrap();
+        assert_eq!(extracted, BTreeSet::from([expected_cid]));
+    }
+
+    #[test]
+    fn extract_cas_redirect_cids_and_ingest_heals_corrupted_existing_blob() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let cas = CasStore::new(tmp.path().join("blobs"));
+
+        let pkg = store_root.join("xyz999-pkg-1.0");
+        fs::create_dir_all(pkg.join("lib")).unwrap();
+        let blob_a = vec![0x11; 1024];
+        let blob_b = vec![0x22; 2048];
+        fs::write(pkg.join("lib/a.bin"), &blob_a).unwrap();
+        fs::write(pkg.join("lib/b.bin"), &blob_b).unwrap();
+
+        let cid_a = encode_hex(blake3::hash(&blob_a).as_bytes());
+        let cid_b = encode_hex(blake3::hash(&blob_b).as_bytes());
+
+        // Pre-plant a corrupted blob_a at its CAS destination.
+        cas.ensure_shard_dirs().unwrap();
+        let corrupt_path = cas.blob_path(&cid_a);
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, b"corrupted-preexisting-blob").unwrap();
+
+        let built =
+            build_erofs_from_store_paths(&store_root, &[pkg], &cas, &ErofsOptions::default())
+                .unwrap();
+
+        // ingest_host_tree must detect the corruption and overwrite with verified bytes.
+        assert_eq!(fs::read(&corrupt_path).unwrap(), blob_a);
+
+        // extract_cas_redirect_cids returns the exact set of external CAS CIDs.
+        let extracted = extract_cas_redirect_cids(&built.erofs_bytes).unwrap();
+        assert_eq!(extracted, BTreeSet::from([cid_a, cid_b]));
+
+        // Strengthened superblock validation rejects out-of-bounds blocks/meta_blkaddr/root_nid.
+        let mut bad_blocks = built.erofs_bytes.clone();
+        bad_blocks[EROFS_SUPER_OFFSET + 36..EROFS_SUPER_OFFSET + 40]
+            .copy_from_slice(&9999u32.to_le_bytes());
+        assert!(validate_erofs_superblock(&bad_blocks).is_err());
+
+        let mut bad_meta = built.erofs_bytes.clone();
+        bad_meta[EROFS_SUPER_OFFSET + 40..EROFS_SUPER_OFFSET + 44]
+            .copy_from_slice(&9999u32.to_le_bytes());
+        assert!(validate_erofs_superblock(&bad_meta).is_err());
+
+        let mut bad_root = built.erofs_bytes;
+        bad_root[EROFS_SUPER_OFFSET + 14..EROFS_SUPER_OFFSET + 16]
+            .copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(validate_erofs_superblock(&bad_root).is_err());
     }
 }

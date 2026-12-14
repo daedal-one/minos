@@ -9,9 +9,12 @@
 use crate::{BootError, atomic_write_bytes};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use zeroize::Zeroize;
+
+pub const MAX_FIRSTBOOT_REQUEST_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirstBootUserRequest {
@@ -78,10 +81,25 @@ pub fn validate_firstboot_request(req: &FirstBootUserRequest) -> Result<(String,
     Ok((user, display_name))
 }
 
+pub fn read_bounded_request(reader: impl Read) -> Result<String, String> {
+    let mut line = String::new();
+    BufReader::new(reader.take(MAX_FIRSTBOOT_REQUEST_BYTES as u64))
+        .read_line(&mut line)
+        .map_err(|e| format!("Failed reading setup request: {e}"))?;
+    if line.is_empty() {
+        return Err("Empty setup request.".into());
+    }
+    if line.len() >= MAX_FIRSTBOOT_REQUEST_BYTES && !line.ends_with('\n') {
+        return Err("Setup request exceeds 8192-byte limit.".into());
+    }
+    Ok(line)
+}
+
 #[cfg(unix)]
 pub fn run_firstboot_setupd(socket_path: &Path, state_dir: &Path) -> Result<(), BootError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
+    use std::time::Duration;
 
     let marker = state_dir.join("persist/current/var/lib/minos/setup-complete");
     if marker.exists() {
@@ -91,8 +109,18 @@ pub fn run_firstboot_setupd(socket_path: &Path, state_dir: &Path) -> Result<(), 
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
     }
-    if socket_path.exists() {
-        let _ = fs::remove_file(socket_path);
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(BootError::Command(format!(
+                    "refusing to unlink non-socket path {}",
+                    socket_path.display()
+                )));
+            }
+            fs::remove_file(socket_path).map_err(|e| BootError::io(socket_path, e))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(BootError::io(socket_path, e)),
     }
 
     let listener = UnixListener::bind(socket_path).map_err(|e| BootError::io(socket_path, e))?;
@@ -109,24 +137,34 @@ pub fn run_firstboot_setupd(socket_path: &Path, state_dir: &Path) -> Result<(), 
         let Ok(mut stream) = incoming else {
             continue;
         };
-        let mut line = String::new();
-        if BufReader::new(&stream).read_line(&mut line).is_err() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<FirstBootUserRequest>(line.trim()) {
-            Ok(req) => match provision_homed_account(&req, state_dir) {
-                Ok(()) => FirstBootUserResponse {
-                    ok: true,
-                    error: None,
-                },
-                Err(msg) => FirstBootUserResponse {
+        let timeout = Some(Duration::from_secs(10));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+
+        let resp = match read_bounded_request(&stream) {
+            Ok(line) => match serde_json::from_str::<FirstBootUserRequest>(line.trim()) {
+                Ok(mut req) => {
+                    let res = provision_homed_account(&mut req, state_dir);
+                    req.password.zeroize();
+                    match res {
+                        Ok(()) => FirstBootUserResponse {
+                            ok: true,
+                            error: None,
+                        },
+                        Err(msg) => FirstBootUserResponse {
+                            ok: false,
+                            error: Some(msg),
+                        },
+                    }
+                }
+                Err(e) => FirstBootUserResponse {
                     ok: false,
-                    error: Some(msg),
+                    error: Some(format!("Invalid setup request: {e}")),
                 },
             },
-            Err(e) => FirstBootUserResponse {
+            Err(msg) => FirstBootUserResponse {
                 ok: false,
-                error: Some(format!("Invalid setup request: {e}")),
+                error: Some(msg),
             },
         };
 
@@ -152,7 +190,7 @@ pub fn run_firstboot_setupd(_socket_path: &Path, _state_dir: &Path) -> Result<()
     ))
 }
 
-fn provision_homed_account(req: &FirstBootUserRequest, state_dir: &Path) -> Result<(), String> {
+fn provision_homed_account(req: &mut FirstBootUserRequest, state_dir: &Path) -> Result<(), String> {
     let (user, real_name) = validate_firstboot_request(req)?;
 
     let home_root = state_dir.join("home");
@@ -182,13 +220,16 @@ fn provision_homed_account(req: &FirstBootUserRequest, state_dir: &Path) -> Resu
             .arg("--member-of=wheel,video,audio,networkmanager,input")
             .env("NEWPASSWORD", &req.password)
             .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed running homectl: {e}"))?;
+            .output();
+        req.password.zeroize();
+        let out = out.map_err(|e| format!("Failed running homectl: {e}"))?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("homectl create failed: {stderr}"));
         }
+    } else {
+        req.password.zeroize();
     }
 
     // Ensure `/var/lib/systemd/home` records are mirrored onto `/mnt/state/persist/current`
@@ -244,5 +285,19 @@ mod tests {
             password: "123".into(),
         };
         assert!(validate_firstboot_request(&short_pw).is_err());
+    }
+
+    #[test]
+    fn read_bounded_request_accepts_normal_lines_and_rejects_oversized_lines() {
+        let ok = "{\"username\":\"carlo\",\"password\":\"hunter2\"}\n";
+        assert_eq!(read_bounded_request(ok.as_bytes()).unwrap(), ok);
+
+        let oversized = vec![b'a'; MAX_FIRSTBOOT_REQUEST_BYTES + 128];
+        assert!(read_bounded_request(oversized.as_slice()).is_err());
+
+        let exact_no_nl = vec![b'b'; MAX_FIRSTBOOT_REQUEST_BYTES];
+        assert!(read_bounded_request(exact_no_nl.as_slice()).is_err());
+
+        assert!(read_bounded_request(&b""[..]).is_err());
     }
 }

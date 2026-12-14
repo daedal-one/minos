@@ -6,6 +6,9 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CKPT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct StageUpdateOptions {
@@ -30,12 +33,12 @@ pub struct StageUpdateResult {
 ///
 /// Guarantees:
 /// 1. Publisher signature + UKI BLAKE3 digest + monotonic watermark (`gen > watermark`) are verified first.
-/// 2. Watermark is updated atomically before exposing the candidate UKI.
-/// 3. `<state>/persist/current` is checkpointed to `<state>/persist/gen-<N>` via XFS reflink
+/// 2. `<state>/persist/current` is checkpointed to `<state>/persist/gen-<N>` via XFS reflink
 ///    (`cp -a --reflink=always`, with recursive copy fallback when reflinks are unsupported).
-/// 4. Candidate UKI is staged atomically (`<esp>/.staging/minos-gen<N+1>.tmp` -> `fsync` ->
+/// 3. Candidate UKI is staged atomically (`<esp>/.staging/minos-gen<N+1>.tmp` -> `fsync` ->
 ///    `rename` -> `<esp>/EFI/Linux/minos-gen<N+1>+3.efi` -> `fsync(EFI/Linux)`), never modifying
 ///    or deleting the blessed `minos-gen<N>.efi`.
+/// 4. Watermark is persisted ONLY after checkpointing, optional `sbsign`, and ESP UKI staging succeed.
 pub fn stage_update(opts: &StageUpdateOptions) -> Result<StageUpdateResult, BootError> {
     let actual_uki_hash = *blake3::hash(&opts.uki_bytes).as_bytes();
     if actual_uki_hash != opts.release.statement.uki_hash {
@@ -55,7 +58,6 @@ pub fn stage_update(opts: &StageUpdateOptions) -> Result<StageUpdateResult, Boot
         });
 
     wm.admit_remote_release(&opts.release, &opts.trusted_keys, opts.now)?;
-    wm.save(&opts.state_dir)?;
 
     let new_gen = opts.release.statement.generation;
     let persist_current = opts.state_dir.join("persist/current");
@@ -73,6 +75,10 @@ pub fn stage_update(opts: &StageUpdateOptions) -> Result<StageUpdateResult, Boot
     let signed_uki_bytes =
         crate::secure_boot::sign_efi_with_device_key_if_available(&opts.state_dir, &opts.uki_bytes)?;
     let uki_dest_path = stage_uki_atomically(&opts.esp_dir, new_gen, &signed_uki_bytes)?;
+
+    // Persist watermark ONLY after checkpoint + optional sbsign + ESP UKI staging all succeed,
+    // preventing permanent rollback-watermark lockout if /boot is unmounted or full.
+    wm.save(&opts.state_dir)?;
 
     Ok(StageUpdateResult {
         staged_generation: new_gen,
@@ -119,9 +125,15 @@ pub fn checkpoint_persist_dir(src: &Path, dst: &Path) -> Result<(), BootError> {
     fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
 
     let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("gen");
-    let tmp_dst = parent.join(format!(".{name}.tmp.{}", std::process::id()));
-    if tmp_dst.exists() {
+    let seq = CKPT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dst = parent.join(format!(".{name}.tmp.{pid}.{seq}"));
+    let backup_dst = parent.join(format!(".{name}.bak.{pid}.{seq}"));
+    if fs::symlink_metadata(&tmp_dst).is_ok() {
         fs::remove_dir_all(&tmp_dst).map_err(|e| BootError::io(&tmp_dst, e))?;
+    }
+    if fs::symlink_metadata(&backup_dst).is_ok() {
+        fs::remove_dir_all(&backup_dst).map_err(|e| BootError::io(&backup_dst, e))?;
     }
     fs::create_dir_all(&tmp_dst).map_err(|e| BootError::io(&tmp_dst, e))?;
 
@@ -136,24 +148,39 @@ pub fn checkpoint_persist_dir(src: &Path, dst: &Path) -> Result<(), BootError> {
         .unwrap_or(false);
 
     if !cp_ok {
-        if tmp_dst.exists() {
+        if fs::symlink_metadata(&tmp_dst).is_ok() {
             fs::remove_dir_all(&tmp_dst).map_err(|e| BootError::io(&tmp_dst, e))?;
         }
-        copy_dir_recursive(src, &tmp_dst)?;
+        if let Err(e) = copy_dir_recursive(src, &tmp_dst) {
+            let _ = fs::remove_dir_all(&tmp_dst);
+            return Err(e);
+        }
     }
 
-    if dst.exists() {
-        fs::remove_dir_all(dst).map_err(|e| BootError::io(dst, e))?;
+    let had_existing = fs::symlink_metadata(dst).is_ok();
+    if had_existing {
+        fs::rename(dst, &backup_dst).map_err(|e| {
+            let _ = fs::remove_dir_all(&tmp_dst);
+            BootError::io(dst, e)
+        })?;
     }
-    fs::rename(&tmp_dst, dst).map_err(|e| BootError::io(dst, e))?;
+    if let Err(e) = fs::rename(&tmp_dst, dst) {
+        if had_existing {
+            let _ = fs::rename(&backup_dst, dst);
+        }
+        let _ = fs::remove_dir_all(&tmp_dst);
+        return Err(BootError::io(dst, e));
+    }
     sync_dir(parent)?;
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dst);
+    }
     Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BootError> {
     let meta = fs::symlink_metadata(src).map_err(|e| BootError::io(src, e))?;
     fs::create_dir_all(dst).map_err(|e| BootError::io(dst, e))?;
-    fs::set_permissions(dst, meta.permissions()).map_err(|e| BootError::io(dst, e))?;
 
     for entry in fs::read_dir(src).map_err(|e| BootError::io(src, e))? {
         let entry = entry.map_err(|e| BootError::io(src, e))?;
@@ -175,14 +202,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BootError> {
                 let data = fs::read(&entry_path).map_err(|e| BootError::io(&entry_path, e))?;
                 atomic_write_bytes(&target_path, &data)?;
             }
-        } else {
+        } else if file_type.is_file() {
             let data = fs::read(&entry_path).map_err(|e| BootError::io(&entry_path, e))?;
             atomic_write_bytes(&target_path, &data)?;
-            let emeta = fs::metadata(&entry_path).map_err(|e| BootError::io(&entry_path, e))?;
+            let emeta = fs::symlink_metadata(&entry_path).map_err(|e| BootError::io(&entry_path, e))?;
             fs::set_permissions(&target_path, emeta.permissions())
                 .map_err(|e| BootError::io(&target_path, e))?;
+        } else {
+            tracing::warn!(
+                path = %entry_path.display(),
+                "skipping special non-regular file during persist checkpoint"
+            );
         }
     }
+    fs::set_permissions(dst, meta.permissions()).map_err(|e| BootError::io(dst, e))?;
     Ok(())
 }
 
@@ -309,5 +342,62 @@ mod tests {
 
         assert!(matches!(err, BootError::UkiHashMismatch));
         assert!(!esp.join("EFI/Linux/minos-gen10+3.efi").exists());
+    }
+
+    #[test]
+    fn stage_update_does_not_advance_watermark_when_esp_staging_fails() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        // Make ESP path a regular file so directory creation / atomic UKI staging fails.
+        let invalid_esp = tmp.path().join("not-a-dir-esp");
+        fs::write(&invalid_esp, b"unmounted-esp-marker").unwrap();
+
+        let seed = [0x23; 32];
+        let pk = public_key_from_seed(&seed);
+
+        let uki1 = b"blessed-uki-1";
+        let rel1 = sign_release(
+            ReleaseStatement {
+                generation: 1,
+                root_cid: digest(1),
+                uki_hash: *blake3::hash(uki1).as_bytes(),
+                timestamp: 1000,
+            },
+            &seed,
+        )
+        .unwrap();
+        let mut wm = RollbackWatermark::default();
+        wm.admit_remote_release(&rel1, &[pk], 1000).unwrap();
+        wm.blessed_generation = Some(1);
+        wm.pinned[0].blessed = true;
+        wm.save(&state).unwrap();
+
+        let uki2 = b"candidate-uki-2";
+        let rel2 = sign_release(
+            ReleaseStatement {
+                generation: 2,
+                root_cid: digest(2),
+                uki_hash: *blake3::hash(uki2).as_bytes(),
+                timestamp: 2000,
+            },
+            &seed,
+        )
+        .unwrap();
+
+        let err = stage_update(&StageUpdateOptions {
+            state_dir: state.clone(),
+            esp_dir: invalid_esp,
+            release: rel2,
+            uki_bytes: uki2.to_vec(),
+            trusted_keys: vec![pk],
+            current_generation: Some(1),
+            now: 2000,
+        })
+        .unwrap_err();
+        assert!(matches!(err, BootError::Io { .. }));
+
+        let wm_after = RollbackWatermark::load_or_init(&state).unwrap();
+        assert_eq!(wm_after.watermark, 1);
+        assert_eq!(wm_after.pinned.len(), 1);
     }
 }

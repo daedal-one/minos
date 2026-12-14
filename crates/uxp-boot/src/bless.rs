@@ -176,8 +176,11 @@ fn prune_old_checkpoints(
             continue;
         };
         if gen_id < current_gen && !retained.contains(&gen_id) {
-            let path = entry.path();
-            if path.is_dir() {
+            let file_type = entry
+                .file_type()
+                .map_err(|e| BootError::io(entry.path(), e))?;
+            if file_type.is_dir() {
+                let path = entry.path();
                 fs::remove_dir_all(&path).map_err(|e| BootError::io(&path, e))?;
                 pruned.push(path);
             }
@@ -189,13 +192,39 @@ fn prune_old_checkpoints(
     Ok(pruned)
 }
 
-/// Parse `minos-gen<N>.efi` -> `Some((N, false))` or `minos-gen<N>+<tries>.efi` -> `Some((N, true))`.
+fn is_valid_boot_counter(counter: &str) -> bool {
+    if let Some((left, right)) = counter.split_once('-') {
+        !left.is_empty()
+            && left.bytes().all(|b| b.is_ascii_digit())
+            && !right.is_empty()
+            && right.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        !counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// Parse `minos-gen<N>.efi` -> `Some((N, false))` or `minos-gen<N>+<tries>.efi` -> `Some((N, true))`
+/// (case-insensitive `.efi` suffix for FAT32).
 pub fn parse_uki_filename(name: &str) -> Option<(u64, bool)> {
-    let rest = name.strip_prefix("minos-gen")?.strip_suffix(".efi")?;
-    if let Some((gen_str, _tries)) = rest.split_once('+') {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".efi") {
+        return None;
+    }
+    let stem = &name[..name.len() - 4];
+    let rest = stem.strip_prefix("minos-gen")?;
+    if let Some((gen_str, tries)) = rest.split_once('+') {
+        if gen_str.is_empty()
+            || !gen_str.bytes().all(|b| b.is_ascii_digit())
+            || !is_valid_boot_counter(tries)
+        {
+            return None;
+        }
         let gen_id = gen_str.parse::<u64>().ok()?;
         Some((gen_id, true))
     } else {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let gen_id = rest.parse::<u64>().ok()?;
         Some((gen_id, false))
     }
@@ -274,5 +303,34 @@ mod tests {
         assert!(wm_after.find_pinned(41).is_none());
         assert!(wm_after.find_pinned(42).is_some());
         assert!(wm_after.find_pinned(43).unwrap().blessed);
+    }
+
+    #[test]
+    fn parse_uki_filename_handles_fat32_case_and_validates_tries() {
+        assert_eq!(parse_uki_filename("minos-gen42.EFI"), Some((42, false)));
+        assert_eq!(parse_uki_filename("minos-gen43+3.Efi"), Some((43, true)));
+        assert_eq!(parse_uki_filename("minos-gen43+2-1.efi"), Some((43, true)));
+        assert_eq!(parse_uki_filename("minos-gen43+abc.efi"), None);
+        assert_eq!(parse_uki_filename("minos-gen43+.efi"), None);
+        assert_eq!(parse_uki_filename("minos-gen+43.efi"), None);
+        assert_eq!(parse_uki_filename("minos-rescue.efi"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_old_checkpoints_ignores_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let persist = tmp.path().join("persist");
+        let external_dir = tmp.path().join("do-not-delete");
+        fs::create_dir_all(&persist).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+        atomic_write_bytes(&external_dir.join("keep.txt"), b"important").unwrap();
+
+        std::os::unix::fs::symlink(&external_dir, persist.join("gen-1")).unwrap();
+        let retained = BTreeSet::from([2u64, 3u64]);
+        let pruned = prune_old_checkpoints(&persist, 3, &retained).unwrap();
+
+        assert!(pruned.is_empty());
+        assert!(external_dir.join("keep.txt").exists());
     }
 }

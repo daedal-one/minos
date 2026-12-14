@@ -227,7 +227,9 @@ pub fn fetch_upstream_object(source: &str, rel_path: &str) -> Result<Vec<u8>, Bo
                 "--connect-timeout",
                 "10",
                 "--max-time",
-                "300",
+                "60",
+                "--max-filesize",
+                "268435456",
                 "--retry",
                 "2",
                 &url,
@@ -257,13 +259,24 @@ pub fn fetch_upstream_object(source: &str, rel_path: &str) -> Result<Vec<u8>, Bo
 fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, BootError> {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
     let (sock_str, target) = spec
         .split_once("::")
         .ok_or_else(|| BootError::Cmdline(format!("malformed uxp-sock source {spec:?}")))?;
     let sock_path = Path::new(sock_str);
+    let sock_meta = fs::symlink_metadata(sock_path).map_err(|e| BootError::io(sock_path, e))?;
+    if !sock_meta.file_type().is_socket() {
+        return Err(BootError::Command(format!(
+            "refusing non-socket uxp-agent path {}",
+            sock_path.display()
+        )));
+    }
 
     let req = if let Some(home_prefix) = target.strip_prefix("home/") {
         let full_path = format!("{}/{clean_rel}", home_prefix.trim_matches('/'));
@@ -288,7 +301,8 @@ fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, Bo
     };
 
     let mut stream = UnixStream::connect(sock_path).map_err(|e| BootError::io(sock_path, e))?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut line =
         serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
     line.push('\n');
@@ -296,9 +310,14 @@ fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, Bo
         .write_all(line.as_bytes())
         .map_err(|e| BootError::io(sock_path, e))?;
     let mut reply = String::new();
-    BufReader::new(stream)
+    BufReader::new((&stream).take(MAX_AGENT_LINE_BYTES))
         .read_line(&mut reply)
         .map_err(|e| BootError::io(sock_path, e))?;
+    if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
+        return Err(BootError::Command(
+            "uxp-agent response exceeded 16 MiB line limit".into(),
+        ));
+    }
     let parsed: serde_json::Value = serde_json::from_str(reply.trim())
         .map_err(|e| BootError::Command(format!("invalid uxp-agent JSON reply: {e}")))?;
     if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {

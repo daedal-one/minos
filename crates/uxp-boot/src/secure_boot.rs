@@ -12,10 +12,13 @@
 //!   Boot certificate fingerprints are recorded in `hardware-vault.json` (`0600`) and automatically
 //!   escrowed into the user's UXP personal fabric (`.vault/hardware/<device_id>.json`) once paired.
 
-use crate::{BootError, atomic_write_bytes, atomic_write_json, encode_hex};
+use crate::{
+    BootError, atomic_write_bytes, atomic_write_json, atomic_write_private_bytes,
+    atomic_write_private_json, encode_hex,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -147,6 +150,18 @@ pub struct DeviceSecureBootKeys {
     pub has_auth_bundles: bool,
 }
 
+fn sanitize_subj_hostname(hostname: &str) -> String {
+    let cleaned: String = hostname
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        "minos".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Generate (or load existing) per-machine UEFI Secure Boot `PK`, `KEK`, and `db` keys inside
 /// `<state_dir>/persist/current/var/lib/uxp/secure-boot` (`0700`).
 pub fn ensure_device_secure_boot_keys(
@@ -156,6 +171,7 @@ pub fn ensure_device_secure_boot_keys(
     let sb_dir = secure_boot_dir(state_dir);
     fs::create_dir_all(&sb_dir).map_err(|e| BootError::io(&sb_dir, e))?;
     set_mode_0700(&sb_dir)?;
+    let safe_hostname = sanitize_subj_hostname(hostname);
 
     let guid_path = sb_dir.join("GUID.txt");
     let guid = if guid_path.exists() {
@@ -175,7 +191,7 @@ pub fn ensure_device_secure_boot_keys(
         let cer_path = sb_dir.join(format!("{role}.cer"));
 
         if !key_path.exists() || !crt_path.exists() {
-            let subj = format!("/CN=MinOS {hostname} Device {role}/");
+            let subj = format!("/CN=MinOS {safe_hostname} Device {role}/");
             let status = Command::new("openssl")
                 .args([
                     "req", "-new", "-x509", "-newkey", "rsa:4096", "-sha256", "-days", "3650",
@@ -295,8 +311,7 @@ pub fn sign_efi_with_device_key_if_available(
     let pid = std::process::id();
     let in_tmp = sb_dir.join(format!(".sbsign-in-{pid}.efi"));
     let out_tmp = sb_dir.join(format!(".sbsign-out-{pid}.efi"));
-    fs::write(&in_tmp, efi_bytes).map_err(|e| BootError::io(&in_tmp, e))?;
-    set_mode_0600(&in_tmp)?;
+    atomic_write_private_bytes(&in_tmp, efi_bytes)?;
 
     let out = Command::new("sbsign")
         .arg("--key")
@@ -432,8 +447,7 @@ pub fn save_hardware_vault(
     record: &HardwareVaultRecord,
 ) -> Result<(), BootError> {
     let vault_path = hardware_vault_path(state_dir);
-    atomic_write_json(&vault_path, record)?;
-    set_mode_0600(&vault_path)?;
+    atomic_write_private_json(&vault_path, record)?;
 
     let pub_status = record.to_public_status();
     let pub_path = public_trust_status_path(state_dir);
@@ -491,17 +505,42 @@ pub fn escrow_hardware_vault_to_uxp_fabric(
 }
 
 #[cfg(unix)]
-fn query_agent_fabric_identity(agent_socket: &Path) -> Result<(String, String), BootError> {
+fn connect_uxp_agent_socket(agent_socket: &Path) -> Result<std::os::unix::net::UnixStream, BootError> {
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(agent_socket)
-        .map_err(|e| BootError::io(agent_socket, e))?;
+    use std::time::Duration;
+
+    let meta = fs::symlink_metadata(agent_socket).map_err(|e| BootError::io(agent_socket, e))?;
+    if !meta.file_type().is_socket() {
+        return Err(BootError::Command(format!(
+            "refusing non-socket uxp-agent path {}",
+            agent_socket.display()
+        )));
+    }
+    let stream = UnixStream::connect(agent_socket).map_err(|e| BootError::io(agent_socket, e))?;
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn query_agent_fabric_identity(agent_socket: &Path) -> Result<(String, String), BootError> {
+    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+    let mut stream = connect_uxp_agent_socket(agent_socket)?;
     stream
         .write_all(b"{\"cmd\":\"status\"}\n")
         .map_err(|e| BootError::io(agent_socket, e))?;
     let mut line = String::new();
-    BufReader::new(stream)
+    BufReader::new((&stream).take(MAX_AGENT_LINE_BYTES))
         .read_line(&mut line)
         .map_err(|e| BootError::io(agent_socket, e))?;
+    if line.len() as u64 >= MAX_AGENT_LINE_BYTES && !line.ends_with('\n') {
+        return Err(BootError::Command(
+            "uxp-agent status response exceeded 16 MiB limit".into(),
+        ));
+    }
     let v: serde_json::Value = serde_json::from_str(line.trim())
         .map_err(|e| BootError::Command(format!("invalid uxp-agent status JSON: {e}")))?;
     let res = v
@@ -534,10 +573,10 @@ fn write_agent_home_vault(
 ) -> Result<(), BootError> {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use std::os::unix::net::UnixStream;
 
-    let mut stream = UnixStream::connect(agent_socket)
-        .map_err(|e| BootError::io(agent_socket, e))?;
+    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+    let mut stream = connect_uxp_agent_socket(agent_socket)?;
     let req = serde_json::json!({
         "cmd": "home_write",
         "path": rel_path,
@@ -550,9 +589,14 @@ fn write_agent_home_vault(
         .write_all(line.as_bytes())
         .map_err(|e| BootError::io(agent_socket, e))?;
     let mut reply = String::new();
-    BufReader::new(stream)
+    BufReader::new((&stream).take(MAX_AGENT_LINE_BYTES))
         .read_line(&mut reply)
         .map_err(|e| BootError::io(agent_socket, e))?;
+    if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
+        return Err(BootError::Command(
+            "uxp-agent home_write response exceeded 16 MiB limit".into(),
+        ));
+    }
     let v: serde_json::Value = serde_json::from_str(reply.trim())
         .map_err(|e| BootError::Command(format!("invalid home_write response: {e}")))?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
@@ -659,5 +703,9 @@ mod tests {
         let loaded = load_hardware_vault(&state).unwrap().unwrap();
         assert_eq!(loaded.luks_recovery_key.as_deref(), Some(recovery.as_str()));
         assert!(!loaded.to_public_status().recovery_key_escrowed);
+
+        assert_eq!(sanitize_subj_hostname("minos-01.local"), "minos-01.local");
+        assert_eq!(sanitize_subj_hostname("bad/CN=evil\n"), "badCNevil");
+        assert_eq!(sanitize_subj_hostname("///"), "minos");
     }
 }

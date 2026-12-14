@@ -25,7 +25,7 @@ use uxp_boot::secure_boot::{
     save_hardware_vault,
 };
 use uxp_boot::stage::{StageUpdateOptions, stage_update};
-use uxp_boot::{BootError, atomic_write_bytes, encode_hex};
+use uxp_boot::{BootError, atomic_write_bytes, atomic_write_private_bytes, encode_hex};
 
 const HELP_TEXT: &str = "\
 uxp-boot — MinOS boot verification, hybrid OTA update client/publisher, and store mounting
@@ -265,7 +265,7 @@ fn cmd_stage_update(args: &[String]) -> Result<(), BootError> {
 }
 
 fn cmd_bless(args: &[String]) -> Result<(), BootError> {
-    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
     let mut esp_dir = PathBuf::from("/boot");
     let mut cmdline_path = PathBuf::from(PROC_CMDLINE_PATH);
     let mut generation: Option<u64> = None;
@@ -273,7 +273,7 @@ fn cmd_bless(args: &[String]) -> Result<(), BootError> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--state" => state_dir = Some(PathBuf::from(next_arg(args, &mut i, "--state")?)),
             "--esp" => esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
             "--cmdline" => cmdline_path = PathBuf::from(next_arg(args, &mut i, "--cmdline")?),
             "--gen" => {
@@ -296,17 +296,19 @@ fn cmd_bless(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
 
-    let gen_id = match generation {
-        Some(g) => g,
+    let (gen_id, resolved_state_dir) = match generation {
+        Some(g) => (
+            g,
+            state_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR)),
+        ),
         None => {
             let cmd = parse_cmdline_file(&cmdline_path)?;
-            state_dir = cmd.state_dir;
-            cmd.generation
+            (cmd.generation, state_dir.unwrap_or(cmd.state_dir))
         }
     };
 
     let res = bless_generation(&BlessOptions {
-        state_dir,
+        state_dir: resolved_state_dir,
         esp_dir,
         generation: gen_id,
     })?;
@@ -777,12 +779,7 @@ fn cmd_gen_recovery_key(args: &[String]) -> Result<(), BootError> {
     }
     let key = generate_luks_recovery_key()?;
     if let Some(p) = out_path {
-        atomic_write_bytes(&p, key.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-        }
+        atomic_write_private_bytes(&p, key.as_bytes())?;
     }
     println!("{key}");
     Ok(())
@@ -875,18 +872,31 @@ fn cmd_init_device_sb(args: &[String]) -> Result<(), BootError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn is_unix_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_unix_socket(_path: &std::path::Path) -> bool {
+    false
+}
+
 fn discover_active_uxp_agent_sockets() -> Vec<PathBuf> {
     let mut socks = Vec::new();
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(xdg).join("uxp-agent.sock");
-        if p.exists() {
+        if is_unix_socket(&p) {
             socks.push(p);
         }
     }
     if let Ok(entries) = fs::read_dir("/run/user") {
         for entry in entries.flatten() {
             let p = entry.path().join("uxp-agent.sock");
-            if p.exists() && !socks.contains(&p) {
+            if is_unix_socket(&p) && !socks.contains(&p) {
                 socks.push(p);
             }
         }
@@ -984,4 +994,64 @@ fn cmd_firstboot_setupd(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
     run_firstboot_setupd(&socket_path, &state_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use uxp_boot::atomic_write_bytes;
+    use uxp_boot::release::{ReleaseStatement, RollbackWatermark, public_key_from_seed, sign_release};
+
+    #[test]
+    fn cmd_bless_preserves_explicit_state_when_gen_omitted() {
+        let tmp = TempDir::new().unwrap();
+        let explicit_state = tmp.path().join("explicit-state");
+        let cmdline_state = tmp.path().join("cmdline-state");
+        let esp = tmp.path().join("esp");
+        let cmdline_path = tmp.path().join("cmdline");
+
+        let seed = [0x33; 32];
+        let pk = public_key_from_seed(&seed);
+        let root_cid = *blake3::hash(b"root").as_bytes();
+        let rel = sign_release(
+            ReleaseStatement {
+                generation: 7,
+                root_cid,
+                uki_hash: *blake3::hash(b"uki").as_bytes(),
+                timestamp: 1000,
+            },
+            &seed,
+        )
+        .unwrap();
+
+        let mut wm = RollbackWatermark::default();
+        wm.admit_remote_release(&rel, &[pk], 1000).unwrap();
+        wm.save(&explicit_state).unwrap();
+
+        atomic_write_bytes(&esp.join("EFI/Linux/minos-gen7+3.efi"), b"uki7").unwrap();
+        fs::write(
+            &cmdline_path,
+            format!(
+                "minos.gen=7 minos.cid={} minos.state={}",
+                encode_hex(&root_cid),
+                cmdline_state.display()
+            ),
+        )
+        .unwrap();
+
+        let args = vec![
+            "--state".to_string(),
+            explicit_state.to_string_lossy().into_owned(),
+            "--esp".to_string(),
+            esp.to_string_lossy().into_owned(),
+            "--cmdline".to_string(),
+            cmdline_path.to_string_lossy().into_owned(),
+        ];
+        cmd_bless(&args).unwrap();
+
+        let wm_after = RollbackWatermark::load_or_init(&explicit_state).unwrap();
+        assert_eq!(wm_after.blessed_generation, Some(7));
+        assert!(!cmdline_state.exists());
+    }
 }
