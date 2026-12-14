@@ -34,9 +34,12 @@ fn main() {
     #[cfg(feature = "cosmic-ui")]
     {
         let settings = args.iter().any(|a| a == "--settings");
+        let first_boot = args.iter().any(|a| a == "--first-boot")
+            || std::env::var("MINOS_FIRST_BOOT").as_deref() == Ok("1");
         let flags = minos_launcher::cosmic_app::LaunchFlags {
             background: args.iter().any(|a| a == "--background"),
             settings,
+            first_boot,
             action: settings.then(|| "settings".into()),
         };
         if let Err(e) = minos_launcher::cosmic_app::run(flags) {

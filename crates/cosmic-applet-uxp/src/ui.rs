@@ -15,6 +15,7 @@ pub enum AppletMessage {
     CreateDropBox { ttl_secs: u64 },
     CreateReadOnlyShare { rid: String, ttl_secs: u64 },
     RevokeGuest(String),
+    TriggerOsUpdate,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +25,7 @@ pub struct PopupSections {
     pub peer_rows: Vec<String>,
     pub guest_rows: Vec<String>,
     pub os_status_line: String,
+    pub hardware_trust_line: Option<String>,
 }
 
 /// Dispatch an applet UI message against `AppletModel` and the live `uxp-mcp-bridge` control plane.
@@ -57,6 +59,9 @@ pub fn update<C: ControlTransport>(
         AppletMessage::RevokeGuest(token_id) => {
             model.revoke_guest_share(&token_id);
         }
+        AppletMessage::TriggerOsUpdate => {
+            let _ = model.trigger_os_update_pull();
+        }
     }
     Ok(())
 }
@@ -89,10 +94,23 @@ pub fn render_sections(model: &AppletModel) -> PopupSections {
         .map(|g| format!("{} -> {}", g.token_id, g.oob_uri))
         .collect();
 
-    let os_status_line = match (model.current_os_generation, model.pending_os_generation) {
-        (Some(cur), Some(next)) => format!("Gen {cur} (Update ready: Gen {next})"),
-        (Some(cur), None) => format!("Gen {cur} (Up to date)"),
-        _ => "OS generation: local".into(),
+    let os_status_line = match (
+        model.current_os_generation,
+        model.staged_os_generation,
+        model.pending_os_generation,
+    ) {
+        (Some(cur), Some(staged), _) if staged != cur => {
+            format!("Gen {cur} · Staged Gen {staged} (Reboot to apply)")
+        }
+        (Some(cur), _, Some(next)) if next != cur => {
+            format!("Gen {cur} (Update available: Gen {next})")
+        }
+        (Some(cur), _, _) => format!("Gen {cur} (Up to date)"),
+        (None, Some(staged), _) => format!("Staged Gen {staged} (Reboot to apply)"),
+        _ => match &model.os_update_note {
+            Some(note) => note.clone(),
+            None => "OS generation: local".into(),
+        },
     };
 
     PopupSections {
@@ -101,5 +119,6 @@ pub fn render_sections(model: &AppletModel) -> PopupSections {
         peer_rows,
         guest_rows,
         os_status_line,
+        hardware_trust_line: model.hardware_trust_line.clone(),
     }
 }

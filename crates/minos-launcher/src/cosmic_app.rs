@@ -31,6 +31,10 @@ use crate::uxp_identity::{
     default_agent_socket, join_via_agent_socket, pair_peer_via_socket, pairing_status_via_socket,
     start_pairing_via_socket, stop_pairing_via_socket,
 };
+use crate::voice::{
+    VoiceConsentReply, VoiceRecorder, VoiceRoute, discover_voice_peers, is_stt_model_cached,
+    parse_voice_consent, select_voice_route, speak_reply_best_effort, transcribe_recorded_wav,
+};
 use cosmic::Element;
 use cosmic::app::{Core, Settings, Task};
 use cosmic::dbus_activation::Details as DbusDetails;
@@ -67,6 +71,7 @@ const EDGE_TAB_HEIGHT: u32 = 88;
 pub struct LaunchFlags {
     pub background: bool,
     pub settings: bool,
+    pub first_boot: bool,
     pub action: Option<String>,
 }
 
@@ -81,6 +86,7 @@ impl cosmic::app::CosmicFlags for LaunchFlags {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
+    Account,
     Ai,
     Uxp,
 }
@@ -148,6 +154,16 @@ pub struct MinosApp {
     uxp_pairing_candidates: Vec<PairingCandidate>,
     uxp_show_manual_invite: bool,
     uxp_identity: Option<UxpIdentity>,
+    hardware_trust_summary: Option<String>,
+    // First-Boot Encrypted Account Creation (`--first-boot`)
+    first_boot: bool,
+    fb_real_name: String,
+    fb_username: String,
+    fb_username_touched: bool,
+    fb_password: String,
+    fb_password_confirm: String,
+    fb_creating: bool,
+    fb_status: String,
     // Transient Launcher state
     query: String,
     inline_status: String,
@@ -166,6 +182,12 @@ pub struct MinosApp {
     chat_store: ChatStore,
     chat_input: String,
     show_history: bool,
+    // Live Voice capture / STT / TTS state
+    voice_recorder: Option<VoiceRecorder>,
+    voice_transcribing: bool,
+    voice_route: VoiceRoute,
+    voice_waveform: String,
+    last_input_was_voice: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +218,13 @@ pub enum Message {
     UxpPairCandidate(String),
     UxpToggleManualInvite,
     UxpJoinFinished(Result<(String, String, String), String>),
+    HardwareVaultEscrowed(Option<String>),
+    FbRealNameChanged(String),
+    FbUsernameChanged(String),
+    FbPasswordChanged(String),
+    FbPasswordConfirmChanged(String),
+    FbCreateAccount,
+    FbAccountCreated(Result<(), String>),
     SaveSettings,
     // Launcher
     QueryChanged(String),
@@ -214,6 +243,10 @@ pub enum Message {
     ConfirmConsent,
     CancelConsent,
     ClearInline,
+    // Voice
+    ToggleVoiceCapture,
+    VoiceWaveformTick,
+    VoiceTranscribed(Result<String, String>),
     // Right-Side Assistant Drawer
     OpenDrawer,
     HideDrawer,
@@ -275,7 +308,10 @@ impl cosmic::Application for MinosApp {
             None => false,
         };
 
-        let page = if !is_configured && uxp_identity.is_some() {
+        let first_boot = flags.first_boot;
+        let page = if first_boot {
+            SettingsPage::Account
+        } else if !is_configured && uxp_identity.is_some() {
             SettingsPage::Ai
         } else {
             SettingsPage::Uxp
@@ -306,7 +342,7 @@ impl cosmic::Application for MinosApp {
                 .as_ref()
                 .map(|i| i.device_name.clone())
                 .unwrap_or_else(UxpIdentity::default_device_name),
-            uxp_mode: UxpSetupMode::Standalone,
+            uxp_mode: UxpSetupMode::Join,
             uxp_invite: String::new(),
             uxp_status,
             uxp_joining: false,
@@ -315,13 +351,30 @@ impl cosmic::Application for MinosApp {
             uxp_pairing_candidates: Vec::new(),
             uxp_show_manual_invite: false,
             uxp_identity,
+            hardware_trust_summary: read_hardware_trust_summary(),
+            first_boot,
+            fb_real_name: String::new(),
+            fb_username: String::new(),
+            fb_username_touched: false,
+            fb_password: String::new(),
+            fb_password_confirm: String::new(),
+            fb_creating: false,
+            fb_status: String::new(),
             query: String::new(),
             inline_status: String::new(),
             working: false,
             pending_query: None,
             pending_consent: None,
-            installed_apps: discover_desktop_apps(),
-            pop_bridge: PopLauncherBridge::spawn().ok(),
+            installed_apps: if first_boot {
+                Vec::new()
+            } else {
+                discover_desktop_apps()
+            },
+            pop_bridge: if first_boot {
+                None
+            } else {
+                PopLauncherBridge::spawn().ok()
+            },
             pop_results: Vec::new(),
             focus_tracker: spawn_focus_tracker(),
             active_window: FocusedWindow::default(),
@@ -331,9 +384,18 @@ impl cosmic::Application for MinosApp {
             chat_store: ChatStore::load_from(&ChatStore::default_path()),
             chat_input: String::new(),
             show_history: false,
+            voice_recorder: None,
+            voice_transcribing: false,
+            voice_route: VoiceRoute::Local,
+            voice_waveform: "▂▃▅▃▂▁▂▃".into(),
+            last_input_was_voice: false,
         };
 
         let mut tasks = Vec::new();
+        if first_boot {
+            tasks.push(app.open_settings_window());
+            return (app, Task::batch(tasks));
+        }
         if app.ai_enabled {
             tasks.push(app.show_edge_tab());
         }
@@ -357,6 +419,15 @@ impl cosmic::Application for MinosApp {
             if action == "chat" && self.ai_enabled {
                 return self.show_drawer();
             }
+            if action == "voice" {
+                let show = if self.launcher_surface.is_none() {
+                    self.show_launcher()
+                } else {
+                    Task::none()
+                };
+                let start = self.update(Message::ToggleVoiceCapture);
+                return Task::batch([show, start]);
+            }
         }
         if self.launcher_surface.is_some() {
             self.hide_launcher()
@@ -375,6 +446,12 @@ impl cosmic::Application for MinosApp {
                     .map(|_| Message::UxpPollPairing),
             );
         }
+        if self.voice_recorder.is_some() {
+            subs.push(
+                cosmic::iced::time::every(Duration::from_millis(180))
+                    .map(|_| Message::VoiceWaveformTick),
+            );
+        }
         if self.launcher_surface.is_some() || self.drawer_surface.is_some() {
             subs.push(event::listen_with(|ev, _status, win_id| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
@@ -382,6 +459,10 @@ impl cosmic::Application for MinosApp {
                     Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
                     Key::Named(Named::Escape) => Some(Message::EscapePressed),
                     Key::Named(Named::Enter) if modifiers.shift() => Some(Message::ForceAskAi),
+                    Key::Character(ref c) if c.as_str() == " " && modifiers.control() => {
+                        Some(Message::ToggleVoiceCapture)
+                    }
+                    Key::Named(Named::F4) => Some(Message::ToggleVoiceCapture),
                     _ => None,
                 },
                 Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(win_id)),
@@ -411,6 +492,9 @@ impl cosmic::Application for MinosApp {
             }
             Message::WindowCloseRequested(id) => {
                 if Some(id) == self.settings_window {
+                    if self.first_boot {
+                        return Task::none();
+                    }
                     return self.close_settings_window();
                 }
                 if Some(id) == self.launcher_surface {
@@ -562,8 +646,9 @@ impl cosmic::Application for MinosApp {
                             self.uxp_identity = Some(id);
                         }
                         self.uxp_status = format!(
-                            "✓ Connected to {peer} — clipboard sync is active. Copy keys on {peer} and paste them in the next step."
+                            "✓ Connected to {peer} — clipboard sync & UXP OS updates active. Escrowing hardware vault…"
                         );
+                        return trigger_hardware_vault_escrow_task();
                     }
                     Err(err) => {
                         if is_socket_unavailable(&err) && self.uxp_identity.is_some() {
@@ -571,6 +656,89 @@ impl cosmic::Application for MinosApp {
                         } else {
                             self.uxp_status = format!("✗ Could not join fabric: {err}");
                         }
+                    }
+                }
+            }
+            Message::HardwareVaultEscrowed(updated_summary) => {
+                if let Some(summary) = updated_summary {
+                    self.hardware_trust_summary = Some(summary);
+                    if self.uxp_status.contains("Escrowing hardware vault") {
+                        self.uxp_status = self.uxp_status.replace(
+                            "Escrowing hardware vault…",
+                            "Hardware vault escrowed to your UXP fabric.",
+                        );
+                    }
+                }
+            }
+            Message::FbRealNameChanged(v) => {
+                if !self.fb_username_touched {
+                    let derived: String = v
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .map(|c| c.to_ascii_lowercase())
+                        .take(24)
+                        .collect();
+                    if !derived.is_empty()
+                        && derived
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                    {
+                        self.fb_username = derived;
+                    }
+                }
+                self.fb_real_name = v;
+            }
+            Message::FbUsernameChanged(v) => {
+                self.fb_username_touched = true;
+                self.fb_username = v;
+            }
+            Message::FbPasswordChanged(v) => self.fb_password = v,
+            Message::FbPasswordConfirmChanged(v) => self.fb_password_confirm = v,
+            Message::FbCreateAccount => {
+                if self.fb_creating {
+                    return Task::none();
+                }
+                let username = self.fb_username.trim().to_string();
+                let real_name = self.fb_real_name.trim().to_string();
+                let password = self.fb_password.clone();
+                if username.is_empty() {
+                    self.fb_status = "Please choose a username (e.g. carlo).".into();
+                    return Task::none();
+                }
+                if password.chars().count() < 4 {
+                    self.fb_status = "Password must be at least 4 characters.".into();
+                    return Task::none();
+                }
+                if password != self.fb_password_confirm {
+                    self.fb_status = "Passwords do not match.".into();
+                    return Task::none();
+                }
+                self.fb_creating = true;
+                self.fb_status =
+                    "Creating encrypted LUKS2 home container (systemd-homed)…".into();
+                return cosmic::task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        request_firstboot_account_creation(&username, &real_name, &password)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    cosmic::Action::App(Message::FbAccountCreated(res))
+                });
+            }
+            Message::FbAccountCreated(res) => {
+                self.fb_creating = false;
+                match res {
+                    Ok(()) => {
+                        self.fb_status = "✓ Encrypted account ready — launching sign-in…".into();
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        self.fb_status = format!("✗ {e}");
                     }
                 }
             }
@@ -732,6 +900,11 @@ impl cosmic::Application for MinosApp {
                 }
             }
             Message::EscapePressed => {
+                if let Some(rec) = self.voice_recorder.take() {
+                    let _ = rec.stop();
+                    self.inline_status.clear();
+                    return Task::none();
+                }
                 if self.launcher_surface.is_some() {
                     if self.pending_consent.is_some() {
                         return self.update(Message::CancelConsent);
@@ -754,7 +927,10 @@ impl cosmic::Application for MinosApp {
                 }
             }
             Message::SubmitQuery => {
-                if self.working {
+                if self.voice_recorder.is_some() {
+                    return self.update(Message::ToggleVoiceCapture);
+                }
+                if self.working || self.voice_transcribing {
                     return Task::none();
                 }
                 return self.activate_unified_row(self.selected_index);
@@ -764,9 +940,15 @@ impl cosmic::Application for MinosApp {
             }
             Message::IntentOutcome(target, intent, outcome) => {
                 self.working = false;
+                let speak_voice = self.last_input_was_voice;
+                self.last_input_was_voice = false;
+                let mut spoken_text: Option<String> = None;
                 match outcome {
                     Ok(AgentOutcome::Answered(a)) => {
                         self.pending_consent = None;
+                        if speak_voice {
+                            spoken_text = Some(a.clone());
+                        }
                         match target {
                             DispatchTarget::InlineLauncher => {
                                 self.inline_status = a;
@@ -783,6 +965,9 @@ impl cosmic::Application for MinosApp {
                     }
                     Ok(AgentOutcome::ExecutedTool { tool, peer, result }) => {
                         self.pending_consent = None;
+                        if speak_voice {
+                            spoken_text = Some(result.clone());
+                        }
                         match target {
                             DispatchTarget::InlineLauncher => {
                                 self.inline_status = format!("✓ {tool} (@{peer})\n{result}");
@@ -807,6 +992,12 @@ impl cosmic::Application for MinosApp {
                         let msg = format!(
                             "⚠ Confirm {tool} on @{peer} ({requested_scope}): {reason}"
                         );
+                        if speak_voice {
+                            spoken_text = Some(format!(
+                                "Please confirm {} on {}. Say allow or cancel.",
+                                tool, peer
+                            ));
+                        }
                         self.pending_consent = Some(PendingConsent {
                             intent,
                             call,
@@ -834,6 +1025,9 @@ impl cosmic::Application for MinosApp {
                             }
                         }
                     }
+                }
+                if let Some(to_speak) = spoken_text {
+                    tokio::spawn(speak_reply_best_effort(to_speak));
                 }
             }
             Message::ConfirmConsent => {
@@ -883,6 +1077,94 @@ impl cosmic::Application for MinosApp {
                 self.selected_index = 0;
                 self.inline_status.clear();
                 self.pending_consent = None;
+            }
+            Message::ToggleVoiceCapture => {
+                if self.voice_transcribing {
+                    return Task::none();
+                }
+                if let Some(rec) = self.voice_recorder.take() {
+                    match rec.stop() {
+                        Ok(wav_path) => {
+                            self.voice_transcribing = true;
+                            let route = self.voice_route.clone();
+                            let agent_sock = default_agent_socket();
+                            if matches!(route, VoiceRoute::Local) && !is_stt_model_cached() {
+                                self.inline_status =
+                                    "✦ Downloading compact speech model (~75 MB, first use only)…".into();
+                            } else {
+                                self.inline_status =
+                                    format!("✦ Transcribing ({})…", route.label());
+                            }
+                            return cosmic::task::future(async move {
+                                let res =
+                                    transcribe_recorded_wav(&wav_path, &route, &agent_sock).await;
+                                cosmic::Action::App(Message::VoiceTranscribed(res))
+                            });
+                        }
+                        Err(e) => {
+                            self.inline_status = format!("Voice capture error: {e}");
+                        }
+                    }
+                    return Task::none();
+                }
+
+                let uxp_root =
+                    PathBuf::from(std::env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
+                self.voice_route = if self.voice_offload {
+                    let peers = discover_voice_peers(&uxp_root);
+                    select_voice_route(&peers, 50)
+                } else {
+                    VoiceRoute::Local
+                };
+
+                match VoiceRecorder::start() {
+                    Ok(rec) => {
+                        self.voice_waveform = rec.sample_waveform();
+                        self.voice_recorder = Some(rec);
+                    }
+                    Err(e) => {
+                        self.inline_status = e;
+                    }
+                }
+            }
+            Message::VoiceWaveformTick => {
+                if let Some(ref rec) = self.voice_recorder {
+                    self.voice_waveform = rec.sample_waveform();
+                }
+            }
+            Message::VoiceTranscribed(res) => {
+                self.voice_transcribing = false;
+                match res {
+                    Ok(transcript) => {
+                        if self.pending_consent.is_some()
+                            && let Some(reply) = parse_voice_consent(&transcript)
+                        {
+                            self.last_input_was_voice = true;
+                            return match reply {
+                                VoiceConsentReply::AllowOnce | VoiceConsentReply::AllowSession => {
+                                    self.update(Message::ConfirmConsent)
+                                }
+                                VoiceConsentReply::Deny => self.update(Message::CancelConsent),
+                            };
+                        }
+                        self.inline_status.clear();
+                        self.last_input_was_voice = true;
+                        let q_task = self.update(Message::QueryChanged(transcript));
+                        let sub_task = if self.ai_enabled {
+                            if let Some(intent) = self.classify_current_query() {
+                                self.route_intent_from_launcher(intent, true)
+                            } else {
+                                self.activate_unified_row(0)
+                            }
+                        } else {
+                            self.activate_unified_row(0)
+                        };
+                        return Task::batch([q_task, sub_task]);
+                    }
+                    Err(e) => {
+                        self.inline_status = format!("Voice: {e}");
+                    }
+                }
             }
             // Right-Side Assistant Drawer
             Message::OpenDrawer => {
@@ -1462,6 +1744,11 @@ impl MinosApp {
                     .class(theme::Container::Card),
             );
         }
+        let mic_icon = if self.voice_recorder.is_some() {
+            "media-playback-stop-symbolic"
+        } else {
+            "audio-input-microphone-symbolic"
+        };
         top = top
             .push(
                 text_input::search_input(placeholder, &self.query)
@@ -1469,12 +1756,35 @@ impl MinosApp {
                     .on_input(Message::QueryChanged)
                     .on_submit(|_| Message::SubmitQuery),
             )
+            .push(button::icon(icon::from_name(mic_icon)).on_press(Message::ToggleVoiceCapture))
             .push(
                 button::icon(icon::from_name("preferences-system-symbolic"))
                     .on_press(Message::OpenSettings),
             );
 
-        let mut col = column::with_capacity(8).spacing(10).padding(16).push(top);
+        let mut col = column::with_capacity(9).spacing(10).padding(16).push(top);
+
+        if self.voice_recorder.is_some() {
+            let pill = row::with_capacity(3)
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .push(text::body(format!(
+                    "● Listening ({})   {}",
+                    self.voice_route.label(),
+                    self.voice_waveform
+                )))
+                .push(
+                    text::caption("Press Enter or click stop to finish · Esc to cancel")
+                        .width(Length::Fill),
+                );
+            col = col.push(
+                container(pill)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .class(theme::Container::Card),
+            );
+        }
 
         let rows = self.build_unified_rows();
         if !rows.is_empty() {
@@ -1765,6 +2075,7 @@ impl MinosApp {
 
     fn view_settings_window(&self) -> Element<'_, Message> {
         let inner = match self.page {
+            SettingsPage::Account => self.view_firstboot_account(),
             SettingsPage::Uxp => self.view_uxp_settings(),
             SettingsPage::Ai => self.view_ai_settings(),
         };
@@ -1773,6 +2084,65 @@ impl MinosApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    fn view_firstboot_account(&self) -> Element<'_, Message> {
+        let mut col = column::with_capacity(16)
+            .spacing(12)
+            .padding(28)
+            .push(text::title2("Welcome to MinOS · Create Your Account"))
+            .push(text::caption(
+                "Your home folder is stored in its own LUKS2-encrypted systemd-homed container on /mnt/state/home and suspends encryption keys automatically when your laptop sleeps. After signing in, you can pair with your UXP Fabric in one click to escrow your hardware recovery keys.",
+            ));
+
+        if let Some(ref hw) = self.hardware_trust_summary {
+            col = col.push(
+                container(text::caption(format!("Hardware Trust · {hw}")))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .class(theme::Container::Card),
+            );
+        }
+
+        let submit_btn = if self.fb_creating {
+            button::suggested("Creating Encrypted Home…")
+        } else {
+            button::suggested("Create Encrypted Account & Continue")
+                .on_press(Message::FbCreateAccount)
+        };
+
+        col = col
+            .push(text::title4("Full Name"))
+            .push(
+                text_input::text_input("e.g. Carlo", &self.fb_real_name)
+                    .on_input(Message::FbRealNameChanged),
+            )
+            .push(text::title4("Username"))
+            .push(
+                text_input::text_input("e.g. carlo", &self.fb_username)
+                    .on_input(Message::FbUsernameChanged),
+            )
+            .push(text::title4("Login & Home Encryption Password"))
+            .push(
+                text_input::secure_input("Choose a password…", &self.fb_password, None, true)
+                    .on_input(Message::FbPasswordChanged),
+            )
+            .push(
+                text_input::secure_input(
+                    "Confirm password…",
+                    &self.fb_password_confirm,
+                    None,
+                    true,
+                )
+                .on_input(Message::FbPasswordConfirmChanged)
+                .on_submit(|_| Message::FbCreateAccount),
+            );
+
+        if !self.fb_status.is_empty() {
+            col = col.push(text::caption(&self.fb_status));
+        }
+
+        col.push(submit_btn).into()
     }
 
     fn view_ai_settings(&self) -> Element<'_, Message> {
@@ -1885,13 +2255,24 @@ impl MinosApp {
             }
         };
 
-        let mut content = column::with_capacity(16)
+        let mut content = column::with_capacity(18)
             .spacing(12)
             .padding(24)
             .push(text::title2("This Device & Your Fabric · 1 of 2"))
             .push(text::caption(
-                "MinOS creates a private device key that stays on this machine (~/.config/minos/uxp-identity.json, 0600). Connecting your fabric first enables shared clipboard so you can paste API keys in the next step.",
-            ))
+                "MinOS creates a private device key that stays on this machine (~/.config/minos/uxp-identity.json, 0600). Connecting your fabric enables shared clipboard, automatic LUKS2 & Secure Boot vault escrow, and personal UXP OS updates.",
+            ));
+
+        if let Some(ref hw) = self.hardware_trust_summary {
+            content = content.push(
+                container(text::caption(format!("Hardware Trust · {hw}")))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .class(theme::Container::Card),
+            );
+        }
+
+        content = content
             .push(text::title4("Device name"))
             .push(
                 text_input::text_input("e.g. minos-desktop", &self.uxp_device_name)
@@ -2195,6 +2576,120 @@ fn sample_btn(sample: &'static str) -> Element<'static, Message> {
     button::text(sample)
         .on_press(Message::FillSample(sample.into()))
         .into()
+}
+
+fn read_hardware_trust_summary() -> Option<String> {
+    for p in [
+        "/run/minos/hardware-trust.json",
+        "/mnt/state/persist/current/var/lib/uxp/hardware-trust.json",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(p)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let sb = match v
+                .get("secure_boot_posture")
+                .and_then(|s| s.as_str())
+                .unwrap_or("uninitialized")
+            {
+                "enrolled_custom" => "Secure Boot Enrolled (Device Key)",
+                "staged_for_setup_mode" => "Secure Boot Staged (/boot/loader/keys/auto)",
+                "generated_local_only" => "Device Keys Ready",
+                _ => "Secure Boot Uninitialized",
+            };
+            let tpm = if v
+                .get("tpm2_sealed")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                "TPM 2.0 Sealed"
+            } else {
+                "LUKS2 Passphrase"
+            };
+            let vault = if v
+                .get("recovery_key_escrowed")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                "Recovery Vault Escrowed to UXP"
+            } else if v
+                .get("has_recovery_key")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                "Recovery Vault Ready (Escrows on UXP Pair)"
+            } else {
+                "Local Keyring"
+            };
+            return Some(format!("{sb} · {tpm} · {vault}"));
+        }
+    }
+    None
+}
+
+fn trigger_hardware_vault_escrow_task() -> Task<Message> {
+    cosmic::task::future(async move {
+        let summary = tokio::task::spawn_blocking(|| {
+            let _ = std::process::Command::new("systemctl")
+                .args(["start", "minos-vault-escrow.service"])
+                .status();
+            read_hardware_trust_summary()
+        })
+        .await
+        .ok()
+        .flatten();
+        cosmic::Action::App(Message::HardwareVaultEscrowed(summary))
+    })
+}
+
+#[cfg(unix)]
+fn request_firstboot_account_creation(
+    username: &str,
+    real_name: &str,
+    password: &str,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sock_path = std::env::var("MINOS_SETUP_SOCK")
+        .unwrap_or_else(|_| "/run/minos-setup/setup.sock".into());
+    let mut stream = UnixStream::connect(&sock_path)
+        .map_err(|e| format!("Setup service unreachable ({sock_path}): {e}"))?;
+    let payload = serde_json::json!({
+        "username": username,
+        "real_name": real_name,
+        "password": password,
+    });
+    let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("Failed sending setup request: {e}"))?;
+    stream.flush().ok();
+
+    let mut reply = String::new();
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .map_err(|e| format!("Failed reading setup reply: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(reply.trim()).map_err(|e| format!("Invalid setup reply: {e}"))?;
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        let err = v
+            .get("error")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Account creation failed");
+        Err(err.to_string())
+    }
+}
+
+#[cfg(not(unix))]
+fn request_firstboot_account_creation(
+    _username: &str,
+    _real_name: &str,
+    _password: &str,
+) -> Result<(), String> {
+    Err("Unix domain sockets required".into())
 }
 
 pub fn run(flags: LaunchFlags) -> cosmic::iced::Result {

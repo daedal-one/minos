@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Build, ML-DSA-65-sign (with the dedicated OS Release Publisher key), and publish a MinOS
+# bare-metal OS generation directly into your personal UXP fabric shared repository
+# (`~/UXP-Shared/os`, exposed automatically to all paired devices at `/uxp/dev/<host>/fs/os`).
+#
+# Note on Secure Boot:
+#   UKIs published here are canonical unsigned PE images committed by `ReleaseStatement.uki_hash`
+#   under the OS Release Publisher's `ML-DSA-65` signature. Each physical MinOS machine verifies
+#   the `ML-DSA-65` release signature + `uki_hash` FIRST, and only then locally PE-signs the UKI
+#   with its own on-device Secure Boot `db.key` before staging to `/boot`.
+#
+# Usage:
+#   ./scripts/publish-update.sh --gen 2 [--publisher-keys ~/.config/uxp/os-publisher] [--repo ~/UXP-Shared/os] [--remote carlo@dsh-dev]
+set -euo pipefail
+
+MINOS_REPO="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+UXP_REPO="$(CDPATH= cd -- "$MINOS_REPO/../UXP" && pwd)"
+GEN=""
+PUBLISHER_DIR="${MINOS_OS_PUBLISHER_DIR:-$HOME/.config/uxp/os-publisher}"
+REPO_DIR="${UXP_SHARE_DIR:-$HOME/UXP-Shared}/os"
+CHANNEL="stable"
+ARCH="x86_64-linux"
+REMOTE_HOST=""
+SYNC_DEST=""
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/publish-update.sh --gen <N> [OPTIONS]
+
+Options:
+  --gen <N>                 Monotonic generation number to publish (required, e.g. 1, 2, 3...)
+  --publisher-keys <DIR>    Dedicated ML-DSA-65 OS Release Publisher key dir (default: ~/.config/uxp/os-publisher)
+  --repo <DIR>              UXP fabric shared OS repository directory (default: ~/UXP-Shared/os)
+  --channel <NAME>          Target channel name (default: stable)
+  --arch <SYSTEM>           Target Nix system (default: x86_64-linux)
+  --remote <USER@HOST>      Build on remote Linux Nix builder (default on macOS: carlo@dsh-dev)
+  --sync-to <DEST>          Optional rsync mirror (e.g. another always-on UXP fabric node's ~/UXP-Shared/os)
+  -h, --help                Show this help message
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --gen) GEN="$2"; shift 2 ;;
+    --publisher-keys|--keys) PUBLISHER_DIR="$2"; shift 2 ;;
+    --repo) REPO_DIR="$2"; shift 2 ;;
+    --channel) CHANNEL="$2"; shift 2 ;;
+    --arch) ARCH="$2"; shift 2 ;;
+    --remote) REMOTE_HOST="$2"; shift 2 ;;
+    --sync-to) SYNC_DEST="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown flag: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "$GEN" ]; then
+  echo "Error: --gen <N> is required." >&2
+  usage >&2
+  exit 2
+fi
+
+# Support legacy `<dir>/publisher/publisher.seed` layout as well as `<dir>/publisher.seed`
+if [ -f "$PUBLISHER_DIR/publisher/publisher.seed" ] && [ ! -f "$PUBLISHER_DIR/publisher.seed" ]; then
+  PUBLISHER_DIR="$PUBLISHER_DIR/publisher"
+fi
+
+if [ ! -f "$PUBLISHER_DIR/publisher.seed" ]; then
+  chmod +x "$MINOS_REPO/scripts/generate-keys.sh"
+  "$MINOS_REPO/scripts/generate-keys.sh" "$PUBLISHER_DIR"
+fi
+
+if [ "$(uname -s)" != "Linux" ] && [ -z "$REMOTE_HOST" ]; then
+  REMOTE_HOST="${MINOS_REMOTE_HOST:-carlo@dsh-dev}"
+fi
+
+if [ -z "$REMOTE_HOST" ]; then
+  # Native Linux build + OS Publisher ML-DSA-65 sign + publish into UXP shared repo
+  WORK="$(mktemp -d /tmp/minos-publish-XXXXXX)"
+  trap 'rm -rf "$WORK"' EXIT
+
+  echo "[1/3] Building MinOS bare-metal closure, initrd, and uxp-boot for $ARCH..."
+  UXP_INPUT_DIR="$UXP_REPO"
+  if [ "$(basename "$UXP_INPUT_DIR")" = "UXP" ] && [ ! -d "$UXP_INPUT_DIR/.git" ]; then
+    ln -sfn "$UXP_INPUT_DIR" "$WORK/uxp-src"
+    UXP_INPUT_DIR="$WORK/uxp-src"
+  fi
+  NIX_FLAGS=(--no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" --max-jobs 1 --cores 4)
+  nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#packages.$ARCH.uxp-boot" --out-link "$WORK/uxp-boot"
+  nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#packages.$ARCH.bare-metal-erofs" --out-link "$WORK/erofs"
+  nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.system.build.toplevel" --out-link "$WORK/toplevel"
+  nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.system.build.initialRamdisk" --out-link "$WORK/initrd"
+  nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel" --out-link "$WORK/kernel"
+
+  ROOT_CID="$("$WORK/uxp-boot/bin/uxp-boot" build-erofs \
+    --store-root /nix/store \
+    --paths-file "$WORK/erofs/store-paths" \
+    --blobs "$WORK/blobs" \
+    --out "$WORK/os.erofs")"
+
+  EFI_ARCH="x64"
+  [ "$ARCH" = "aarch64-linux" ] && EFI_ARCH="aa64"
+  KERNEL_IMG="$WORK/kernel/bzImage"
+  [ "$ARCH" = "aarch64-linux" ] && KERNEL_IMG="$WORK/kernel/Image"
+
+  echo "[2/3] Assembling canonical UKIs for generation $GEN (cid=$ROOT_CID)..."
+  STUB_DRV="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemd.outPath")"
+  STUB="$STUB_DRV/lib/systemd/boot/efi/linux${EFI_ARCH}.efi.stub"
+  SDBOOT="$STUB_DRV/lib/systemd/boot/efi/systemd-boot${EFI_ARCH}.efi"
+  CMDLINE="init=$(readlink -f "$WORK/toplevel")/init iommu.strict=1 minos.state=/mnt/state minos.gen=$GEN minos.cid=$ROOT_CID"
+
+  nix shell nixpkgs#systemdUkify -c sh -ec "
+    ukify build \
+      --linux='$KERNEL_IMG' \
+      --initrd='$WORK/initrd/initrd' \
+      --stub='$STUB' \
+      --os-release='@$WORK/toplevel/etc/os-release' \
+      --cmdline=\"$CMDLINE\" \
+      --output='$WORK/minos-gen${GEN}.efi'
+
+    ukify build \
+      --linux='$KERNEL_IMG' \
+      --initrd='$WORK/initrd/initrd' \
+      --stub='$STUB' \
+      --os-release='@$WORK/toplevel/etc/os-release' \
+      --cmdline=\"$CMDLINE minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none\" \
+      --output='$WORK/minos-rescue.efi'
+  "
+
+  echo "[3/3] Signing release with dedicated OS Publisher ML-DSA-65 key & publishing to $REPO_DIR..."
+  mkdir -p "$REPO_DIR/ukis"
+  "$WORK/uxp-boot/bin/uxp-boot" publish \
+    --repo "$REPO_DIR" \
+    --store-root /nix/store \
+    --paths-file "$WORK/erofs/store-paths" \
+    --uki "$WORK/minos-gen${GEN}.efi" \
+    --rescue-uki "$WORK/minos-rescue.efi" \
+    --gen "$GEN" \
+    --channel "$CHANNEL" \
+    --arch "$ARCH" \
+    --seed "$PUBLISHER_DIR/publisher.seed"
+  cp "$SDBOOT" "$REPO_DIR/ukis/systemd-boot${EFI_ARCH}.efi"
+else
+  echo "Syncing MinOS + UXP sources to remote Linux builder ($REMOTE_HOST) and building Gen $GEN..."
+  REMOTE_BASE="/tmp/minos-release-build"
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' '$REMOTE_BASE/pub-keys' && chmod 0700 '$REMOTE_BASE/pub-keys'"
+  rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
+  rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
+  ssh "$REMOTE_HOST" "ln -sfn '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/UXP'"
+  rsync -az "$PUBLISHER_DIR/" "$REMOTE_HOST:$REMOTE_BASE/pub-keys/"
+  [ -d "$REPO_DIR" ] && rsync -az "$REPO_DIR/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
+
+  ssh "$REMOTE_HOST" "chmod +x '$REMOTE_BASE/minos/scripts/publish-update.sh' && '$REMOTE_BASE/minos/scripts/publish-update.sh' --gen '$GEN' --publisher-keys '$REMOTE_BASE/pub-keys' --repo '$REMOTE_BASE/repo' --channel '$CHANNEL' --arch '$ARCH'"
+  mkdir -p "$REPO_DIR"
+  rsync -az "$REMOTE_HOST:$REMOTE_BASE/repo/" "$REPO_DIR/"
+  # Immediately scrub the OS Publisher seed from the remote builder after signing
+  ssh "$REMOTE_HOST" "rm -rf '$REMOTE_BASE/pub-keys'"
+fi
+
+if [ -n "$SYNC_DEST" ]; then
+  echo "Mirroring UXP OS repository to $SYNC_DEST..."
+  rsync -az --delay-updates "$REPO_DIR/" "$SYNC_DEST/"
+fi
+
+echo ""
+echo "Published Generation $GEN into personal UXP fabric OS share:"
+echo "  Local path : $REPO_DIR"
+echo "  UXP fabric : /uxp/dev/<this-device>/fs/os  (auto-discovered by paired MinOS machines)"

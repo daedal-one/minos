@@ -1,9 +1,15 @@
 //! MinOS bare-metal boot verification, atomic OS staging, and verified store mounting.
 
 pub mod bless;
+pub mod cas_fuse;
 pub mod cmdline;
+pub mod erofs;
+pub mod firstboot;
 pub mod initrd;
+pub mod install;
 pub mod release;
+pub mod repo;
+pub mod secure_boot;
 pub mod stage;
 
 use serde::Serialize;

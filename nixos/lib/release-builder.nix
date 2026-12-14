@@ -1,0 +1,127 @@
+# Pure-Nix builder for MinOS bare-metal Unified Kernel Images (UKIs), composefs EROFS
+# metadata images, CAS blob trees, and self-contained Generation 1 release repositories.
+{
+  pkgs,
+  lib,
+  bareMetalConfig,
+  uxpBoot,
+  generation ? 1,
+}:
+let
+  system = pkgs.stdenv.hostPlatform.system;
+  toplevel = bareMetalConfig.system.build.toplevel;
+  closure = pkgs.closureInfo { rootPaths = [ toplevel ]; };
+
+  kernelFile = "${bareMetalConfig.boot.kernelPackages.kernel}/${bareMetalConfig.system.boot.loader.kernelFile}";
+  initrdFile = "${bareMetalConfig.system.build.initialRamdisk}/${bareMetalConfig.system.boot.loader.initrdFile}";
+  osReleaseFile = "${toplevel}/etc/os-release";
+
+  efiArch =
+    if pkgs.stdenv.hostPlatform.isx86_64 then
+      "x64"
+    else if pkgs.stdenv.hostPlatform.isAarch64 then
+      "aa64"
+    else
+      throw "Unsupported UEFI architecture for MinOS UKI: ${system}";
+
+  systemdStub = "${pkgs.systemd}/lib/systemd/boot/efi/linux${efiArch}.efi.stub";
+  systemdBootEfi = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
+
+  # 1. Build deterministic composefs EROFS metadata image + deduplicated BLAKE3 CAS blobs
+  erofsBundle =
+    pkgs.runCommand "minos-erofs-gen${toString generation}"
+      {
+        nativeBuildInputs = [ uxpBoot ];
+      }
+      ''
+        mkdir -p "$out/blobs"
+        cp "${closure}/store-paths" "$out/store-paths"
+        uxp-boot build-erofs \
+          --store-root /nix/store \
+          --paths-file "${closure}/store-paths" \
+          --blobs "$out/blobs" \
+          --out "$out/os.erofs" > "$out/root-cid"
+        tr -d '\n' < "$out/root-cid" > "$out/root-cid.clean"
+        mv "$out/root-cid.clean" "$out/root-cid"
+      '';
+
+  baseKernelParams = lib.concatStringsSep " " (
+    [ "init=${toplevel}/init" ]
+    ++ (lib.filter (
+      p: !(lib.hasPrefix "minos.gen=" p) && !(lib.hasPrefix "minos.cid=" p)
+    ) bareMetalConfig.boot.kernelParams)
+  );
+
+  # 2. Assemble Unified Kernel Image (`minos-gen<N>.efi`) pinning exact `minos.gen` & `minos.cid`
+  uki =
+    pkgs.runCommand "minos-uki-gen${toString generation}.efi"
+      {
+        nativeBuildInputs = [ pkgs.systemdUkify ];
+      }
+      ''
+        ROOT_CID="$(cat ${erofsBundle}/root-cid)"
+        CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID"
+        ukify build \
+          --linux="${kernelFile}" \
+          --initrd="${initrdFile}" \
+          --stub="${systemdStub}" \
+          --os-release="@${osReleaseFile}" \
+          --cmdline="$CMDLINE" \
+          --uname="${bareMetalConfig.boot.kernelPackages.kernel.modDirVersion}" \
+          --output="$out"
+      '';
+
+  # 3. Assemble Rescue UKI (`minos-rescue.efi`) with distinct `.cmdline` (`minos.rescue=1 rd.systemd.unit=rescue.target`)
+  # so its TPM2 PCR 11 measurement never matches normal boot auto-unlock policies (requires LUKS2 recovery passphrase).
+  rescueUki =
+    pkgs.runCommand "minos-rescue.efi"
+      {
+        nativeBuildInputs = [ pkgs.systemdUkify ];
+      }
+      ''
+        ROOT_CID="$(cat ${erofsBundle}/root-cid)"
+        CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none"
+        ukify build \
+          --linux="${kernelFile}" \
+          --initrd="${initrdFile}" \
+          --stub="${systemdStub}" \
+          --os-release="@${osReleaseFile}" \
+          --cmdline="$CMDLINE" \
+          --uname="${bareMetalConfig.boot.kernelPackages.kernel.modDirVersion}" \
+          --output="$out"
+      '';
+
+  # 4. Build a ready-to-seed Generation 1 static repository (re-signable with offline keys via `publish-update.sh`)
+  bootstrapRepo =
+    pkgs.runCommand "minos-bootstrap-repo-gen${toString generation}"
+      {
+        nativeBuildInputs = [ uxpBoot ];
+      }
+      ''
+        mkdir -p "$TMPDIR/keys" "$out"
+        uxp-boot keygen --out "$TMPDIR/keys" >/dev/null
+        uxp-boot publish \
+          --repo "$out" \
+          --store-root /nix/store \
+          --paths-file "${closure}/store-paths" \
+          --uki "${uki}" \
+          --rescue-uki "${rescueUki}" \
+          --gen "${toString generation}" \
+          --channel stable \
+          --arch "${system}" \
+          --seed "$TMPDIR/keys/publisher.seed"
+        cp "${systemdBootEfi}" "$out/ukis/systemd-boot${efiArch}.efi"
+      '';
+in
+{
+  inherit
+    toplevel
+    closure
+    erofsBundle
+    uki
+    rescueUki
+    bootstrapRepo
+    systemdBootEfi
+    efiArch
+    ;
+}

@@ -31,6 +31,15 @@ in
         default = null;
         description = "Package providing bin/uxp-fsd built with --features fuse (from UXP/uxp-desktop).";
       };
+      guestGatewayPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = self.packages.${system}.uxp-guest-gateway or null;
+        description = "Package providing bin/uxp-guest-gateway for Profile-U guest shares.";
+      };
+    };
+
+    voice = {
+      enable = lib.mkEnableOption "PipeWire microphone capture + local whisper.cpp STT & piper TTS (models download on first use)";
     };
 
     clipboard = {
@@ -156,7 +165,13 @@ in
 
     (lib.mkIf cfg.fabric.enable {
       boot.kernelModules = [ "qemu_fw_cfg" ];
-      networking.firewall.allowedUDPPorts = [ cfg.fabric.listenPort 7445 ];
+      networking.firewall.allowedUDPPorts = [ cfg.fabric.listenPort ];
+      networking.firewall.allowedUDPPortRanges = [
+        {
+          from = 7444;
+          to = 7465;
+        }
+      ];
       programs.fuse.userAllowOther = true;
       systemd.tmpfiles.rules = [
         "d ${cfg.mountPoint} 0755 root users -"
@@ -164,7 +179,8 @@ in
 
       environment.systemPackages =
         lib.optional (cfg.fabric.agentPackage != null) cfg.fabric.agentPackage
-        ++ lib.optional (cfg.fabric.fsdPackage != null) cfg.fabric.fsdPackage;
+        ++ lib.optional (cfg.fabric.fsdPackage != null) cfg.fabric.fsdPackage
+        ++ lib.optional (cfg.fabric.guestGatewayPackage != null) cfg.fabric.guestGatewayPackage;
 
       systemd.services.uxp-pairing-peers = {
         description = "Expose optional UXP pairing probe peers from QEMU fw_cfg";
@@ -212,6 +228,15 @@ in
           RestartSec = 3;
         };
       };
+    })
+
+    (lib.mkIf cfg.voice.enable {
+      # Keep Python/PyTorch out of the pure-Rust OS closure: whisper-cpp is pure C/C++, and
+      # voice.rs downloads standalone ONNX `piper` + compact voice weights on first use.
+      environment.systemPackages = with pkgs; [
+        pipewire
+        whisper-cpp
+      ];
     })
   ]);
 }

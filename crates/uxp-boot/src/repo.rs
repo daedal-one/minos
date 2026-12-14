@@ -1,0 +1,972 @@
+//! Hybrid HTTPS + UXP Fabric Peer OS Update Repository, Publisher, Delta Client, and Blob GC.
+//!
+//! Repository layout (static, zero-server-state — works identically on Cloudflare R2 / S3 / Nginx,
+//! local disk, or exported by a UXP fabric peer at `/uxp/dev/<peer>/fs/os`):
+//!
+//! ```text
+//! <repo>/
+//! ├── channels/<arch>/<channel>.json     # ChannelHead (embeds ML-DSA-65 SignedRelease)
+//! ├── releases/gen-<N>.json              # SignedRelease
+//! ├── manifests/<root_cid>.json          # GenerationManifest (blob list for delta hydration & GC)
+//! ├── images/<root_cid>.erofs            # Deterministic composefs EROFS metadata image
+//! ├── ukis/minos-gen<N>.efi              # Unified Kernel Image (PE-signed when Secure Boot enabled)
+//! └── blobs/00..ff/<blake3_cid>          # Content-addressed deduplicated store file blobs
+//! ```
+
+use crate::cas_fuse::fetch_upstream_object;
+use crate::erofs::{
+    ErofsOptions, ManifestBlob, build_erofs_from_store_paths, validate_erofs_superblock,
+};
+use crate::initrd::CasStore;
+use crate::release::{
+    PUBKEY_LEN, ReleaseStatement, RollbackWatermark, SEED_LEN, SignedRelease, public_key_from_seed,
+    sign_release,
+};
+use crate::stage::{StageUpdateOptions, StageUpdateResult, stage_update};
+use crate::{
+    BootError, atomic_write_bytes, atomic_write_json, decode_hex_32, encode_hex,
+    ensure_state_layout, hex32_serde,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_CHANNEL: &str = "stable";
+
+/// Determine the canonical Nix system architecture identifier for the running binary.
+pub fn current_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64-linux"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-linux"
+    } else {
+        "unknown-linux"
+    }
+}
+
+/// Content-addressed blob inventory for one published OS generation (`manifests/<root_cid>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationManifest {
+    pub generation: u64,
+    pub arch: String,
+    #[serde(with = "hex32_serde")]
+    pub root_cid: [u8; 32],
+    #[serde(with = "hex32_serde")]
+    pub uki_hash: [u8; 32],
+    pub erofs_size: u64,
+    pub uki_size: u64,
+    pub total_logical_bytes: u64,
+    pub total_inodes: u64,
+    pub blobs: Vec<ManifestBlob>,
+}
+
+/// Channel pointer (`channels/<arch>/<channel>.json`) carrying the ML-DSA-65 `SignedRelease`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelHead {
+    pub channel: String,
+    pub arch: String,
+    pub latest_generation: u64,
+    pub release: SignedRelease,
+}
+
+/// Machine-readable status snapshot exposed to `cosmic-applet-uxp` and `uxp-mcp-bridge`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusSnapshot {
+    pub current_generation: Option<u64>,
+    pub staged_generation: Option<u64>,
+    pub available_generation: Option<u64>,
+    pub channel: String,
+    pub arch: String,
+    pub active_source: Option<String>,
+    pub last_checked_unix: u64,
+    pub delta_blobs_fetched: usize,
+    pub reused_blobs: usize,
+    pub delta_bytes_fetched: u64,
+}
+
+pub struct PublishOptions {
+    pub repo_dir: PathBuf,
+    pub store_root: PathBuf,
+    pub store_paths: Vec<PathBuf>,
+    pub uki_path: PathBuf,
+    pub rescue_uki_path: Option<PathBuf>,
+    pub generation: u64,
+    pub channel: String,
+    pub arch: String,
+    pub publisher_seed: [u8; SEED_LEN],
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishResult {
+    pub generation: u64,
+    pub root_cid_hex: String,
+    pub uki_hash_hex: String,
+    pub blob_count: usize,
+    pub erofs_size: u64,
+    pub uki_size: u64,
+    pub channel_path: PathBuf,
+    pub release_path: PathBuf,
+}
+
+/// Generate a fresh 32-byte `ML-DSA-65` publisher seed and its 1,952-byte public key files.
+pub fn generate_publisher_keypair(out_dir: &Path) -> Result<(PathBuf, PathBuf), BootError> {
+    fs::create_dir_all(out_dir).map_err(|e| BootError::io(out_dir, e))?;
+    let mut seed = [0u8; SEED_LEN];
+    getrandom::fill(&mut seed)
+        .map_err(|e| BootError::ReleaseFormat(format!("randomness unavailable: {e}")))?;
+    let pubkey = public_key_from_seed(&seed);
+
+    let seed_path = out_dir.join("publisher.seed");
+    let pub_path = out_dir.join("publisher.pub");
+
+    atomic_write_bytes(&seed_path, format!("{}\n", encode_hex(&seed)).as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&seed_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| BootError::io(&seed_path, e))?;
+    }
+    atomic_write_bytes(&pub_path, format!("{}\n", encode_hex(&pubkey)).as_bytes())?;
+    Ok((seed_path, pub_path))
+}
+
+/// Parse a 32-byte publisher seed from raw 32 bytes or 64-char hex text.
+pub fn load_publisher_seed(path: &Path) -> Result<[u8; SEED_LEN], BootError> {
+    let raw = fs::read(path).map_err(|e| BootError::io(path, e))?;
+    if raw.len() == SEED_LEN {
+        let mut seed = [0u8; SEED_LEN];
+        seed.copy_from_slice(&raw);
+        return Ok(seed);
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| BootError::InvalidPublicKey("publisher seed must be 32 raw bytes or 64-hex".into()))?
+        .trim();
+    decode_hex_32(text)
+}
+
+/// Publish a complete NixOS store closure + UKI into a static content-addressed repository,
+/// signing the release with `ML-DSA-65` and atomically updating `channels/<arch>/<channel>.json`.
+pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError> {
+    let cas = CasStore::new(opts.repo_dir.join("blobs"));
+    let built = build_erofs_from_store_paths(
+        &opts.store_root,
+        &opts.store_paths,
+        &cas,
+        &ErofsOptions::default(),
+    )?;
+
+    let uki_bytes = fs::read(&opts.uki_path).map_err(|e| BootError::io(&opts.uki_path, e))?;
+    let uki_hash = *blake3::hash(&uki_bytes).as_bytes();
+    let root_cid_hex = encode_hex(&built.root_cid);
+    let uki_hash_hex = encode_hex(&uki_hash);
+
+    // 1. Write content-addressed EROFS metadata image
+    let erofs_rel = format!("images/{root_cid_hex}.erofs");
+    atomic_write_bytes(&opts.repo_dir.join(&erofs_rel), &built.erofs_bytes)?;
+
+    // 2. Write UKI (and optional rescue UKI)
+    let uki_rel = format!("ukis/minos-gen{}.efi", opts.generation);
+    atomic_write_bytes(&opts.repo_dir.join(&uki_rel), &uki_bytes)?;
+    if let Some(rescue_path) = &opts.rescue_uki_path {
+        let rescue_bytes = fs::read(rescue_path).map_err(|e| BootError::io(rescue_path, e))?;
+        atomic_write_bytes(&opts.repo_dir.join("ukis/minos-rescue.efi"), &rescue_bytes)?;
+    }
+
+    // 3. Write GenerationManifest
+    let manifest = GenerationManifest {
+        generation: opts.generation,
+        arch: opts.arch.clone(),
+        root_cid: built.root_cid,
+        uki_hash,
+        erofs_size: built.erofs_bytes.len() as u64,
+        uki_size: uki_bytes.len() as u64,
+        total_logical_bytes: built.total_logical_bytes,
+        total_inodes: built.total_inodes,
+        blobs: built.blobs.clone(),
+    };
+    let manifest_path = opts
+        .repo_dir
+        .join(format!("manifests/{root_cid_hex}.json"));
+    atomic_write_json(&manifest_path, &manifest)?;
+
+    // 4. Sign and write ReleaseStatement
+    let signed = sign_release(
+        ReleaseStatement {
+            generation: opts.generation,
+            root_cid: built.root_cid,
+            uki_hash,
+            timestamp: opts.timestamp,
+        },
+        &opts.publisher_seed,
+    )?;
+    let release_path = opts
+        .repo_dir
+        .join(format!("releases/gen-{}.json", opts.generation));
+    atomic_write_json(&release_path, &signed)?;
+
+    // 5. Also export trusted publisher.pub for easy client bootstrapping
+    let pubkey = public_key_from_seed(&opts.publisher_seed);
+    atomic_write_bytes(
+        &opts.repo_dir.join("publisher.pub"),
+        format!("{}\n", encode_hex(&pubkey)).as_bytes(),
+    )?;
+
+    // 6. Atomically update channel head last so clients never observe a dangling head
+    let head = ChannelHead {
+        channel: opts.channel.clone(),
+        arch: opts.arch.clone(),
+        latest_generation: opts.generation,
+        release: signed,
+    };
+    let channel_path = opts
+        .repo_dir
+        .join("channels")
+        .join(&opts.arch)
+        .join(format!("{}.json", opts.channel));
+    atomic_write_json(&channel_path, &head)?;
+
+    Ok(PublishResult {
+        generation: opts.generation,
+        root_cid_hex,
+        uki_hash_hex,
+        blob_count: built.blobs.len(),
+        erofs_size: built.erofs_bytes.len() as u64,
+        uki_size: uki_bytes.len() as u64,
+        channel_path,
+        release_path,
+    })
+}
+
+/// Discover ordered update sources across the personal UXP fabric:
+/// 1. Live `uxp-agent` Unix control sockets (`/run/user/*/uxp-agent.sock` or `$UXP_AGENT_SOCKET`)
+///    exposing replicated `home/os-repo` or enrolled fabric peers (`peer/<alias>/fs/os`) — avoids
+///    root-vs-user FUSE mount permission issues and requires zero external URLs.
+/// 2. Mounted `/uxp/dev/<peer>/fs/os` and `/uxp/home/os-repo` directories.
+/// 3. Optional explicit local/test repository paths (e.g. USB `seed-install`).
+pub fn discover_hybrid_sources(uxp_root: Option<&Path>, configured_sources: &[String]) -> Vec<String> {
+    let mut ordered = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    if uxp_root.is_some() {
+        for sock_src in discover_live_uxp_socket_sources() {
+            if seen.insert(sock_src.clone()) {
+                ordered.push(sock_src);
+            }
+        }
+    }
+
+    if let Some(root) = uxp_root {
+        let dev_dir = root.join("dev");
+        if let Ok(entries) = fs::read_dir(&dev_dir) {
+            let mut peer_paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path().join("fs/os"))
+                .filter(|p| p.join("channels").exists() || p.join("blobs").exists())
+                .collect();
+            peer_paths.sort();
+            for p in peer_paths {
+                let s = p.to_string_lossy().into_owned();
+                if seen.insert(s.clone()) {
+                    ordered.push(s);
+                }
+            }
+        }
+        let shared_repo = root.join("home/os-repo");
+        if shared_repo.join("channels").exists() {
+            let s = shared_repo.to_string_lossy().into_owned();
+            if seen.insert(s.clone()) {
+                ordered.push(s);
+            }
+        }
+    }
+
+    for src in configured_sources {
+        let trimmed = src.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            ordered.push(trimmed);
+        }
+    }
+
+    ordered
+}
+
+#[cfg(unix)]
+fn discover_live_uxp_socket_sources() -> Vec<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut sockets = Vec::new();
+    if let Ok(explicit) = std::env::var("UXP_AGENT_SOCKET") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            sockets.push(p);
+        }
+    }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(rt).join("uxp-agent.sock");
+        if p.exists() && !sockets.contains(&p) {
+            sockets.push(p);
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/run/user") {
+        for entry in entries.flatten() {
+            let p = entry.path().join("uxp-agent.sock");
+            if p.exists() && !sockets.contains(&p) {
+                sockets.push(p);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for sock in sockets {
+        let sock_str = sock.to_string_lossy();
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        if stream.write_all(b"{\"cmd\":\"status\"}\n").is_err() {
+            continue;
+        }
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).is_err() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let Some(res) = v.get("result") else {
+            continue;
+        };
+        if res
+            .get("fabric_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            continue;
+        }
+        // 1. Replicated personal fabric `home/os-repo` (UXP-STORE)
+        out.push(format!("uxp-sock://{sock_str}::home/os-repo"));
+
+        // 2. Enrolled fabric peers (`dev/<peer>/fs/os`)
+        if let Some(peers) = res.get("peers").and_then(|p| p.as_array()) {
+            for peer_obj in peers {
+                let name = peer_obj
+                    .get("alias")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| peer_obj.get("device_id").and_then(|s| s.as_str()));
+                if let Some(peer_name) = name {
+                    out.push(format!("uxp-sock://{sock_str}::peer/{peer_name}/fs/os"));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn discover_live_uxp_socket_sources() -> Vec<String> {
+    Vec::new()
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredUpdate {
+    pub source: String,
+    pub head: ChannelHead,
+    pub current_watermark: u64,
+    pub blessed_generation: Option<u64>,
+    pub is_newer: bool,
+}
+
+/// Query hybrid sources (LAN UXP peers + HTTPS origins), verify `ML-DSA-65` publisher signatures,
+/// and return the highest valid signed channel head.
+pub fn check_for_updates(
+    state_dir: &Path,
+    uxp_root: Option<&Path>,
+    configured_sources: &[String],
+    channel: &str,
+    arch: &str,
+    trusted_keys: &[[u8; PUBKEY_LEN]],
+    now: u64,
+) -> Result<Option<DiscoveredUpdate>, BootError> {
+    let wm = RollbackWatermark::load_or_init(state_dir)?;
+    let sources = discover_hybrid_sources(uxp_root, configured_sources);
+    if sources.is_empty() {
+        return Err(BootError::Cmdline(
+            "no update sources configured or discovered under /uxp/dev/*/fs/os".into(),
+        ));
+    }
+
+    let rel_channel = format!("channels/{arch}/{channel}.json");
+    let mut best: Option<(String, ChannelHead)> = None;
+    let mut last_err: Option<BootError> = None;
+
+    for source in &sources {
+        match fetch_upstream_object(source, &rel_channel) {
+            Ok(bytes) => {
+                let head: ChannelHead = match serde_json::from_slice(&bytes) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        last_err = Some(BootError::ReleaseFormat(format!(
+                            "malformed channel head from {source}: {e}"
+                        )));
+                        continue;
+                    }
+                };
+                if head.arch != arch || head.channel != channel {
+                    last_err = Some(BootError::ReleaseFormat(format!(
+                        "channel/arch mismatch from {source} (got {}/{})",
+                        head.arch, head.channel
+                    )));
+                    continue;
+                }
+                if head.latest_generation != head.release.statement.generation {
+                    last_err = Some(BootError::ReleaseFormat(
+                        "channel latest_generation does not match signed statement".into(),
+                    ));
+                    continue;
+                }
+                if let Err(e) = head.release.verify_against_keys(trusted_keys) {
+                    last_err = Some(e);
+                    continue;
+                }
+                let take = match &best {
+                    None => true,
+                    Some((_, prev)) => {
+                        head.release.statement.generation > prev.release.statement.generation
+                    }
+                };
+                if take {
+                    best = Some((source.clone(), head));
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let Some((winner_source, winner_head)) = best else {
+        return match last_err {
+            Some(e) => Err(e),
+            None => Ok(None),
+        };
+    };
+
+    let remote_gen = winner_head.release.statement.generation;
+    let is_newer = remote_gen > wm.watermark;
+
+    let status = UpdateStatusSnapshot {
+        current_generation: wm.blessed_generation,
+        staged_generation: wm
+            .pinned
+            .iter()
+            .filter(|p| !p.blessed)
+            .map(|p| p.generation)
+            .max(),
+        available_generation: if is_newer { Some(remote_gen) } else { None },
+        channel: channel.to_string(),
+        arch: arch.to_string(),
+        active_source: Some(winner_source.clone()),
+        last_checked_unix: now,
+        ..Default::default()
+    };
+    let _ = write_update_status(state_dir, &status);
+
+    Ok(Some(DiscoveredUpdate {
+        source: winner_source,
+        head: winner_head,
+        current_watermark: wm.watermark,
+        blessed_generation: wm.blessed_generation,
+        is_newer,
+    }))
+}
+
+pub struct PullUpdateOptions {
+    pub state_dir: PathBuf,
+    pub esp_dir: PathBuf,
+    pub uxp_root: Option<PathBuf>,
+    pub sources: Vec<String>,
+    pub channel: String,
+    pub arch: String,
+    pub trusted_keys: Vec<[u8; PUBKEY_LEN]>,
+    pub current_generation: Option<u64>,
+    /// Fetch all blobs synchronously during staging (recommended for offline fallback reliability).
+    /// When false, only metadata (`<root_cid>.erofs`) + UKI are staged and blobs hydrate lazily.
+    pub hydrate_all_blobs: bool,
+    pub now: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PullUpdateResult {
+    pub staged: Option<StageUpdateResult>,
+    pub checked_generation: u64,
+    pub source_used: String,
+    pub delta_blobs_fetched: usize,
+    pub reused_blobs: usize,
+    pub delta_bytes_fetched: u64,
+}
+
+/// Check, delta-fetch (preferring LAN UXP peers per-blob, falling back to HTTPS origins),
+/// BLAKE3-verify every artifact, and atomically stage the candidate UKI + `/persist` checkpoint.
+pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResult, BootError> {
+    ensure_state_layout(&opts.state_dir)?;
+    let discovered = check_for_updates(
+        &opts.state_dir,
+        opts.uxp_root.as_deref(),
+        &opts.sources,
+        &opts.channel,
+        &opts.arch,
+        &opts.trusted_keys,
+        opts.now,
+    )?
+    .ok_or_else(|| BootError::Command("no valid signed channel head found".into()))?;
+
+    let release = discovered.head.release;
+    let target_gen = release.statement.generation;
+    if !discovered.is_newer {
+        return Ok(PullUpdateResult {
+            staged: None,
+            checked_generation: target_gen,
+            source_used: discovered.source,
+            delta_blobs_fetched: 0,
+            reused_blobs: 0,
+            delta_bytes_fetched: 0,
+        });
+    }
+
+    let all_sources = discover_hybrid_sources(opts.uxp_root.as_deref(), &opts.sources);
+    let root_cid_hex = encode_hex(&release.statement.root_cid);
+
+    // 1. Fetch & verify EROFS metadata image (`BLAKE3(erofs) == release.statement.root_cid`)
+    let erofs_rel = format!("images/{root_cid_hex}.erofs");
+    let erofs_bytes = fetch_from_any_verified(&all_sources, &erofs_rel, &release.statement.root_cid)?;
+    validate_erofs_superblock(&erofs_bytes)?;
+
+    // 2. Fetch GenerationManifest and delta-hydrate missing CAS blobs
+    let manifest_rel = format!("manifests/{root_cid_hex}.json");
+    let manifest_bytes = fetch_first_available(&all_sources, &manifest_rel)?;
+    let manifest: GenerationManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| BootError::ReleaseFormat(format!("invalid generation manifest: {e}")))?;
+    if manifest.root_cid != release.statement.root_cid || manifest.generation != target_gen {
+        return Err(BootError::ReleaseFormat(
+            "generation manifest does not match signed release statement".into(),
+        ));
+    }
+
+    let cas = CasStore::new(opts.state_dir.join("cache/uxp/blobs"));
+    cas.ensure_shard_dirs()?;
+
+    let mut delta_blobs_fetched = 0usize;
+    let mut reused_blobs = 0usize;
+    let mut delta_bytes_fetched = 0u64;
+
+    if opts.hydrate_all_blobs {
+        for blob in &manifest.blobs {
+            let expected_cid = decode_hex_32(&blob.cid)?;
+            let local_path = cas.blob_path(&blob.cid);
+            if local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok() {
+                reused_blobs += 1;
+                continue;
+            }
+            let blob_rel = format!("blobs/{}/{}", &blob.cid[..2], blob.cid);
+            let bytes = fetch_from_any_verified(&all_sources, &blob_rel, &expected_cid)?;
+            delta_bytes_fetched = delta_bytes_fetched.saturating_add(bytes.len() as u64);
+            cas.write_verified_blob(&bytes)?;
+            delta_blobs_fetched += 1;
+        }
+    }
+
+    // 3. Fetch & verify candidate UKI (`BLAKE3(uki) == release.statement.uki_hash`)
+    let uki_rel = format!("ukis/minos-gen{target_gen}.efi");
+    let uki_bytes = fetch_from_any_verified(&all_sources, &uki_rel, &release.statement.uki_hash)?;
+
+    // 4. Persist verified EROFS, manifest, and release statement locally before staging UKI on ESP
+    atomic_write_bytes(
+        &opts
+            .state_dir
+            .join(format!("cache/uxp/images/{root_cid_hex}.erofs")),
+        &erofs_bytes,
+    )?;
+    atomic_write_json(
+        &opts
+            .state_dir
+            .join(format!("cache/uxp/manifests/{root_cid_hex}.json")),
+        &manifest,
+    )?;
+    atomic_write_json(
+        &opts
+            .state_dir
+            .join(format!("cache/uxp/releases/gen-{target_gen}.json")),
+        &release,
+    )?;
+
+    // 5. Stage UKI atomically onto ESP + XFS reflink /persist checkpoint + advance watermark
+    let staged = stage_update(&StageUpdateOptions {
+        state_dir: opts.state_dir.clone(),
+        esp_dir: opts.esp_dir.clone(),
+        release,
+        uki_bytes,
+        trusted_keys: opts.trusted_keys.clone(),
+        current_generation: opts.current_generation.or(discovered.blessed_generation),
+        now: opts.now,
+    })?;
+
+    let status = UpdateStatusSnapshot {
+        current_generation: opts.current_generation.or(discovered.blessed_generation),
+        staged_generation: Some(staged.staged_generation),
+        available_generation: None,
+        channel: opts.channel.clone(),
+        arch: opts.arch.clone(),
+        active_source: Some(discovered.source.clone()),
+        last_checked_unix: opts.now,
+        delta_blobs_fetched,
+        reused_blobs,
+        delta_bytes_fetched,
+    };
+    let _ = write_update_status(&opts.state_dir, &status);
+
+    Ok(PullUpdateResult {
+        staged: Some(staged),
+        checked_generation: target_gen,
+        source_used: discovered.source,
+        delta_blobs_fetched,
+        reused_blobs,
+        delta_bytes_fetched,
+    })
+}
+
+fn fetch_first_available(sources: &[String], rel_path: &str) -> Result<Vec<u8>, BootError> {
+    let mut last_err = None;
+    for src in sources {
+        match fetch_upstream_object(src, rel_path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        BootError::Command(format!("unable to fetch {rel_path} from any source"))
+    }))
+}
+
+fn fetch_from_any_verified(
+    sources: &[String],
+    rel_path: &str,
+    expected_cid: &[u8; 32],
+) -> Result<Vec<u8>, BootError> {
+    let expected_hex = encode_hex(expected_cid);
+    let mut last_err = None;
+    for src in sources {
+        match fetch_upstream_object(src, rel_path) {
+            Ok(bytes) => {
+                if blake3::hash(&bytes).as_bytes() == expected_cid {
+                    return Ok(bytes);
+                }
+                last_err = Some(BootError::IntegrityMismatch {
+                    cid: expected_hex.clone(),
+                });
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or(BootError::IntegrityMismatch { cid: expected_hex }))
+}
+
+/// Garbage-collect unreferenced CAS blobs, EROFS images, and manifests not pinned in `watermark.json`.
+pub fn gc_unpinned_store_objects(state_dir: &Path) -> Result<(usize, u64), BootError> {
+    let wm = RollbackWatermark::load_or_init(state_dir)?;
+    if wm.pinned.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut keep_root_cids = BTreeSet::new();
+    let mut keep_blobs = BTreeSet::new();
+
+    for pin in &wm.pinned {
+        let root_hex = encode_hex(&pin.root_cid);
+        let manifest_path = state_dir.join(format!("cache/uxp/manifests/{root_hex}.json"));
+        if !manifest_path.exists() {
+            // Safety invariant: if any pinned generation lacks a local manifest inventory,
+            // abort blob GC rather than risking deletion of blobs needed by that generation.
+            return Ok((0, 0));
+        }
+        let raw = fs::read(&manifest_path).map_err(|e| BootError::io(&manifest_path, e))?;
+        let manifest: GenerationManifest = serde_json::from_slice(&raw)
+            .map_err(|e| BootError::ReleaseFormat(format!("invalid local manifest: {e}")))?;
+        keep_root_cids.insert(root_hex);
+        for b in manifest.blobs {
+            keep_blobs.insert(b.cid);
+        }
+    }
+
+    let mut removed_count = 0usize;
+    let mut freed_bytes = 0u64;
+
+    let blobs_root = state_dir.join("cache/uxp/blobs");
+    if blobs_root.exists() {
+        for shard_entry in fs::read_dir(&blobs_root).map_err(|e| BootError::io(&blobs_root, e))? {
+            let shard_entry = shard_entry.map_err(|e| BootError::io(&blobs_root, e))?;
+            if !shard_entry.path().is_dir() {
+                continue;
+            }
+            for blob_entry in
+                fs::read_dir(shard_entry.path()).map_err(|e| BootError::io(shard_entry.path(), e))?
+            {
+                let blob_entry =
+                    blob_entry.map_err(|e| BootError::io(shard_entry.path(), e))?;
+                let Some(name) = blob_entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if !keep_blobs.contains(&name) {
+                    let size = blob_entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    fs::remove_file(blob_entry.path())
+                        .map_err(|e| BootError::io(blob_entry.path(), e))?;
+                    removed_count += 1;
+                    freed_bytes += size;
+                }
+            }
+        }
+    }
+
+    for subdir in ["cache/uxp/images", "cache/uxp/manifests"] {
+        let dir = state_dir.join(subdir);
+        if !dir.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).map_err(|e| BootError::io(&dir, e))? {
+            let entry = entry.map_err(|e| BootError::io(&dir, e))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let stem = name
+                .strip_suffix(".erofs")
+                .or_else(|| name.strip_suffix(".json"));
+            if let Some(cid_hex) = stem
+                && cid_hex.len() == 64
+                && !keep_root_cids.contains(cid_hex)
+            {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                fs::remove_file(entry.path()).map_err(|e| BootError::io(entry.path(), e))?;
+                removed_count += 1;
+                freed_bytes += size;
+            }
+        }
+    }
+
+    Ok((removed_count, freed_bytes))
+}
+
+pub fn update_status_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("cache/uxp/db/update-status.json")
+}
+
+pub fn write_update_status(
+    state_dir: &Path,
+    status: &UpdateStatusSnapshot,
+) -> Result<(), BootError> {
+    atomic_write_json(&update_status_path(state_dir), status)?;
+    let run_status = Path::new("/run/minos/update-status.json");
+    if let Some(parent) = run_status.parent()
+        && parent.exists()
+    {
+        let _ = atomic_write_json(run_status, status);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bless::{BlessOptions, bless_generation};
+    use tempfile::TempDir;
+
+    #[test]
+    fn end_to_end_publish_hybrid_delta_pull_stage_bless_and_gc() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let uxp_root = tmp.path().join("uxp");
+        let peer_os_dir = uxp_root.join("dev/builder/fs/os");
+        let state_dir = tmp.path().join("mnt/state");
+        let esp_dir = tmp.path().join("boot");
+
+        let seed = [0x44; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        // Build Generation 1 store closure (shared base blob + gen1-only blob)
+        let pkg_base = store_root.join("111-glibc-2.40");
+        let pkg_app_v1 = store_root.join("222-minos-shell-1.0");
+        fs::create_dir_all(&pkg_base).unwrap();
+        fs::create_dir_all(&pkg_app_v1).unwrap();
+        fs::write(pkg_base.join("libc.so"), vec![0xaa; 8192]).unwrap();
+        fs::write(pkg_app_v1.join("shell"), vec![0xbb; 4096]).unwrap();
+
+        let uki1 = tmp.path().join("uki1.efi");
+        fs::write(&uki1, b"signed-uki-gen-1-pe-binary").unwrap();
+
+        let pub1 = publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root: store_root.clone(),
+            store_paths: vec![pkg_base.clone(), pkg_app_v1.clone()],
+            uki_path: uki1,
+            rescue_uki_path: None,
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 1000,
+        })
+        .unwrap();
+        assert_eq!(pub1.blob_count, 2);
+
+        // Client pulls & stages Gen 1, then blesses Gen 1
+        let pull1 = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            now: 1010,
+        })
+        .unwrap();
+        assert_eq!(pull1.delta_blobs_fetched, 2);
+        assert_eq!(pull1.reused_blobs, 0);
+        bless_generation(&BlessOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            generation: 1,
+        })
+        .unwrap();
+
+        // Publish Generation 2 (keeps `pkg_base` 8 KiB unchanged, updates `minos-shell` to v2!)
+        let pkg_app_v2 = store_root.join("333-minos-shell-2.0");
+        fs::create_dir_all(&pkg_app_v2).unwrap();
+        fs::write(pkg_app_v2.join("shell"), vec![0xcc; 6144]).unwrap();
+        let uki2 = tmp.path().join("uki2.efi");
+        fs::write(&uki2, b"signed-uki-gen-2-pe-binary").unwrap();
+
+        publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root: store_root.clone(),
+            store_paths: vec![pkg_base.clone(), pkg_app_v2.clone()],
+            uki_path: uki2,
+            rescue_uki_path: None,
+            generation: 2,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 2000,
+        })
+        .unwrap();
+
+        // Expose repo on LAN UXP peer `/uxp/dev/builder/fs/os` -> hybrid discovery picks UXP peer first!
+        fs::create_dir_all(peer_os_dir.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo_dir, &peer_os_dir).unwrap();
+
+        let pull2 = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: Some(uxp_root.clone()),
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: Some(1),
+            hydrate_all_blobs: true,
+            now: 2010,
+        })
+        .unwrap();
+
+        // Verified delta behavior: reused `libc.so` (1 blob), fetched only `minos-shell-2.0` (1 blob = 6144 B)!
+        assert!(pull2.source_used.contains("dev/builder/fs/os"));
+        assert_eq!(pull2.reused_blobs, 1);
+        assert_eq!(pull2.delta_blobs_fetched, 1);
+        assert_eq!(pull2.delta_bytes_fetched, 6144);
+        assert!(esp_dir.join("EFI/Linux/minos-gen1.efi").exists());
+        assert!(esp_dir.join("EFI/Linux/minos-gen2+3.efi").exists());
+
+        // Publish & stage & bless Generation 3 -> unpins Gen 1, then GC reclaims Gen 1's exclusive blob!
+        let pkg_app_v3 = store_root.join("444-minos-shell-3.0");
+        fs::create_dir_all(&pkg_app_v3).unwrap();
+        fs::write(pkg_app_v3.join("shell"), vec![0xdd; 5120]).unwrap();
+        let uki3 = tmp.path().join("uki3.efi");
+        fs::write(&uki3, b"signed-uki-gen-3-pe-binary").unwrap();
+
+        bless_generation(&BlessOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            generation: 2,
+        })
+        .unwrap();
+
+        publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root: store_root.clone(),
+            store_paths: vec![pkg_base, pkg_app_v3],
+            uki_path: uki3,
+            rescue_uki_path: None,
+            generation: 3,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 3000,
+        })
+        .unwrap();
+
+        pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: Some(uxp_root),
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: Some(2),
+            hydrate_all_blobs: true,
+            now: 3010,
+        })
+        .unwrap();
+
+        bless_generation(&BlessOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            generation: 3,
+        })
+        .unwrap();
+
+        // bless_generation automatically ran GC and reclaimed Gen 1's exclusive EROFS, manifest, and blob!
+        assert!(
+            !state_dir
+                .join(format!("cache/uxp/images/{}.erofs", pub1.root_cid_hex))
+                .exists(),
+            "Gen 1 EROFS should be garbage-collected upon blessing Gen 3"
+        );
+        let gen1_exclusive_cid = encode_hex(blake3::hash(&vec![0xbb; 4096]).as_bytes());
+        let cas_local = CasStore::new(state_dir.join("cache/uxp/blobs"));
+        assert!(
+            !cas_local.blob_path(&gen1_exclusive_cid).exists(),
+            "Gen 1 exclusive blob should be garbage-collected upon blessing Gen 3"
+        );
+        // Shared base blob (`libc.so`) is still pinned by Gen 2 and Gen 3!
+        let shared_cid = encode_hex(blake3::hash(&vec![0xaa; 8192]).as_bytes());
+        assert!(
+            cas_local.blob_path(&shared_cid).exists(),
+            "Shared blob must remain intact"
+        );
+
+        // Second GC pass is idempotent (0 remaining orphans).
+        let (removed, _freed) = gc_unpinned_store_objects(&state_dir).unwrap();
+        assert_eq!(removed, 0);
+    }
+}

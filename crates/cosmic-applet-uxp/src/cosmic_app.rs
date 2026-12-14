@@ -2,13 +2,13 @@
 
 use crate::model::{AppletModel, GuestShareKind};
 use crate::ui::render_sections;
+use cosmic::Element;
 use cosmic::app::{Core, Task};
 use cosmic::iced::core::window;
 use cosmic::iced::window::Id;
 use cosmic::iced::{Rectangle, Subscription};
 use cosmic::surface::action::{app_popup, destroy_popup};
-use cosmic::widget::{button, container, list_column, settings, text, toggler};
-use cosmic::Element;
+use cosmic::widget::{button, container, list_column, row, settings, text, toggler};
 use std::path::PathBuf;
 use std::time::Duration;
 use uxp_mcp_bridge::control::ControlClient;
@@ -21,6 +21,7 @@ pub struct UxpApplet {
     model: AppletModel,
     control: ControlClient,
     uxp_root: PathBuf,
+    updating_os: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -30,7 +31,20 @@ pub enum Message {
     Surface(cosmic::surface::Action<Message>),
     ToggleMaster(bool),
     PanicRevokeAll,
+    RevokeLease(String),
+    DecideEnrol { id: String, approve: bool },
     CreateDropBox,
+    CreatePublicReadOnly,
+    RevokeGuest(String),
+    CheckOsUpdate,
+    OsUpdateDone(Result<String, String>),
+}
+
+fn default_agent_sock() -> PathBuf {
+    std::env::var("UXP_AGENT_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("uxp-agent.sock")))
+        .unwrap_or_else(|_| PathBuf::from("/tmp/uxp-agent.sock"))
 }
 
 impl cosmic::Application for UxpApplet {
@@ -66,6 +80,7 @@ impl cosmic::Application for UxpApplet {
                 model,
                 control,
                 uxp_root,
+                updating_os: false,
             },
             Task::none(),
         )
@@ -98,8 +113,50 @@ impl cosmic::Application for UxpApplet {
             Message::PanicRevokeAll => {
                 let _ = self.model.panic_revoke_all(&self.control);
             }
+            Message::RevokeLease(lease_id) => {
+                let _ = self.model.revoke_lease(&self.control, &lease_id);
+            }
+            Message::DecideEnrol { id, approve } => {
+                let sock = default_agent_sock();
+                let _ = self.model.decide_enrol(&sock, &id, approve);
+            }
             Message::CreateDropBox => {
                 self.model.create_guest_share(GuestShareKind::DropBox, 900);
+            }
+            Message::CreatePublicReadOnly => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let public_dir = format!("{home}/Public");
+                self.model.create_guest_share(
+                    GuestShareKind::ReadOnlyFolder { rid: public_dir },
+                    900,
+                );
+            }
+            Message::RevokeGuest(token_id) => {
+                self.model.revoke_guest_share(&token_id);
+            }
+            Message::CheckOsUpdate => {
+                if self.updating_os {
+                    return Task::none();
+                }
+                self.updating_os = true;
+                self.model.os_update_note = Some("Checking & staging updates…".into());
+                return cosmic::task::future(async move {
+                    let res = tokio::task::spawn_blocking(|| {
+                        let mut tmp_model = AppletModel::new();
+                        tmp_model.trigger_os_update_pull()
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    cosmic::Action::App(Message::OsUpdateDone(res))
+                });
+            }
+            Message::OsUpdateDone(res) => {
+                self.updating_os = false;
+                match res {
+                    Ok(msg) => self.model.os_update_note = Some(msg),
+                    Err(e) => self.model.os_update_note = Some(format!("Update check: {e}")),
+                }
+                let _ = self.model.refresh(&self.control, &self.uxp_root);
             }
         }
         Task::none()
@@ -157,24 +214,82 @@ impl cosmic::Application for UxpApplet {
                                         .on_press(Message::PanicRevokeAll),
                                 ));
 
-                            for row in sections.active_lease_rows {
-                                content = content.add(settings::item("Active Lease", text::body(row)));
+                            for enrol in &state.model.pending_enrols {
+                                let actions = row::with_capacity(2)
+                                    .spacing(6)
+                                    .push(
+                                        button::suggested("Approve").on_press(
+                                            Message::DecideEnrol {
+                                                id: enrol.id.clone(),
+                                                approve: true,
+                                            },
+                                        ),
+                                    )
+                                    .push(button::destructive("Reject").on_press(
+                                        Message::DecideEnrol {
+                                            id: enrol.id.clone(),
+                                            approve: false,
+                                        },
+                                    ));
+                                content = content.add(settings::item(
+                                    format!("Pair {} · SAS {}", enrol.device_name, enrol.sas),
+                                    actions,
+                                ));
                             }
-                            for row in sections.peer_rows {
-                                content = content.add(settings::item("Fabric Peer", text::body(row)));
+
+                            for lease in &state.model.active_leases {
+                                let lid = lease.lease_id.clone();
+                                content = content.add(settings::item(
+                                    format!("{} · {}", lease.principal, lease.allowed_tools.join(", ")),
+                                    button::destructive("Revoke")
+                                        .on_press(Message::RevokeLease(lid)),
+                                ));
                             }
+
+                            for peer_row in sections.peer_rows {
+                                content =
+                                    content.add(settings::item("Fabric Peer", text::body(peer_row)));
+                            }
+
+                            let guest_btns = row::with_capacity(2)
+                                .spacing(6)
+                                .push(
+                                    button::standard("Drop-box (15m)")
+                                        .on_press(Message::CreateDropBox),
+                                )
+                                .push(
+                                    button::standard("Share Public")
+                                        .on_press(Message::CreatePublicReadOnly),
+                                );
+                            content = content.add(settings::item("Profile-U Guest Share", guest_btns));
+
+                            for guest in &state.model.guest_invitations {
+                                let tid = guest.token_id.clone();
+                                let mode_tag = if guest.host_pid.is_some() {
+                                    "live · copied"
+                                } else {
+                                    "local"
+                                };
+                                content = content.add(settings::item(
+                                    format!("{} ({mode_tag})", guest.oob_uri),
+                                    button::standard("Revoke").on_press(Message::RevokeGuest(tid)),
+                                ));
+                            }
+
+                            let update_label = if state.updating_os {
+                                "Checking…"
+                            } else {
+                                "Check & Update"
+                            };
                             content = content.add(settings::item(
-                                "Profile-U Guest Share",
-                                button::standard("Create Drop-box (15m)")
-                                    .on_press(Message::CreateDropBox),
+                                format!("System · {}", sections.os_status_line),
+                                button::standard(update_label).on_press(Message::CheckOsUpdate),
                             ));
-                            for row in sections.guest_rows {
-                                content = content.add(settings::item("Guest", text::caption(row)));
+
+                            if let Some(hw) = sections.hardware_trust_line {
+                                content = content
+                                    .add(settings::item("Hardware Security", text::body(hw)));
                             }
-                            content = content.add(settings::item(
-                                "System & Store",
-                                text::body(sections.os_status_line),
-                            ));
 
                             Element::from(state.core.applet.popup_container(content))
                                 .map(cosmic::Action::App)

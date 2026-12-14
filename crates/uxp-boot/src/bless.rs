@@ -72,6 +72,19 @@ pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
     let pruned_checkpoints =
         prune_old_checkpoints(&opts.state_dir.join("persist"), opts.generation, &retained)?;
 
+    // Reclaim unreferenced CAS blobs/EROFS images once manifests exist, and update status snapshot.
+    let _ = crate::repo::gc_unpinned_store_objects(&opts.state_dir);
+    let status_path = crate::repo::update_status_path(&opts.state_dir);
+    if let Ok(raw) = fs::read(&status_path)
+        && let Ok(mut snap) = serde_json::from_slice::<crate::repo::UpdateStatusSnapshot>(&raw)
+    {
+        snap.current_generation = Some(opts.generation);
+        if snap.staged_generation == Some(opts.generation) {
+            snap.staged_generation = None;
+        }
+        let _ = crate::repo::write_update_status(&opts.state_dir, &snap);
+    }
+
     Ok(BlessResult {
         blessed_generation: opts.generation,
         blessed_uki,

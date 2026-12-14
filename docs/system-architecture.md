@@ -167,10 +167,60 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
 
 ---
 
-## 7. Implementation Status vs. Bare-Metal Roadmap
+## 7. Zero-Setup USB Installation, On-Device Secure Boot & Personal UXP Fabric OTA Updates
 
-| Layer | Implemented & Verified Today | Next Steps for Bare-Metal Stage B |
-| :--- | :--- | :--- |
-| **Store & CAS** | `distd_store` shared redb CAS, ADR-0009 chunking, atomic generations & GC pins, `uxp::Service` (`HAVE`/`GET`/`PUT`), `OverlayFS(EROFS :: FUSE)` + `FUSE_PASSTHROUGH` + sealed `memfd`s (Linux-validated). | Package persistent `@uxp-casd` + `uxp-boot` for `systemd-initrd`. |
-| **NixOS Boot** | `distd` QUIC → `distd-snix` → Snix `virtiofs` boots MinOS (`minos-distd-boot-proof`); interactive COSMIC VM on Apple Silicon HVF (`desktop-hvf.nix`). | Add `systemd-repart` / `disko` module (ESP + LUKS2/XFS), UKI builder (`lanzaboote` / `systemd-boot` + boot counting), TPM2 PCR 7+11 enrollment, and `systemd-homed` NixOS module. |
-| **UXP Fabric & Desktop** | `minos-launcher`, `cosmic-applet-uxp`, `uxp-mcp-bridge`, NixOS modules (`cosmic`, `uxp-desktop`, `craft-apps`). | Replace simulated `/uxp` tmpfiles tree with live `uxp-core` transport/capability listener, `uxp-agent`, and `uxp-fs`. |
+### 7.1 Dual-Key Cryptographic Separation & On-Device Secure Boot
+
+MinOS cleanly separates **OS Release Authorship**, **UXP Fabric Administration**, and **Hardware-Local UEFI Secure Boot**:
+
+1. **Dedicated `ML-DSA-65` OS Release Publisher Key (`~/.config/uxp/os-publisher/publisher.{seed,pub}`):**
+   - Cryptographically distinct from the UXP Fabric Root / Admin key so that OS release publishing and personal UXP fabric administration remain independent trust roles (even when a single operator holds both key sets today).
+   - Commits to `(generation, root_cid, canonical_uki_hash, timestamp)` under `minos-os-release-v1\0`.
+2. **Per-Device UEFI Secure Boot Hierarchy (`/mnt/state/persist/current/var/lib/uxp/secure-boot`, `0700`):**
+   - Generated **on the physical target machine during installation** (`uxp-boot init-device-sb`). Private `.key` files never leave the TPM2/LUKS2-encrypted XFS partition and are never placed on the unencrypted `/boot` ESP or installer USB.
+   - Public `.auth`/`.esl`/`.cer` bundles are staged to `/boot/loader/keys/auto/` and `/boot/EFI/MinOS-Keys/`, and automatically enrolled into UEFI NVRAM when firmware is in **Setup Mode**.
+   - During install and every subsequent OTA update, `uxp-boot` verifies the OS Release Publisher's `ML-DSA-65` signature and canonical `uki_hash` **first**, and **only then** locally PE-signs the verified UKI (`sbsign`) with the machine's own `db.key` before staging to `/boot/EFI/Linux/minos-gen<N>+3.efi`.
+3. **Automatic UXP Hardware Vault Escrow (`home/.vault/hardware/<device_id>.json`):**
+   - The 256-bit `8×8`-character LUKS2 Recovery Key and Secure Boot `PK`/`db` BLAKE3 fingerprints are recorded in `/mnt/state/persist/current/var/lib/uxp/hardware-vault.json` (`0600`) and automatically escrowed into the user's encrypted UXP fabric store (`uxp-boot escrow-secrets` / `minos-vault-escrow.service`) as soon as the machine pairs with the user's UXP fabric.
+
+### 7.2 Personal UXP Fabric OS Repository Layout (`~/UXP-Shared/os`)
+
+Updates are distributed directly over your personal UXP fabric (`~/UXP-Shared/os` -> `/uxp/dev/<publisher>/fs/os` and `uxp-agent` `home/os-repo`) with **zero external update URLs or web servers required**:
+
+```text
+~/UXP-Shared/os/
+├── publisher.pub                      # Trusted 1,952-byte ML-DSA-65 OS Release Publisher public key
+├── channels/
+│   └── x86_64-linux/
+│       └── stable.json                # ChannelHead embedding ML-DSA-65 SignedRelease
+├── releases/
+│   └── gen-<N>.json                   # ML-DSA-65 SignedRelease (gen, root_cid, canonical uki_hash, timestamp)
+├── manifests/
+│   └── <root_cid>.json                # GenerationManifest (deduplicated blob CIDs & sizes for delta pull + GC)
+├── images/
+│   └── <root_cid>.erofs               # Deterministic composefs EROFS metadata image (BLAKE3 == root_cid)
+├── ukis/
+│   ├── minos-gen<N>.efi               # Canonical unsigned UKI (locally PE-signed per machine after verification)
+│   ├── minos-rescue.efi               # Canonical Rescue UKI (tpm2-device=none -> requires LUKS2 recovery key)
+│   └── systemd-bootx64.efi            # Canonical UEFI bootloader (locally PE-signed per machine)
+└── blobs/
+    └── 00..ff/<blake3_cid>            # Deduplicated content-addressed store file blobs
+```
+
+### 7.3 Zero-Setup USB Appliance Workflow (openSUSE Aeon `tik` Style)
+
+1. **Build the zero-setup `x86_64` USB installer ISO** (automatically generates `~/.config/uxp/os-publisher/publisher.{seed,pub}` on first run and publishes Generation 1 into `~/UXP-Shared/os`):
+   ```bash
+   ./scripts/build-installer.sh --out ./minos-installer-x86_64.iso --remote carlo@dsh-dev
+   ```
+2. **Plug into physical hardware & confirm once (`minos-tik`):**
+   - Booting the USB stick auto-launches `minos-tik` on `tty1` (zero CLI flags, zero partitioning/user/URL forms).
+   - Auto-detects the internal non-USB disk, asks for a single confirmation to deploy, uses **TPM 2.0 Auto-Seal + 256-bit Recovery Key** when TPM 2.0 is present (or **Passphrase Fallback** when absent), generates on-device Secure Boot keys, locally PE-signs Generation 1, auto-enrolls Secure Boot if BIOS is in Setup Mode, and prompts to remove the USB stick and reboot.
+3. **First-Boot Graphical Onboarding & Vault Escrow:**
+   - Boot #1 seals TPM 2.0 PCR 7 to the live post-reboot UEFI Secure Boot state, shreds the one-boot transition keyslot before `greetd` starts, and opens COSMIC first-boot onboarding (`minos-launcher --first-boot`) to create the user's LUKS2-encrypted `systemd-homed` `.home` account.
+   - Upon signing in, 1-click **Pairing Mode** joins the user's personal UXP fabric and immediately escrows `hardware-vault.json` into `.vault/hardware/<device_id>.json`.
+4. **Publish future OS updates (`N+1`) over your personal UXP fabric:**
+   ```bash
+   ./scripts/publish-update.sh --gen 2 --remote carlo@dsh-dev
+   ```
+   Paired MinOS machines discover the new generation automatically over `uxp-agent.sock` / `/uxp` (`minos-updater.timer` or **Check & Update** in `cosmic-applet-uxp`), verify the OS Release Publisher's `ML-DSA-65` signature, delta-fetch only changed CAS blobs, reflink-checkpoint `/persist/gen-<N>`, locally PE-sign the UKI with their own `db.key`, and stage `/boot/EFI/Linux/minos-gen<N+1>+3.efi` for atomic activation on next reboot.

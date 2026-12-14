@@ -1,37 +1,64 @@
 //! CLI entrypoint for `uxp-boot` and `@uxp-casd`.
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uxp_boot::BootError;
 use uxp_boot::bless::{BlessOptions, bless_generation};
 use uxp_boot::cmdline::{DEFAULT_STATE_DIR, PROC_CMDLINE_PATH, parse_cmdline_file};
+use uxp_boot::erofs::{ErofsOptions, build_erofs_from_store_paths};
+use uxp_boot::firstboot::run_firstboot_setupd;
 use uxp_boot::initrd::{
-    DEFAULT_RUN_DIR, DEFAULT_SYSROOT, InitrdMountOptions, execute_initrd_mount, run_casd,
-    should_run_as_casd,
+    CasStore, InitrdMountOptions, execute_initrd_mount, run_casd, should_run_as_casd,
 };
+use uxp_boot::install::{SeedInstallOptions, default_install_arch, seed_initial_install};
 use uxp_boot::release::{SignedRelease, load_public_keys};
+use uxp_boot::repo::{
+    DEFAULT_CHANNEL, PublishOptions, PullUpdateOptions, check_for_updates, current_arch,
+    gc_unpinned_store_objects, generate_publisher_keypair, load_publisher_seed, publish_release,
+    pull_and_stage_update,
+};
+use uxp_boot::secure_boot::{
+    HardwareVaultRecord, ensure_device_secure_boot_keys, escrow_hardware_vault_to_uxp_fabric,
+    generate_luks_recovery_key, load_hardware_vault, provision_esp_secure_boot,
+    save_hardware_vault,
+};
 use uxp_boot::stage::{StageUpdateOptions, stage_update};
+use uxp_boot::{BootError, atomic_write_bytes, encode_hex};
 
 const HELP_TEXT: &str = "\
-uxp-boot — MinOS boot verification, atomic update staging, and store mounting
+uxp-boot — MinOS boot verification, hybrid OTA update client/publisher, and store mounting
 
 USAGE:
   uxp-boot <COMMAND> [OPTIONS]
   @uxp-casd [OPTIONS]
 
-COMMANDS:
-  initrd-mount    Verify booted generation, start store cache daemon, and mount /sysroot
-  stage-update    Verify release signature, checkpoint state, and stage next boot image
-  bless           Mark the running generation permanent and clean up older snapshots
-  verify-release  Verify a signed release manifest against trusted publisher keys
-  --casd          Run as the verified local store cache daemon
+BOOT & LIFECYCLE COMMANDS:
+  initrd-mount      Verify booted generation, start @uxp-casd FUSE daemon, and mount /sysroot
+  bless             Mark the running generation permanent and GC retired snapshots & blobs
+  seed-install      Seed a freshly partitioned ESP + XFS state disk from a Gen 1 release repo
+  init-device-sb    Generate on-device Secure Boot keys, sign ESP loader, and record hardware vault
+  gen-recovery-key  Generate a high-entropy 8x8-char LUKS2 recovery key for TPM2 zero-setup install
+  escrow-secrets    Escrow local hardware-vault.json (LUKS2 recovery + SB keys) to personal UXP fabric
+  firstboot-setupd  Run one-time graphical first-boot systemd-homed account provisioning socket
+  gc                Garbage-collect unpinned CAS blobs and EROFS images
+
+HYBRID OTA UPDATE COMMANDS:
+  check-update    Query LAN UXP peers (/uxp/dev/*/fs/os) and HTTPS channels for updates
+  pull-update     Delta-fetch verified blobs/EROFS/UKI and atomically stage next boot image
+  stage-update    Verify local release + UKI files, checkpoint /persist, and stage onto ESP
+  verify-release  Verify a signed release manifest against trusted ML-DSA-65 publisher keys
+
+RELEASE PUBLISHER COMMANDS:
+  keygen          Generate an offline ML-DSA-65 publisher seed and public key
+  build-erofs     Build a deterministic composefs EROFS image + CAS blobs from store paths
+  publish         Publish a NixOS closure + UKI into a static content-addressed update repo
 
 OPTIONS (common):
   --state <DIR>     Persistent state root (default: /mnt/state)
   --esp <DIR>       EFI System Partition mount point (default: /boot)
-  --pubkey <FILE>   Trusted publisher public key file (repeatable)
+  --pubkey <FILE>   Trusted ML-DSA-65 publisher public key file (repeatable)
   -h, --help        Show this help message
 ";
 
@@ -86,6 +113,17 @@ fn run_cli(args: &[String]) -> Result<(), BootError> {
         "stage-update" => cmd_stage_update(&args[1..]),
         "bless" => cmd_bless(&args[1..]),
         "verify-release" => cmd_verify_release(&args[1..]),
+        "keygen" => cmd_keygen(&args[1..]),
+        "build-erofs" => cmd_build_erofs(&args[1..]),
+        "publish" => cmd_publish(&args[1..]),
+        "check-update" => cmd_check_update(&args[1..]),
+        "pull-update" => cmd_pull_update(&args[1..]),
+        "seed-install" => cmd_seed_install(&args[1..]),
+        "init-device-sb" => cmd_init_device_sb(&args[1..]),
+        "gen-recovery-key" => cmd_gen_recovery_key(&args[1..]),
+        "escrow-secrets" => cmd_escrow_secrets(&args[1..]),
+        "firstboot-setupd" => cmd_firstboot_setupd(&args[1..]),
+        "gc" => cmd_gc(&args[1..]),
         other => Err(BootError::Cmdline(format!(
             "unknown command {other:?} (run `uxp-boot --help`)"
         ))),
@@ -97,6 +135,16 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
     args.get(*i)
         .map(String::as_str)
         .ok_or_else(|| BootError::Cmdline(format!("{flag} requires an argument")))
+}
+
+fn read_store_paths_file(path: &PathBuf) -> Result<Vec<PathBuf>, BootError> {
+    let raw = fs::read_to_string(path).map_err(|e| BootError::io(path, e))?;
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 fn cmd_initrd_mount(args: &[String]) -> Result<(), BootError> {
@@ -115,10 +163,13 @@ fn cmd_initrd_mount(args: &[String]) -> Result<(), BootError> {
                 opts.release_path = Some(PathBuf::from(next_arg(args, &mut i, "--release")?))
             }
             "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
+            "--upstream" => opts
+                .upstreams
+                .push(next_arg(args, &mut i, "--upstream")?.to_string()),
             "--dry-run" => opts.dry_run = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: uxp-boot initrd-mount [--cmdline PATH] [--sysroot DIR] [--run-dir DIR] [--release FILE] [--pubkey FILE]... [--dry-run]"
+                    "Usage: uxp-boot initrd-mount [--cmdline PATH] [--sysroot DIR] [--run-dir DIR] [--release FILE] [--pubkey FILE]... [--upstream SRC]... [--dry-run]"
                 );
                 return Ok(());
             }
@@ -160,7 +211,9 @@ fn cmd_stage_update(args: &[String]) -> Result<(), BootError> {
         match args[i].as_str() {
             "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
             "--esp" => esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
-            "--release" => release_path = Some(PathBuf::from(next_arg(args, &mut i, "--release")?)),
+            "--release" => {
+                release_path = Some(PathBuf::from(next_arg(args, &mut i, "--release")?))
+            }
             "--uki" => uki_path = Some(PathBuf::from(next_arg(args, &mut i, "--uki")?)),
             "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
             "--current-gen" => {
@@ -189,7 +242,7 @@ fn cmd_stage_update(args: &[String]) -> Result<(), BootError> {
         release_path.ok_or_else(|| BootError::Cmdline("--release is required".into()))?;
     let uki_path = uki_path.ok_or_else(|| BootError::Cmdline("--uki is required".into()))?;
     let release = SignedRelease::load_from_file(&release_path)?;
-    let uki_bytes = std::fs::read(&uki_path).map_err(|e| BootError::io(&uki_path, e))?;
+    let uki_bytes = fs::read(&uki_path).map_err(|e| BootError::io(&uki_path, e))?;
     let trusted_keys = load_public_keys(&pubkey_paths)?;
 
     let res = stage_update(&StageUpdateOptions {
@@ -273,7 +326,9 @@ fn cmd_verify_release(args: &[String]) -> Result<(), BootError> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--release" => release_path = Some(PathBuf::from(next_arg(args, &mut i, "--release")?)),
+            "--release" => {
+                release_path = Some(PathBuf::from(next_arg(args, &mut i, "--release")?))
+            }
             "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
             "-h" | "--help" => {
                 println!("Usage: uxp-boot verify-release --release FILE --pubkey FILE...");
@@ -297,7 +352,636 @@ fn cmd_verify_release(args: &[String]) -> Result<(), BootError> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _defaults_check() {
-    let _ = (DEFAULT_SYSROOT, DEFAULT_RUN_DIR);
+fn cmd_keygen(args: &[String]) -> Result<(), BootError> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+            "-h" | "--help" => {
+                println!("Usage: uxp-boot keygen --out DIR");
+                return Ok(());
+            }
+            other => return Err(BootError::Cmdline(format!("unknown keygen flag {other:?}"))),
+        }
+        i += 1;
+    }
+    let out_dir = out_dir.ok_or_else(|| BootError::Cmdline("--out is required".into()))?;
+    let (seed_path, pub_path) = generate_publisher_keypair(&out_dir)?;
+    println!(
+        "generated ML-DSA-65 publisher keypair:\n  seed={}\n  pubkey={}",
+        seed_path.display(),
+        pub_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_build_erofs(args: &[String]) -> Result<(), BootError> {
+    let mut store_root = PathBuf::from("/nix/store");
+    let mut paths_file: Option<PathBuf> = None;
+    let mut store_paths: Vec<PathBuf> = Vec::new();
+    let mut blobs_dir: Option<PathBuf> = None;
+    let mut out_erofs: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store-root" => {
+                store_root = PathBuf::from(next_arg(args, &mut i, "--store-root")?)
+            }
+            "--paths-file" => {
+                paths_file = Some(PathBuf::from(next_arg(args, &mut i, "--paths-file")?))
+            }
+            "--path" => store_paths.push(PathBuf::from(next_arg(args, &mut i, "--path")?)),
+            "--blobs" => blobs_dir = Some(PathBuf::from(next_arg(args, &mut i, "--blobs")?)),
+            "--out" => out_erofs = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot build-erofs (--paths-file FILE | --path PATH...) --blobs DIR --out FILE.erofs [--store-root /nix/store]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown build-erofs flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(pf) = paths_file {
+        store_paths.extend(read_store_paths_file(&pf)?);
+    }
+    if store_paths.is_empty() {
+        return Err(BootError::Cmdline(
+            "provide at least one store path via --paths-file or --path".into(),
+        ));
+    }
+    let blobs_dir = blobs_dir.ok_or_else(|| BootError::Cmdline("--blobs is required".into()))?;
+    let out_erofs = out_erofs.ok_or_else(|| BootError::Cmdline("--out is required".into()))?;
+
+    let cas = CasStore::new(blobs_dir);
+    let built =
+        build_erofs_from_store_paths(&store_root, &store_paths, &cas, &ErofsOptions::default())?;
+    atomic_write_bytes(&out_erofs, &built.erofs_bytes)?;
+    println!("{}", encode_hex(&built.root_cid));
+    Ok(())
+}
+
+fn cmd_publish(args: &[String]) -> Result<(), BootError> {
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut store_root = PathBuf::from("/nix/store");
+    let mut paths_file: Option<PathBuf> = None;
+    let mut store_paths: Vec<PathBuf> = Vec::new();
+    let mut uki_path: Option<PathBuf> = None;
+    let mut rescue_uki_path: Option<PathBuf> = None;
+    let mut generation: Option<u64> = None;
+    let mut channel = DEFAULT_CHANNEL.to_string();
+    let mut arch = current_arch().to_string();
+    let mut seed_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
+            "--store-root" => {
+                store_root = PathBuf::from(next_arg(args, &mut i, "--store-root")?)
+            }
+            "--paths-file" => {
+                paths_file = Some(PathBuf::from(next_arg(args, &mut i, "--paths-file")?))
+            }
+            "--path" => store_paths.push(PathBuf::from(next_arg(args, &mut i, "--path")?)),
+            "--uki" => uki_path = Some(PathBuf::from(next_arg(args, &mut i, "--uki")?)),
+            "--rescue-uki" => {
+                rescue_uki_path = Some(PathBuf::from(next_arg(args, &mut i, "--rescue-uki")?))
+            }
+            "--gen" => {
+                generation = Some(
+                    next_arg(args, &mut i, "--gen")?
+                        .parse::<u64>()
+                        .map_err(|_| BootError::Cmdline("invalid --gen".into()))?,
+                );
+            }
+            "--channel" => channel = next_arg(args, &mut i, "--channel")?.to_string(),
+            "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
+            "--seed" => seed_path = Some(PathBuf::from(next_arg(args, &mut i, "--seed")?)),
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot publish --repo DIR (--paths-file FILE | --path PATH...) --uki FILE --gen N --seed FILE [--rescue-uki FILE] [--channel stable] [--arch x86_64-linux] [--store-root /nix/store]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown publish flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(pf) = paths_file {
+        store_paths.extend(read_store_paths_file(&pf)?);
+    }
+    let repo_dir = repo_dir.ok_or_else(|| BootError::Cmdline("--repo is required".into()))?;
+    let uki_path = uki_path.ok_or_else(|| BootError::Cmdline("--uki is required".into()))?;
+    let generation = generation.ok_or_else(|| BootError::Cmdline("--gen is required".into()))?;
+    let seed_path = seed_path.ok_or_else(|| BootError::Cmdline("--seed is required".into()))?;
+    if store_paths.is_empty() {
+        return Err(BootError::Cmdline(
+            "provide store closure paths via --paths-file or --path".into(),
+        ));
+    }
+
+    let publisher_seed = load_publisher_seed(&seed_path)?;
+    let res = publish_release(&PublishOptions {
+        repo_dir,
+        store_root,
+        store_paths,
+        uki_path,
+        rescue_uki_path,
+        generation,
+        channel,
+        arch,
+        publisher_seed,
+        timestamp: now_unix(),
+    })?;
+
+    println!(
+        "published generation={} cid={} uki_hash={} blobs={} erofs_bytes={} channel={}",
+        res.generation,
+        res.root_cid_hex,
+        res.uki_hash_hex,
+        res.blob_count,
+        res.erofs_size,
+        res.channel_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_check_update(args: &[String]) -> Result<(), BootError> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut uxp_root: Option<PathBuf> = Some(PathBuf::from("/uxp"));
+    let mut sources: Vec<String> = Vec::new();
+    let mut channel = DEFAULT_CHANNEL.to_string();
+    let mut arch = current_arch().to_string();
+    let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--uxp-root" => {
+                let raw = next_arg(args, &mut i, "--uxp-root")?;
+                uxp_root = if raw.is_empty() || raw == "none" {
+                    None
+                } else {
+                    Some(PathBuf::from(raw))
+                };
+            }
+            "--source" => sources.push(next_arg(args, &mut i, "--source")?.to_string()),
+            "--channel" => channel = next_arg(args, &mut i, "--channel")?.to_string(),
+            "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
+            "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
+            "--json" => json_out = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot check-update --pubkey FILE... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--json]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown check-update flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let trusted_keys = load_public_keys(&pubkey_paths)?;
+    let found = check_for_updates(
+        &state_dir,
+        uxp_root.as_deref(),
+        &sources,
+        &channel,
+        &arch,
+        &trusted_keys,
+        now_unix(),
+    )?;
+
+    if let Some(d) = found {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "update_available": d.is_newer,
+                    "remote_generation": d.head.latest_generation,
+                    "current_watermark": d.current_watermark,
+                    "blessed_generation": d.blessed_generation,
+                    "source": d.source,
+                })
+            );
+        } else if d.is_newer {
+            println!(
+                "update_available=true remote_gen={} current_watermark={} source={}",
+                d.head.latest_generation, d.current_watermark, d.source
+            );
+        } else {
+            println!(
+                "update_available=false remote_gen={} current_watermark={} source={}",
+                d.head.latest_generation, d.current_watermark, d.source
+            );
+        }
+    } else {
+        println!("update_available=false");
+    }
+    Ok(())
+}
+
+fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut esp_dir = PathBuf::from("/boot");
+    let mut uxp_root: Option<PathBuf> = Some(PathBuf::from("/uxp"));
+    let mut sources: Vec<String> = Vec::new();
+    let mut channel = DEFAULT_CHANNEL.to_string();
+    let mut arch = current_arch().to_string();
+    let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+    let mut current_generation: Option<u64> = None;
+    let mut hydrate_all_blobs = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--esp" => esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
+            "--uxp-root" => {
+                let raw = next_arg(args, &mut i, "--uxp-root")?;
+                uxp_root = if raw.is_empty() || raw == "none" {
+                    None
+                } else {
+                    Some(PathBuf::from(raw))
+                };
+            }
+            "--source" => sources.push(next_arg(args, &mut i, "--source")?.to_string()),
+            "--channel" => channel = next_arg(args, &mut i, "--channel")?.to_string(),
+            "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
+            "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
+            "--current-gen" => {
+                current_generation = Some(
+                    next_arg(args, &mut i, "--current-gen")?
+                        .parse::<u64>()
+                        .map_err(|_| BootError::Cmdline("invalid --current-gen".into()))?,
+                );
+            }
+            "--lazy-blobs" => hydrate_all_blobs = false,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot pull-update --pubkey FILE... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--esp DIR] [--lazy-blobs]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown pull-update flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let trusted_keys = load_public_keys(&pubkey_paths)?;
+    let res = pull_and_stage_update(&PullUpdateOptions {
+        state_dir,
+        esp_dir,
+        uxp_root,
+        sources,
+        channel,
+        arch,
+        trusted_keys,
+        current_generation,
+        hydrate_all_blobs,
+        now: now_unix(),
+    })?;
+
+    match res.staged {
+        Some(staged) => println!(
+            "staged generation={} uki={} source={} fetched_blobs={} reused_blobs={} fetched_bytes={}",
+            staged.staged_generation,
+            staged.uki_dest_path.display(),
+            res.source_used,
+            res.delta_blobs_fetched,
+            res.reused_blobs,
+            res.delta_bytes_fetched
+        ),
+        None => println!(
+            "up-to-date generation={} source={}",
+            res.checked_generation, res.source_used
+        ),
+    }
+    Ok(())
+}
+
+fn cmd_seed_install(args: &[String]) -> Result<(), BootError> {
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut esp_dir = PathBuf::from("/boot");
+    let mut channel = DEFAULT_CHANNEL.to_string();
+    let mut arch = default_install_arch();
+    let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--esp" => esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
+            "--channel" => channel = next_arg(args, &mut i, "--channel")?.to_string(),
+            "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
+            "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot seed-install --repo DIR --state DIR --esp DIR --pubkey FILE... [--channel stable] [--arch x86_64-linux]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown seed-install flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let repo_dir = repo_dir.ok_or_else(|| BootError::Cmdline("--repo is required".into()))?;
+    let trusted_keys = load_public_keys(&pubkey_paths)?;
+    let res = seed_initial_install(&SeedInstallOptions {
+        repo_dir,
+        state_dir,
+        esp_dir,
+        channel,
+        arch,
+        trusted_keys,
+        now: now_unix(),
+    })?;
+
+    println!(
+        "installed generation={} uki={} blobs={} bytes={}",
+        res.installed_generation,
+        res.blessed_uki_path.display(),
+        res.blobs_seeded,
+        res.bytes_seeded
+    );
+    Ok(())
+}
+
+fn cmd_gc(args: &[String]) -> Result<(), BootError> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "-h" | "--help" => {
+                println!("Usage: uxp-boot gc [--state DIR]");
+                return Ok(());
+            }
+            other => return Err(BootError::Cmdline(format!("unknown gc flag {other:?}"))),
+        }
+        i += 1;
+    }
+    let (removed, freed) = gc_unpinned_store_objects(&state_dir)?;
+    println!("gc removed_objects={removed} freed_bytes={freed}");
+    Ok(())
+}
+
+fn cmd_gen_recovery_key(args: &[String]) -> Result<(), BootError> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?)),
+            "-h" | "--help" => {
+                println!("Usage: uxp-boot gen-recovery-key [--out FILE]");
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown gen-recovery-key flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let key = generate_luks_recovery_key()?;
+    if let Some(p) = out_path {
+        atomic_write_bytes(&p, key.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+        }
+    }
+    println!("{key}");
+    Ok(())
+}
+
+fn cmd_init_device_sb(args: &[String]) -> Result<(), BootError> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut esp_dir = PathBuf::from("/boot");
+    let mut hostname = String::from("minos");
+    let mut tpm2_sealed = false;
+    let mut enroll_nvram = false;
+    let mut recovery_key_file: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--esp" => esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
+            "--hostname" => hostname = next_arg(args, &mut i, "--hostname")?.to_string(),
+            "--tpm2-sealed" => tpm2_sealed = true,
+            "--enroll-nvram" => enroll_nvram = true,
+            "--recovery-key-file" => {
+                recovery_key_file = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--recovery-key-file",
+                )?))
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot init-device-sb [--state DIR] [--esp DIR] [--hostname NAME] [--tpm2-sealed] [--recovery-key-file FILE] [--enroll-nvram]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown init-device-sb flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let luks_recovery_key = if let Some(path) = recovery_key_file {
+        let raw = fs::read_to_string(&path).map_err(|e| BootError::io(&path, e))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    } else {
+        load_hardware_vault(&state_dir)?
+            .and_then(|existing| existing.luks_recovery_key)
+    };
+
+    let keys = ensure_device_secure_boot_keys(&state_dir, &hostname)?;
+    let posture = provision_esp_secure_boot(&state_dir, &esp_dir, &keys, enroll_nvram)?;
+
+    let existing = load_hardware_vault(&state_dir)?;
+    let record = HardwareVaultRecord {
+        hostname,
+        created_at_unix: existing
+            .as_ref()
+            .map(|r| r.created_at_unix)
+            .unwrap_or_else(now_unix),
+        tpm2_sealed: tpm2_sealed
+            || existing
+                .as_ref()
+                .map(|r| r.tpm2_sealed)
+                .unwrap_or(false),
+        secure_boot_posture: posture,
+        sb_guid: keys.guid.clone(),
+        sb_pk_blake3: keys.pk_blake3.clone(),
+        sb_db_blake3: keys.db_blake3.clone(),
+        luks_recovery_key,
+        escrowed_to_fabric: existing.as_ref().and_then(|r| r.escrowed_to_fabric.clone()),
+        escrowed_device_id: existing.as_ref().and_then(|r| r.escrowed_device_id.clone()),
+        escrowed_at_unix: existing.as_ref().and_then(|r| r.escrowed_at_unix),
+    };
+    save_hardware_vault(&state_dir, &record)?;
+
+    println!(
+        "secure_boot_posture={:?} guid={} pk_blake3={} db_blake3={}",
+        posture,
+        keys.guid,
+        &keys.pk_blake3[..16],
+        &keys.db_blake3[..16]
+    );
+    Ok(())
+}
+
+fn discover_active_uxp_agent_sockets() -> Vec<PathBuf> {
+    let mut socks = Vec::new();
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(xdg).join("uxp-agent.sock");
+        if p.exists() {
+            socks.push(p);
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/run/user") {
+        for entry in entries.flatten() {
+            let p = entry.path().join("uxp-agent.sock");
+            if p.exists() && !socks.contains(&p) {
+                socks.push(p);
+            }
+        }
+    }
+    socks
+}
+
+fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut agent_socket: Option<PathBuf> = None;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--agent-socket" => {
+                agent_socket = Some(PathBuf::from(next_arg(args, &mut i, "--agent-socket")?))
+            }
+            "--force" => force = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot escrow-secrets [--state /mnt/state] [--agent-socket /run/user/UID/uxp-agent.sock] [--force]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown escrow-secrets flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(existing) = load_hardware_vault(&state_dir)? else {
+        println!("escrow=skipped reason=no_hardware_vault");
+        return Ok(());
+    };
+    if !force && existing.escrowed_to_fabric.is_some() {
+        println!(
+            "escrow=already_complete fabric={}",
+            existing.escrowed_to_fabric.unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    let candidates = match agent_socket {
+        Some(s) => vec![s],
+        None => discover_active_uxp_agent_sockets(),
+    };
+    if candidates.is_empty() {
+        return Err(BootError::Command(
+            "no active uxp-agent.sock found under /run/user".into(),
+        ));
+    }
+
+    let mut last_err = None;
+    for sock in candidates {
+        match escrow_hardware_vault_to_uxp_fabric(&state_dir, &sock, now_unix()) {
+            Ok(rec) => {
+                println!(
+                    "escrow=ok fabric={} device={}",
+                    rec.escrowed_to_fabric.unwrap_or_default(),
+                    rec.escrowed_device_id.unwrap_or_default()
+                );
+                return Ok(());
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| BootError::Command("UXP vault escrow failed".into())))
+}
+
+fn cmd_firstboot_setupd(args: &[String]) -> Result<(), BootError> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut socket_path = PathBuf::from("/run/minos-setup/setup.sock");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--socket" => socket_path = PathBuf::from(next_arg(args, &mut i, "--socket")?),
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot firstboot-setupd [--socket /run/minos-setup/setup.sock] [--state /mnt/state]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown firstboot-setupd flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    run_firstboot_setupd(&socket_path, &state_dir)
 }

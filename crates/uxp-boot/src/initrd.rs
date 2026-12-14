@@ -1,7 +1,11 @@
 //! Initrd store mounting (`uxp-boot initrd-mount`) and root-storage CAS daemon (`@uxp-casd`).
 
+#[cfg(target_os = "linux")]
+use crate::cas_fuse::CasResolver;
 use crate::cmdline::{BootCmdline, PROC_CMDLINE_PATH, parse_cmdline_file};
+use crate::erofs::validate_erofs_superblock;
 use crate::release::{BootAuthorization, PUBKEY_LEN, RollbackWatermark, SignedRelease};
+use crate::stage::checkpoint_persist_dir;
 use crate::{BootError, atomic_write_bytes, decode_hex_32, encode_hex, ensure_state_layout};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +33,7 @@ pub struct InitrdMountOptions {
     pub run_dir: PathBuf,
     pub release_path: Option<PathBuf>,
     pub trusted_keys: Vec<[u8; PUBKEY_LEN]>,
+    pub upstreams: Vec<String>,
     pub dry_run: bool,
     pub now: u64,
 }
@@ -41,6 +46,7 @@ impl Default for InitrdMountOptions {
             run_dir: PathBuf::from(DEFAULT_RUN_DIR),
             release_path: None,
             trusted_keys: Vec::new(),
+            upstreams: Vec::new(),
             dry_run: false,
             now: 0,
         }
@@ -68,6 +74,8 @@ pub struct MountPlan {
     pub sysroot_nix_store: PathBuf,
     pub overlay_options: String,
     pub bind_mounts: Vec<BindMountSpec>,
+    pub upstreams: Vec<String>,
+    pub restored_persist_from: Option<PathBuf>,
 }
 
 /// Content-addressed blob store with strict BLAKE3 integrity verification on read.
@@ -123,27 +131,68 @@ impl CasStore {
 /// Verify cmdline authorization, prepare `/run/uxp/os.erofs`, and build the mount plan.
 pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootError> {
     let cmdline: BootCmdline = parse_cmdline_file(&opts.cmdline_path)?;
-    ensure_state_layout(&cmdline.state_dir)?;
+    let mut state_dir = cmdline.state_dir.clone();
+    if !state_dir.exists() {
+        let under_sysroot = opts.sysroot.join(
+            state_dir
+                .strip_prefix("/")
+                .unwrap_or(state_dir.as_path()),
+        );
+        if under_sysroot.exists() {
+            state_dir = under_sysroot;
+        }
+    }
+    let mut effective_cmdline = cmdline.clone();
+    effective_cmdline.state_dir = state_dir.clone();
 
-    let mut wm = RollbackWatermark::load_or_init(&cmdline.state_dir)?;
-    let remote_release = load_candidate_release(&cmdline, opts.release_path.as_deref())?;
+    ensure_state_layout(&state_dir)?;
+
+    let mut wm = RollbackWatermark::load_or_init(&state_dir)?;
+    let remote_release = load_candidate_release(&effective_cmdline, opts.release_path.as_deref())?;
+    let mut effective_keys = opts.trusted_keys.clone();
+    if effective_keys.is_empty() {
+        let persisted_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
+        if persisted_pub.exists()
+            && let Ok(loaded) = crate::release::load_public_keys(&[persisted_pub])
+        {
+            effective_keys = loaded;
+        }
+    }
     let authorization = wm.authorize_boot(
-        &cmdline,
+        &effective_cmdline,
         remote_release.as_ref(),
-        &opts.trusted_keys,
+        &effective_keys,
         opts.now,
     )?;
     if matches!(authorization, BootAuthorization::NewlyAdmitted { .. }) {
-        wm.save(&cmdline.state_dir)?;
+        wm.save(&state_dir)?;
+    }
+
+    // Automatic /persist rollback on failed candidate fallback:
+    // If a newer candidate generation advanced the watermark (> booted generation) and failed to
+    // reach boot-complete.target, restore /mnt/state/persist/current from /mnt/state/persist/gen-<N>.
+    let mut restored_persist_from = None;
+    if wm.watermark > cmdline.generation {
+        let fallback_ckpt = state_dir.join(format!("persist/gen-{}", cmdline.generation));
+        let persist_cur = state_dir.join("persist/current");
+        if fallback_ckpt.exists() && !opts.dry_run {
+            checkpoint_persist_dir(&fallback_ckpt, &persist_cur)?;
+            restored_persist_from = Some(fallback_ckpt);
+        } else if fallback_ckpt.exists() {
+            restored_persist_from = Some(fallback_ckpt);
+        }
     }
 
     let os_erofs_path = opts.run_dir.join("os.erofs");
     let cas_mount_dir = opts.run_dir.join("cas");
+    // Always pass the canonical post-switch-root `/mnt/state/cache/uxp/blobs` path to `@uxp-casd`
+    // (bridged in initrd via `/mnt/state -> /sysroot/mnt/state`) so `@uxp-casd` keeps working
+    // seamlessly after `switch-root` tears down `/sysroot`.
     let cas_blobs_dir = cmdline.state_dir.join("cache/uxp/blobs");
     fs::create_dir_all(&opts.run_dir).map_err(|e| BootError::io(&opts.run_dir, e))?;
     fs::create_dir_all(&cas_mount_dir).map_err(|e| BootError::io(&cas_mount_dir, e))?;
 
-    prepare_os_erofs(&cmdline, &os_erofs_path)?;
+    prepare_os_erofs(&effective_cmdline, &os_erofs_path, opts.dry_run)?;
 
     let sysroot_nix_store = opts.sysroot.join("nix/store");
     let overlay_options = format!(
@@ -152,7 +201,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         cas_mount_dir.display()
     );
 
-    let persist_current = cmdline.state_dir.join("persist/current");
+    let persist_current = state_dir.join("persist/current");
     let bind_mounts = vec![
         BindMountSpec {
             source: persist_current.join("etc/machine-id"),
@@ -170,7 +219,17 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
             is_file: false,
         },
         BindMountSpec {
-            source: cmdline.state_dir.join("home"),
+            source: persist_current.join("var/lib/systemd/home"),
+            target: opts.sysroot.join("var/lib/systemd/home"),
+            is_file: false,
+        },
+        BindMountSpec {
+            source: persist_current.join("var/lib/bluetooth"),
+            target: opts.sysroot.join("var/lib/bluetooth"),
+            is_file: false,
+        },
+        BindMountSpec {
+            source: state_dir.join("home"),
             target: opts.sysroot.join("home"),
             is_file: false,
         },
@@ -180,7 +239,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         generation: cmdline.generation,
         root_cid: cmdline.root_cid_hex(),
         authorization,
-        state_dir: cmdline.state_dir,
+        state_dir,
         os_erofs_path,
         cas_mount_dir,
         cas_blobs_dir,
@@ -189,6 +248,8 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         sysroot_nix_store,
         overlay_options,
         bind_mounts,
+        upstreams: opts.upstreams.clone(),
+        restored_persist_from,
     })
 }
 
@@ -208,7 +269,11 @@ fn load_candidate_release(
     Ok(None)
 }
 
-fn prepare_os_erofs(cmdline: &BootCmdline, dest_erofs: &Path) -> Result<(), BootError> {
+fn prepare_os_erofs(
+    cmdline: &BootCmdline,
+    dest_erofs: &Path,
+    dry_run: bool,
+) -> Result<(), BootError> {
     let cid_hex = cmdline.root_cid_hex();
     let candidates = [
         cmdline
@@ -221,18 +286,35 @@ fn prepare_os_erofs(cmdline: &BootCmdline, dest_erofs: &Path) -> Result<(), Boot
     for cand in candidates {
         if cand.exists() {
             let bytes = fs::read(&cand).map_err(|e| BootError::io(&cand, e))?;
+            validate_erofs_superblock(&bytes)?;
+            let actual_cid = *blake3::hash(&bytes).as_bytes();
+            if actual_cid != cmdline.root_cid {
+                return Err(BootError::IntegrityMismatch { cid: cid_hex });
+            }
             return atomic_write_bytes(dest_erofs, &bytes);
         }
     }
 
-    if !dest_erofs.exists() {
-        // Minimal valid EROFS superblock (magic 0xE0F5E1E2 at offset 1024, 4 KiB block size).
-        let mut img = vec![0u8; 4096];
-        img[1024..1028].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
-        img[1028 + 8] = 12; // blkszbits = 12 (4096 bytes)
-        atomic_write_bytes(dest_erofs, &img)?;
+    if dry_run {
+        if !dest_erofs.exists() {
+            // Dry-run inspection placeholder when no EROFS image is pre-staged.
+            let mut img = vec![0u8; 4096];
+            img[1024..1028].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+            img[1028 + 8] = 12; // blkszbits = 12 (4096 bytes)
+            atomic_write_bytes(dest_erofs, &img)?;
+        }
+        return Ok(());
     }
-    Ok(())
+
+    Err(BootError::Io {
+        path: cmdline
+            .state_dir
+            .join(format!("cache/uxp/images/{cid_hex}.erofs")),
+        source: std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("missing verified EROFS metadata image for root CID {cid_hex}"),
+        ),
+    })
 }
 
 /// Build the `Command` used to spawn `@uxp-casd` with `argv[0] = "@uxp-casd"` so systemd
@@ -248,6 +330,9 @@ pub fn build_casd_command(exe: &Path, plan: &MountPlan) -> Command {
         .arg(&plan.cas_mount_dir)
         .arg("--cid")
         .arg(&plan.root_cid);
+    for upstream in &plan.upstreams {
+        cmd.arg("--upstream").arg(upstream);
+    }
     cmd
 }
 
@@ -278,6 +363,7 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
     let mut blobs_dir = PathBuf::from("/mnt/state/cache/uxp/blobs");
     let mut mount_dir = PathBuf::from("/run/uxp/cas");
     let mut root_cid: Option<String> = None;
+    let mut upstreams: Vec<String> = Vec::new();
     let mut check_only = false;
 
     let mut i = 1;
@@ -301,6 +387,16 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
                 root_cid = Some(
                     args.get(i)
                         .ok_or_else(|| BootError::Cmdline("--cid requires a 64-hex digest".into()))?
+                        .clone(),
+                );
+            }
+            "--upstream" => {
+                i += 1;
+                upstreams.push(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            BootError::Cmdline("--upstream requires a URL or path".into())
+                        })?
                         .clone(),
                 );
             }
@@ -332,11 +428,13 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
 
     #[cfg(target_os = "linux")]
     {
-        linux_exec::serve_fuse(&store, &mount_dir)
+        let resolver = CasResolver::new(store, upstreams);
+        crate::cas_fuse::linux_fuse::serve_cas_fuse(resolver, &mount_dir)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = upstreams;
         Err(BootError::Command(
             "CAS FUSE service requires Linux /dev/fuse (use --check-only for offline verification)"
                 .into(),
@@ -348,19 +446,46 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
 mod linux_exec {
     use super::*;
     use std::ffi::CString;
-    use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
 
     pub fn execute_mounts(plan: &MountPlan) -> Result<(), BootError> {
+        // In systemd-initrd, `fileSystems."/mnt/state".neededForBoot = true` mounts XFS at
+        // `/sysroot/mnt/state`. Ensure `/mnt/state` in initrd resolves to the same directory so
+        // `@uxp-casd`'s `/mnt/state/cache/uxp/blobs` path remains valid across `switch-root`.
+        let sysroot_state = plan.sysroot.join("mnt/state");
+        if !Path::new("/mnt/state").exists() && sysroot_state.exists() {
+            let _ = fs::create_dir_all("/mnt");
+            let _ = std::os::unix::fs::symlink(&sysroot_state, "/mnt/state");
+        }
+
         let exe = std::env::current_exe().map_err(|e| BootError::io("self", e))?;
         let mut cmd = build_casd_command(&exe, plan);
-        let _child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| BootError::Command(format!("failed to spawn {}: {e}", plan.casd_arg0)))?;
 
-        // Give @uxp-casd a brief moment to attach /run/uxp/cas before stacking OverlayFS.
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Wait deterministically up to 5s for @uxp-casd to mount /run/uxp/cas before stacking OverlayFS.
+        let mut mounted = false;
+        for _ in 0..500 {
+            if is_mountpoint(&plan.cas_mount_dir) {
+                mounted = true;
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(BootError::Command(format!(
+                    "{} exited prematurely with status {status}",
+                    plan.casd_arg0
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !mounted {
+            return Err(BootError::Command(format!(
+                "timed out waiting for {} to mount {}",
+                plan.casd_arg0,
+                plan.cas_mount_dir.display()
+            )));
+        }
 
         fs::create_dir_all(&plan.sysroot).map_err(|e| BootError::io(&plan.sysroot, e))?;
         if !is_mountpoint(&plan.sysroot) {
@@ -465,63 +590,6 @@ mod linux_exec {
         }
         Ok(())
     }
-
-    pub fn serve_fuse(store: &CasStore, mount_dir: &Path) -> Result<(), BootError> {
-        let mut fuse_dev = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/fuse")
-            .map_err(|e| BootError::io("/dev/fuse", e))?;
-
-        let opts = format!(
-            "fd={},rootmode=40000,user_id=0,group_id=0,allow_other,default_permissions",
-            fuse_dev.as_raw_fd()
-        );
-        sys_mount("uxp-casd", mount_dir, "fuse.uxp-casd", libc::MS_RDONLY, Some(&opts))?;
-
-        // Basic FUSE 7.x INIT loop so the mount responds cleanly while verifying reads.
-        const FUSE_INIT: u32 = 26;
-        const FUSE_DESTROY: u32 = 38;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = match fuse_dev.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(e) => return Err(BootError::io("/dev/fuse", e)),
-            };
-            if n < 40 {
-                continue;
-            }
-            let opcode = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
-            let unique = u64::from_ne_bytes(buf[8..16].try_into().unwrap());
-            if opcode == FUSE_INIT && n >= 56 {
-                let mut reply = [0u8; 80];
-                reply[0..4].copy_from_slice(&(reply.len() as u32).to_ne_bytes());
-                reply[4..8].copy_from_slice(&0i32.to_ne_bytes());
-                reply[8..16].copy_from_slice(&unique.to_ne_bytes());
-                reply[16..20].copy_from_slice(&7u32.to_ne_bytes()); // major
-                reply[20..24].copy_from_slice(&31u32.to_ne_bytes()); // minor
-                reply[24..28].copy_from_slice(&(128u32 * 1024).to_ne_bytes()); // max_readahead
-                reply[36..40].copy_from_slice(&(64u32 * 1024).to_ne_bytes()); // max_write
-                let _ = fuse_dev.write_all(&reply);
-            } else if opcode == FUSE_DESTROY {
-                let mut reply = [0u8; 16];
-                reply[0..4].copy_from_slice(&16u32.to_ne_bytes());
-                reply[8..16].copy_from_slice(&unique.to_ne_bytes());
-                let _ = fuse_dev.write_all(&reply);
-                break;
-            } else {
-                let _ = store;
-                let mut reply = [0u8; 16];
-                reply[0..4].copy_from_slice(&16u32.to_ne_bytes());
-                reply[4..8].copy_from_slice(&(-libc::ENOSYS).to_ne_bytes());
-                reply[8..16].copy_from_slice(&unique.to_ne_bytes());
-                let _ = fuse_dev.write_all(&reply);
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -619,6 +687,7 @@ mod tests {
             run_dir: run_dir.clone(),
             release_path: None,
             trusted_keys: vec![],
+            upstreams: vec![],
             dry_run: true,
             now: 3000,
         })

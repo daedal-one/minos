@@ -68,7 +68,11 @@ pub fn stage_update(opts: &StageUpdateOptions) -> Result<StageUpdateResult, Boot
         _ => None,
     };
 
-    let uki_dest_path = stage_uki_atomically(&opts.esp_dir, new_gen, &opts.uki_bytes)?;
+    // Only AFTER verifying the publisher's ML-DSA-65 signature and canonical UKI BLAKE3 digest,
+    // PE-sign the UKI locally with this machine's hardware-local Secure Boot `db.key` (if present).
+    let signed_uki_bytes =
+        crate::secure_boot::sign_efi_with_device_key_if_available(&opts.state_dir, &opts.uki_bytes)?;
+    let uki_dest_path = stage_uki_atomically(&opts.esp_dir, new_gen, &signed_uki_bytes)?;
 
     Ok(StageUpdateResult {
         staged_generation: new_gen,

@@ -145,8 +145,42 @@
           inherit system;
           modules = [ (import ./nixos/profiles/bare-metal.nix { inherit self; }) ];
         };
+
+      mkReleaseArtifacts =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        import ./nixos/lib/release-builder.nix {
+          inherit pkgs;
+          lib = nixpkgs.lib;
+          bareMetalConfig = (mkBareMetal system).config;
+          uxpBoot = self.packages.${system}.uxp-boot;
+          generation = 1;
+        };
+
+      mkInstallerSystem =
+        {
+          system,
+          repoPath ? null,
+        }:
+        nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [
+            (import ./nixos/profiles/installer.nix {
+              inherit self;
+              releaseArtifacts = mkReleaseArtifacts system;
+              customRepo = repoPath;
+            })
+          ];
+        };
     in
     {
+      lib = {
+        mkSignedInstallerIso = mkInstallerSystem;
+        inherit mkReleaseArtifacts;
+      };
+
       nixosModules = {
         default = import ./nixos/modules { inherit self craftInputs; };
         minos = self.nixosModules.default;
@@ -160,6 +194,7 @@
         minos-hvf-aarch64 = mkDesktopHvf "aarch64-linux";
         minos-bare-metal-aarch64 = mkBareMetal "aarch64-linux";
         minos-bare-metal-x86_64 = mkBareMetal "x86_64-linux";
+        minos-installer-x86_64 = mkInstallerSystem { system = "x86_64-linux"; };
       };
 
       packages = forAllSystems (pkgs:
@@ -169,6 +204,8 @@
           boot = (mkDistdBoot system).config;
           desktop = (mkDesktopVm system).config;
           hvf = (mkDesktopHvf system).config;
+          release = mkReleaseArtifacts system;
+          installer = (mkInstallerSystem { inherit system; }).config;
           hvfClosure = pkgs.closureInfo { rootPaths = [ hvf.system.build.toplevel ]; };
           # Pack /nix/store paths directly into a read-only squashfs image (zero cp -a, ~20s build!)
           hvfDisk = pkgs.runCommand "minos-hvf-store-squashfs" {
@@ -185,8 +222,13 @@
           '';
         in
         {
-          inherit (uxpPkgs) uxp-agent uxp-fsd;
+          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway;
           uxp-boot = mkCrate pkgs "uxp-boot";
+          bare-metal-erofs = release.erofsBundle;
+          bare-metal-uki = release.uki;
+          bare-metal-rescue-uki = release.rescueUki;
+          bare-metal-repo = release.bootstrapRepo;
+          installer-iso = installer.system.build.isoImage;
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
           uxp-clipd = mkCrate pkgs "uxp-clipd";
           # ArtCraft apps built from the storytold revisions pinned in flake.lock (the HVF

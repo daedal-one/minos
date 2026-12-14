@@ -56,4 +56,26 @@
       rm -rf target ../uxp-core/target
     '';
   };
+
+  uxp-guest-gateway = pkgs.rustPlatform.buildRustPackage {
+    pname = "uxp-guest-gateway";
+    version = "0.1.0";
+    src = uxp;
+    sourceRoot = "${uxp.name or "source"}/uxp-guest-gateway";
+    cargoLock = {
+      lockFile = "${uxp}/uxp-guest-gateway/Cargo.lock";
+      allowBuiltinFetchGit = true;
+    };
+    nativeBuildInputs = with pkgs; [
+      cmake
+      pkg-config
+      perl
+    ];
+    postPatch = ''
+      rm -rf target ../uxp-core/target
+    '';
+    preBuild = ''
+      unset AWS_LC_SYS_USE_SYSTEM
+    '';
+  };
 }

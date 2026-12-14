@@ -1,18 +1,96 @@
 # MinOS bare-metal NixOS module:
-# - Two-partition GPT layout via systemd-repart (1 GiB FAT32 ESP + LUKS2 XFS reflink=1 state)
+# - Two-partition GPT layout (1 GiB FAT32 ESP + LUKS2 XFS reflink=1 state)
 # - Verified initrd store mounting via uxp-boot + @uxp-casd (OverlayFS over EROFS::FUSE)
-# - TPM2 PCR 7+11 auto-unlock with recovery passphrase fallback
+# - Aeon-style seamless first-boot TPM2 PCR 7 sealing across USB -> NVMe Secure Boot transitions
 # - systemd-boot with editor disabled, boot counting, and minos-bless-boot
-# - systemd-homed per-user LUKS2 encrypted home profiles (luksSuspend on sleep)
+# - systemd-homed per-user LUKS2 encrypted home profiles + graphical COSMIC first-boot account setup
+{ self }:
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.bareMetal;
+  system = pkgs.stdenv.hostPlatform.system;
   bootBin =
     if cfg.bootPackage != null then
       "${cfg.bootPackage}/bin/uxp-boot"
     else
-      "/run/current-system/sw/bin/uxp-boot";
-  pubkeyArgs = lib.concatMapStringsSep " " (p: "--pubkey ${lib.escapeShellArg (toString p)}") cfg.publisherPublicKeys;
+      "${self.packages.${system}.uxp-boot}/bin/uxp-boot";
+  pubkeyArgs = lib.concatMapStringsSep " " (
+    p: "--pubkey ${lib.escapeShellArg (toString p)}"
+  ) cfg.publisherPublicKeys;
+
+  minosLauncherPkg = self.packages.${system}.minos-launcher;
+
+  minosFirstbootGui = pkgs.writeShellScriptBin "minos-firstboot-gui" ''
+    export XDG_SESSION_TYPE=wayland
+    export XCURSOR_THEME="''${XCURSOR_THEME:-Pop}"
+    export MINOS_FIRST_BOOT=1
+    exec ${minosLauncherPkg}/bin/minos-launcher --first-boot
+  '';
+
+  minosFirstbootSession = pkgs.writeShellScript "minos-firstboot-session" ''
+    export XDG_SESSION_TYPE=wayland
+    export XCURSOR_THEME="''${XCURSOR_THEME:-Pop}"
+    export PATH="${
+      lib.makeBinPath [
+        pkgs.cosmic-comp
+        minosFirstbootGui
+        minosLauncherPkg
+        pkgs.networkmanager
+        pkgs.coreutils
+      ]
+    }:$PATH"
+    exec ${pkgs.dbus}/bin/dbus-run-session ${pkgs.cosmic-comp}/bin/cosmic-comp ${minosFirstbootGui}/bin/minos-firstboot-gui
+  '';
+
+  resealTpm2Bin = pkgs.writeShellScriptBin "minos-reseal-tpm2" ''
+    set -euo pipefail
+    if [ "$(id -u)" -ne 0 ]; then
+      echo "Run as root: sudo minos-reseal-tpm2" >&2
+      exit 1
+    fi
+    STATE_DEV="/dev/disk/by-partlabel/MINOS-STATE"
+    VAULT="/mnt/state/persist/current/var/lib/uxp/hardware-vault.json"
+    if [ -r "$VAULT" ] && [ "$(${pkgs.jq}/bin/jq -r '.luks_recovery_key // empty' "$VAULT")" != "" ]; then
+      TMP_KEY="$(mktemp /run/minos-reseal-XXXXXX)"
+      chmod 0600 "$TMP_KEY"
+      trap 'rm -f "$TMP_KEY"' EXIT
+      ${pkgs.jq}/bin/jq -j '.luks_recovery_key' "$VAULT" > "$TMP_KEY"
+      ${pkgs.systemd}/bin/systemd-cryptenroll \
+        --unlock-key-file="$TMP_KEY" \
+        --wipe-slot=tpm2 \
+        --tpm2-device=auto \
+        --tpm2-pcrs=7 \
+        "$STATE_DEV"
+    else
+      ${pkgs.systemd}/bin/systemd-cryptenroll \
+        --wipe-slot=tpm2 \
+        --tpm2-device=auto \
+        --tpm2-pcrs=7 \
+        "$STATE_DEV"
+    fi
+    echo "TPM 2.0 PCR 7 policy re-sealed to current UEFI Secure Boot state."
+  '';
+
+  tomlFormat = pkgs.formats.toml { };
+  normalGreetdToml = tomlFormat.generate "greetd-normal.toml" config.services.greetd.settings;
+  firstbootGreetdToml = tomlFormat.generate "greetd-firstboot.toml" (
+    config.services.greetd.settings
+    // {
+      initial_session = {
+        user = "minos-setup";
+        command = "${minosFirstbootSession}";
+      };
+    }
+  );
+  selectGreetdConfig = pkgs.writeShellScript "minos-select-greetd-config" ''
+    set -euo pipefail
+    if [ ! -e /mnt/state/persist/current/var/lib/minos/setup-complete ] && \
+       ! ls /var/lib/systemd/home/*.identity >/dev/null 2>&1; then
+      ln -sfn ${firstbootGreetdToml} /run/minos-greetd.toml
+    else
+      ln -sfn ${normalGreetdToml} /run/minos-greetd.toml
+    fi
+  '';
 in
 {
   options.minos.bareMetal = {
@@ -21,19 +99,25 @@ in
     diskDevice = lib.mkOption {
       type = lib.types.str;
       default = "/dev/nvme0n1";
-      description = "Target block device provisioned by systemd-repart for the ESP and main state partitions.";
+      description = "Target block device provisioned by systemd-repart when autoRepart is enabled.";
+    };
+
+    autoRepart = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Automatically partition diskDevice in initrd via systemd-repart (leave false when installing via minos-tik USB).";
     };
 
     publisherPublicKeys = lib.mkOption {
       type = lib.types.listOf lib.types.path;
       default = [ ];
-      description = "List of trusted OS release publisher public key files for update verification.";
+      description = "List of trusted ML-DSA-65 OS Release Publisher public key files (distinct from UXP Fabric Admin keys).";
     };
 
     tpm2AutoUnlock = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Auto-unlock the main encrypted state partition at boot via TPM2 PCR 7+11 policy.";
+      description = "Auto-unlock the main encrypted state partition at boot via TPM2 PCR 7 Secure Boot policy.";
     };
 
     enableRescueUki = lib.mkOption {
@@ -45,7 +129,7 @@ in
     bootPackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      description = "Package providing bin/uxp-boot for initrd store mounting and stage-2 boot blessing.";
+      description = "Package providing bin/uxp-boot for initrd store mounting, boot blessing, and first-boot setup.";
     };
   };
 
@@ -57,8 +141,26 @@ in
       }
     ];
 
-    # Kernel & initrd modules required for EROFS + OverlayFS(::FUSE) + LUKS2/XFS + zram + TPM2.
+    # Kernel & initrd modules required for NVMe/USB/HID keyboards, FAT32 ESP, EROFS + loop + OverlayFS(::FUSE), LUKS2/XFS, zram, and TPM2.
     boot.initrd.availableKernelModules = [
+      "nvme"
+      "vmd"
+      "ahci"
+      "xhci_pci"
+      "ehci_pci"
+      "thunderbolt"
+      "usb_storage"
+      "sd_mod"
+      "usbhid"
+      "hid_generic"
+      "hid_multitouch"
+      "i2c_hid_acpi"
+      "atkbd"
+      "i8042"
+      "vfat"
+      "nls_cp437"
+      "nls_iso8859_1"
+      "loop"
       "erofs"
       "overlay"
       "fuse"
@@ -69,6 +171,10 @@ in
       "tpm_crb"
     ];
     boot.initrd.kernelModules = [
+      "vfat"
+      "nls_cp437"
+      "nls_iso8859_1"
+      "loop"
       "erofs"
       "overlay"
       "fuse"
@@ -78,6 +184,7 @@ in
       "tpm_crb"
     ];
     boot.kernelModules = [
+      "loop"
       "erofs"
       "overlay"
       "fuse"
@@ -97,8 +204,7 @@ in
     # Swap lives in compressed RAM (zram); no swap partition on disk.
     zramSwap.enable = true;
 
-    # systemd-based initrd with TPM2 and LUKS2 crypttab policy.
-    boot.initrd.systemd.enable = true;
+    # systemd-initrd TPM2 + LUKS2 crypttab policy (`tpm2-device=auto` reads the PCR 7 mask from the LUKS2 token).
     boot.initrd.systemd.tpm2.enable = cfg.tpm2AutoUnlock;
 
     boot.initrd.luks.devices."state" = {
@@ -106,16 +212,66 @@ in
       allowDiscards = true;
       crypttabExtraOpts = lib.optionals cfg.tpm2AutoUnlock [
         "tpm2-device=auto"
-        "tpm2-pcrs=7+11"
       ];
     };
 
-    # Declarative two-partition GPT layout (1 GiB FAT32 ESP + LUKS2-encrypted XFS state).
-    boot.initrd.systemd.repart = {
+    # Skip standard cryptsetup prompt on Boot #1 if `minos-firstboot-luks` already unlocked `/dev/mapper/state`
+    # via the one-time USB->NVMe Secure Boot transition keyfile.
+    boot.initrd.systemd.services."systemd-cryptsetup@state".unitConfig.ConditionPathExists = "!/dev/mapper/state";
+
+    boot.initrd.systemd.services.minos-firstboot-luks = {
+      description = "Seamless Boot #1 LUKS2 transition unlock before first-boot TPM 2.0 PCR 7 sealing";
+      wantedBy = [ "cryptsetup.target" ];
+      before = [
+        "systemd-cryptsetup@state.service"
+        "cryptsetup.target"
+      ];
+      after = [
+        "dev-disk-by\\x2dpartlabel-MINOS\\x2dESP.device"
+        "dev-disk-by\\x2dpartlabel-MINOS\\x2dSTATE.device"
+      ];
+      wants = [
+        "dev-disk-by\\x2dpartlabel-MINOS\\x2dESP.device"
+        "dev-disk-by\\x2dpartlabel-MINOS\\x2dSTATE.device"
+      ];
+      unitConfig = {
+        DefaultDependencies = false;
+        ConditionPathExists = "!/dev/mapper/state";
+      };
+      path = [
+        pkgs.util-linux
+        pkgs.coreutils
+        pkgs.cryptsetup
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        if grep -qw "minos.rescue=1" /proc/cmdline 2>/dev/null; then
+          exit 0
+        fi
+        if [ ! -b /dev/disk/by-partlabel/MINOS-ESP ] || [ ! -b /dev/disk/by-partlabel/MINOS-STATE ]; then
+          exit 0
+        fi
+        mkdir -p /run/minos-esp
+        if mount -t vfat -o ro /dev/disk/by-partlabel/MINOS-ESP /run/minos-esp 2>/dev/null; then
+          if [ -r /run/minos-esp/EFI/Linux/.firstboot-tpm2.key ]; then
+            cryptsetup open --allow-discards \
+              --key-file /run/minos-esp/EFI/Linux/.firstboot-tpm2.key \
+              /dev/disk/by-partlabel/MINOS-STATE state || true
+          fi
+          umount /run/minos-esp 2>/dev/null || true
+        fi
+      '';
+    };
+
+    # Optional unattended first-boot partitioning (disabled by default; minos-tik formats explicitly).
+    boot.initrd.systemd.repart = lib.mkIf cfg.autoRepart {
       enable = true;
       device = cfg.diskDevice;
     };
-    systemd.repart = {
+    systemd.repart = lib.mkIf cfg.autoRepart {
       enable = true;
       partitions = {
         "10-esp.conf" = {
@@ -130,7 +286,6 @@ in
           Format = "xfs";
           Label = "MINOS-STATE";
           Encrypt = if cfg.tpm2AutoUnlock then "tpm2" else "key-file";
-          # Modern mkfs.xfs enables reflink=1 by default for instant /persist checkpoints.
           MakeDirectories = "/persist /persist/current /cache /cache/uxp /cache/uxp/db /cache/uxp/blobs /home";
         };
       };
@@ -154,17 +309,30 @@ in
       ];
     };
 
-    # Mount ephemeral root, @uxp-casd FUSE layer, OverlayFS /sysroot/nix/store, and /persist bind mounts.
+    # Mount @uxp-casd FUSE layer, OverlayFS /sysroot/nix/store, and /persist bind mounts
+    # right after systemd-fstab-generator mounts tmpfs `/sysroot` and XFS `/sysroot/mnt/state`.
     boot.initrd.systemd.services.uxp-boot = {
-      description = "Verify MinOS generation, start @uxp-casd, and mount /sysroot";
-      wantedBy = [ "initrd-root-fs.target" ];
-      before = [ "initrd-root-fs.target" ];
-      after = [
-        "mnt-state.mount"
-        "systemd-cryptsetup@state.service"
+      description = "Verify MinOS generation, start @uxp-casd, and mount /sysroot/nix/store";
+      wantedBy = [ "initrd-fs.target" ];
+      before = [
+        "initrd-fs.target"
+        "initrd-parse-etc.service"
       ];
-      requires = [ "mnt-state.mount" ];
+      after = [
+        "sysroot.mount"
+        "sysroot-mnt-state.mount"
+        "systemd-cryptsetup@state.service"
+        "minos-firstboot-luks.service"
+      ];
+      requires = [
+        "sysroot.mount"
+        "sysroot-mnt-state.mount"
+      ];
       unitConfig.DefaultDependencies = false;
+      path = [
+        pkgs.util-linux
+        pkgs.coreutils
+      ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -188,6 +356,56 @@ in
       editor = false;
     };
     boot.loader.efi.canTouchEfiVariables = true;
+
+    # On Boot #1 (before greetd or user onboarding begins), bind TPM 2.0 PCR 7 to the live
+    # post-reboot UEFI Secure Boot state and destroy the temporary transition keyslot + file.
+    systemd.services.minos-tpm2-firstboot-seal = {
+      description = "Seal LUKS2 state volume to live UEFI Secure Boot TPM 2.0 PCR 7 and shred transition key";
+      wantedBy = [ "multi-user.target" ];
+      before = [
+        "greetd.service"
+        "display-manager.service"
+        "minos-setupd.service"
+      ];
+      after = [
+        "boot.mount"
+        "mnt-state.mount"
+      ];
+      requires = [
+        "boot.mount"
+        "mnt-state.mount"
+      ];
+      unitConfig.ConditionPathExists = "/boot/EFI/Linux/.firstboot-tpm2.key";
+      path = [
+        pkgs.systemd
+        pkgs.cryptsetup
+        pkgs.coreutils
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        FB_KEY="/boot/EFI/Linux/.firstboot-tpm2.key"
+        STATE_DEV="/dev/disk/by-partlabel/MINOS-STATE"
+        VAULT="/mnt/state/persist/current/var/lib/uxp/hardware-vault.json"
+
+        if [ -e /dev/tpmrm0 ] || [ -e /dev/tpm0 ]; then
+          systemd-cryptenroll \
+            --unlock-key-file="$FB_KEY" \
+            --wipe-slot=tpm2 \
+            --tpm2-device=auto \
+            --tpm2-pcrs=7 \
+            "$STATE_DEV" || echo "Warning: TPM2 PCR 7 enrollment failed; use LUKS2 Recovery Key."
+        fi
+
+        if [ -r "$VAULT" ]; then
+          cryptsetup luksRemoveKey --batch-mode "$STATE_DEV" "$FB_KEY" || true
+          shred -u "$FB_KEY" 2>/dev/null || rm -f "$FB_KEY"
+        fi
+        sync
+      '';
+    };
 
     # Mark booted generation permanent once boot-complete.target succeeds, and prune N-2.
     systemd.services.minos-bless-boot = {
@@ -219,16 +437,87 @@ in
       DefaultFileSystemType=ext4
     '';
 
-    # Recovery tooling (rescue UKI stays excluded from TPM2 PCR 11 auto-unlock and requires passphrase).
+    # Ephemeral system account hosting the Wayland graphical first-boot onboarding session.
+    users.groups.minos-setup = { };
+    users.users.minos-setup = {
+      isSystemUser = true;
+      group = "minos-setup";
+      home = "/run/minos-setup/home";
+      createHome = true;
+      extraGroups = [
+        "video"
+        "audio"
+        "input"
+        "networkmanager"
+      ];
+    };
+
+    systemd.tmpfiles.rules = [
+      "d /run/minos-setup 0750 root minos-setup -"
+      "d /run/minos-setup/home 0700 minos-setup minos-setup -"
+    ];
+
+    # One-time privileged systemd-homed user provisioning daemon gated on `!setup-complete`.
+    systemd.services.minos-setupd = {
+      description = "MinOS First-Boot Graphical Account Provisioning Socket Daemon";
+      wantedBy = [ "multi-user.target" ];
+      before = [
+        "greetd.service"
+        "display-manager.service"
+      ];
+      after = [
+        "systemd-homed.service"
+        "mnt-state.mount"
+        "systemd-tmpfiles-setup.service"
+      ];
+      requires = [
+        "systemd-homed.service"
+        "mnt-state.mount"
+      ];
+      unitConfig.ConditionPathExists = "!/mnt/state/persist/current/var/lib/minos/setup-complete";
+      path = [
+        pkgs.systemd
+        pkgs.coreutils
+      ];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${bootBin} firstboot-setupd --socket /run/minos-setup/setup.sock --state /mnt/state";
+      };
+    };
+
+    # On Boot #1 (when no homed user exists yet), greetd runs `[initial_session]` launching
+    # `cosmic-comp` + `minos-launcher --first-boot`, then automatically drops to `cosmic-greeter`.
+    systemd.services.greetd = lib.mkIf config.services.greetd.enable {
+      after = [
+        "minos-tpm2-firstboot-seal.service"
+        "minos-setupd.service"
+        "systemd-homed.service"
+      ];
+      serviceConfig = {
+        ExecStartPre = [ "+${selectGreetdConfig}" ];
+        ExecStart = lib.mkForce "${config.services.greetd.package}/bin/greetd --config /run/minos-greetd.toml";
+      };
+    };
+
+    # Recovery & TPM2 reseal tooling.
     environment.systemPackages =
-      lib.optional (cfg.bootPackage != null) cfg.bootPackage
+      [
+        resealTpm2Bin
+        minosFirstbootGui
+      ]
+      ++ lib.optional (cfg.bootPackage != null) cfg.bootPackage
       ++ lib.optionals cfg.enableRescueUki [
         pkgs.xfsprogs
         pkgs.cryptsetup
       ];
 
     boot.initrd.systemd.initrdBin =
-      lib.optional (cfg.bootPackage != null) cfg.bootPackage
+      [
+        pkgs.util-linux
+        pkgs.coreutils
+        pkgs.cryptsetup
+      ]
+      ++ lib.optional (cfg.bootPackage != null) cfg.bootPackage
       ++ lib.optionals cfg.enableRescueUki [
         pkgs.xfsprogs
         pkgs.cryptsetup
