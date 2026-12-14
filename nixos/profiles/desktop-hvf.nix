@@ -95,11 +95,6 @@ in
   # (harmless no-op when booted locally on Apple Silicon HVF without a SPICE channel).
   services.spice-vdagentd.enable = true;
 
-  # Live /uxp is mounted by uxp-fsd at login.
-  systemd.tmpfiles.rules = [
-    "d /uxp 0755 minos users -"
-  ];
-
   environment.systemPackages = with pkgs; [
     self.packages.${system}.uxp-mcp-bridge
     self.packages.${system}.minos-launcher

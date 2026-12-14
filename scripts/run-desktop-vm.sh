@@ -20,12 +20,23 @@ if [ "${MINOS_SKIP_BUILD:-0}" != "1" ]; then
     COPYFILE_DISABLE=1 tar -C "$minos_repo" --no-xattrs --exclude=./target --exclude=./.git --exclude=./.vm -cf - . \
         | docker --context "$context" exec -i "$container" tar -C /tmp/minos-build -xf -
 
+    uxp_override=""
+    if [ -d "$minos_repo/../UXP" ]; then
+        echo "Syncing UXP sources to $container..."
+        docker --context "$context" exec "$container" sh -c 'rm -rf /tmp/UXP && mkdir -p /tmp/UXP'
+        COPYFILE_DISABLE=1 tar -C "$minos_repo/../UXP" --no-xattrs \
+            --exclude=target --exclude=.build --exclude=build --exclude=.git \
+            --exclude='*.pdf' --exclude=uxp_spec.txt -cf - . \
+            | docker --context "$context" exec -i "$container" tar -C /tmp/UXP -xf -
+        uxp_override="--override-input uxp path:/tmp/UXP --no-write-lock-file"
+    fi
+
     echo "Building MinOS graphical COSMIC HVF artifacts (.#desktop-hvf-artifacts)..."
-    docker --context "$context" exec "$container" sh -c '
+    docker --context "$context" exec "$container" sh -c "
         set -eu
         cd /tmp/minos-build
-        nix --extra-experimental-features "nix-command flakes" build --impure path:/tmp/minos-build#desktop-hvf-artifacts --out-link /tmp/minos-desktop-hvf
-    '
+        nix --extra-experimental-features \"nix-command flakes\" build --impure $uxp_override path:/tmp/minos-build#desktop-hvf-artifacts --out-link /tmp/minos-desktop-hvf
+    "
 
     echo "Exporting kernel, initrd, disk.img, and cmdline to $vm_dir..."
     for f in kernel initrd cmdline disk.img; do
@@ -78,7 +89,7 @@ qemu-system-aarch64 \
     -initrd "$vm_dir/initrd" \
     -append "$cmdline" \
     -drive "file=$vm_dir/disk.img,if=virtio,format=raw,readonly=on" \
-    -netdev "user,id=net0,hostfwd=udp:127.0.0.1:${MINOS_UXP_HOST_PORT:-7444}-:7443" \
+    -netdev "user,id=net0,hostfwd=udp:127.0.0.1:${MINOS_UXP_HOST_PORT:-7444}-:7443,hostfwd=udp:127.0.0.1:${MINOS_UXP_PAIR_HOST_PORT:-7445}-:7445" \
     -device virtio-net-pci,netdev=net0 \
     -device "virtio-gpu-pci,xres=${xres},yres=${yres}" \
     -device qemu-xhci \

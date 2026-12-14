@@ -4,8 +4,8 @@ use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uxp_mcp_bridge::control::{
-    SOCKET_IO_TIMEOUT, bind_secure_unix_listener, ensure_secure_runtime_dir, non_empty_env,
-    spawn_control_server,
+    SOCKET_IO_TIMEOUT, bind_secure_unix_listener, default_control_socket_path,
+    ensure_secure_runtime_dir, non_empty_env, spawn_control_server,
 };
 use uxp_mcp_bridge::mcp::McpServer;
 use uxp_mcp_bridge::policy::{CapabilityLease, PolicyEngine, ToolDomain, unix_now};
@@ -83,13 +83,9 @@ fn main() -> io::Result<()> {
         Some(path)
     } else if env::var("MINOS_NO_CONTROL_SOCK").as_deref() == Ok("1") {
         None
-    } else if let Some(path) =
-        non_empty_env("MINOS_MCP_CONTROL_SOCKET").or_else(|| non_empty_env("MINOS_CONTROL_SOCK"))
-    {
-        Some(PathBuf::from(path))
     } else {
-        match ensure_secure_runtime_dir() {
-            Ok(dir) => Some(dir.join("uxp-mcp-bridge.sock")),
+        match default_control_socket_path() {
+            Ok(path) => Some(path),
             Err(e) if daemon_mode => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %e, "no secure runtime directory for control socket");

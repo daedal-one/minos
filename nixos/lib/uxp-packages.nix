@@ -1,10 +1,25 @@
 { pkgs, uxp }:
+let
+  cleanUxpSrc = pkgs.lib.cleanSourceWith {
+    src = uxp;
+    filter = name: _type:
+      let
+        base = baseNameOf (toString name);
+      in
+      !(base == "target"
+        || base == ".build"
+        || base == "build"
+        || base == ".git"
+        || pkgs.lib.hasSuffix ".pdf" base
+        || base == "uxp_spec.txt");
+  };
+in
 {
   uxp-agent = pkgs.rustPlatform.buildRustPackage {
     pname = "uxp-agent";
     version = "0.1.0";
-    src = uxp;
-    sourceRoot = "${uxp.name or "source"}/uxp-fabric-node";
+    src = cleanUxpSrc;
+    sourceRoot = "${cleanUxpSrc.name or "source"}/uxp-fabric-node";
     cargoLock = {
       lockFile = "${uxp}/uxp-fabric-node/Cargo.lock";
       allowBuiltinFetchGit = true;
@@ -34,8 +49,8 @@
   uxp-fsd = pkgs.rustPlatform.buildRustPackage {
     pname = "uxp-fsd";
     version = "0.1.0";
-    src = uxp;
-    sourceRoot = "${uxp.name or "source"}/uxp-desktop";
+    src = cleanUxpSrc;
+    sourceRoot = "${cleanUxpSrc.name or "source"}/uxp-desktop";
     cargoLock = {
       lockFile = "${uxp}/uxp-desktop/Cargo.lock";
       allowBuiltinFetchGit = true;
@@ -51,6 +66,8 @@
     cargoTestFlags = [
       "-p"
       "uxp-desktop-fsd"
+      "--features"
+      "fuse"
     ];
     postPatch = ''
       rm -rf target ../uxp-core/target
@@ -60,8 +77,8 @@
   uxp-guest-gateway = pkgs.rustPlatform.buildRustPackage {
     pname = "uxp-guest-gateway";
     version = "0.1.0";
-    src = uxp;
-    sourceRoot = "${uxp.name or "source"}/uxp-guest-gateway";
+    src = cleanUxpSrc;
+    sourceRoot = "${cleanUxpSrc.name or "source"}/uxp-guest-gateway";
     cargoLock = {
       lockFile = "${uxp}/uxp-guest-gateway/Cargo.lock";
       allowBuiltinFetchGit = true;

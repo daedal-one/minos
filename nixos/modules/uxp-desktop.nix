@@ -13,6 +13,11 @@ in
       default = "/uxp";
       description = "POSIX mountpoint for uxp-fsd.";
     };
+    mountOwner = lib.mkOption {
+      type = lib.types.str;
+      default = if config.users.users ? minos then "minos" else "root";
+      description = "Owner of the UXP mountpoint; when \"root\", uses sticky 1777 so unprivileged users can mount via fusermount3.";
+    };
 
     fabric = {
       enable = lib.mkEnableOption "uxp-agent and live /uxp FUSE mount (uxp-fsd)";
@@ -68,6 +73,7 @@ in
         description = "Generate per-session MinOS HUD control tokens for ArtCraft apps";
         wantedBy = [ "default.target" "graphical-session-pre.target" ];
         before = [ "graphical-session.target" "uxp-mcp-bridge.service" ];
+        unitConfig.ConditionUser = "!@system";
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -109,6 +115,7 @@ in
         partOf = [ "graphical-session.target" ];
         after = [ "minos-hud-tokens.service" ];
         unitConfig.ConditionUser = "!@system";
+        path = [ pkgs.libnotify ];
         serviceConfig = {
           ExecStart = "${self.packages.${system}.uxp-mcp-bridge}/bin/uxp-mcp-bridge --daemon";
           Restart = "on-failure";
@@ -174,7 +181,9 @@ in
       ];
       programs.fuse.userAllowOther = true;
       systemd.tmpfiles.rules = [
-        "d ${cfg.mountPoint} 0755 root users -"
+        (if cfg.mountOwner == "root"
+         then "d ${cfg.mountPoint} 1777 root users -"
+         else "d ${cfg.mountPoint} 0755 ${cfg.mountOwner} users -")
       ];
 
       environment.systemPackages =
@@ -207,7 +216,7 @@ in
           ConditionUser = "!@system";
           StartLimitIntervalSec = 0;
         };
-        path = [ pkgs.wl-clipboard ];
+        path = [ pkgs.wl-clipboard pkgs.libnotify ];
         serviceConfig = {
           Environment = "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers";
           ExecStart = "${cfg.fabric.agentPackage}/bin/uxp-agent run --listen 0.0.0.0:${toString cfg.fabric.listenPort} --socket %t/uxp-agent.sock";
@@ -222,6 +231,8 @@ in
         after = [ "uxp-agent.service" ];
         requires = [ "uxp-agent.service" ];
         unitConfig.ConditionUser = "!@system";
+        path = [ "/run/wrappers" pkgs.fuse3 ];
+        environment.FUSERMOUNT_PATH = "/run/wrappers/bin/fusermount3";
         serviceConfig = {
           ExecStart = "${cfg.fabric.fsdPackage}/bin/uxp-fsd --mount ${cfg.mountPoint} --socket %t/uxp-agent.sock";
           Restart = "on-failure";
@@ -233,10 +244,10 @@ in
     (lib.mkIf cfg.voice.enable {
       # Keep Python/PyTorch out of the pure-Rust OS closure: whisper-cpp is pure C/C++, and
       # voice.rs downloads standalone ONNX `piper` + compact voice weights on first use.
-      environment.systemPackages = with pkgs; [
-        pipewire
-        whisper-cpp
-      ];
+      environment.systemPackages = [
+        pkgs.pipewire
+        pkgs.whisper-cpp
+      ] ++ lib.optional (pkgs ? piper-tts) pkgs.piper-tts;
     })
   ]);
 }

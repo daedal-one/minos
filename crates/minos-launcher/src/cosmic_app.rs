@@ -2639,9 +2639,10 @@ fn provider_btn(
 }
 
 fn control_socket_path() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR")
-        .map(|d| PathBuf::from(d).join("minos/uxp-mcp-bridge.sock"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/minos-bridge.sock"))
+    uxp_mcp_bridge::control::default_control_socket_path().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to resolve uxp-mcp-bridge control socket path");
+        PathBuf::new()
+    })
 }
 
 fn match_installed_apps(apps: &[DesktopApp], query: &str) -> Vec<SearchResult> {

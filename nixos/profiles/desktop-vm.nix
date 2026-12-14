@@ -45,11 +45,6 @@ in
   systemd.targets.hibernate.enable = false;
   systemd.targets.hybrid-sleep.enable = false;
 
-  # Live /uxp is mounted by uxp-fsd at login.
-  systemd.tmpfiles.rules = [
-    "d /uxp 0755 minos users -"
-  ];
-
   environment.systemPackages = with pkgs; [
     self.packages.${system}.uxp-mcp-bridge
     self.packages.${system}.minos-launcher

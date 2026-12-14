@@ -98,6 +98,34 @@ pub fn ensure_secure_runtime_dir() -> std::io::Result<PathBuf> {
     )
 }
 
+pub fn default_control_socket_path_from(
+    mcp_control_socket: Option<&str>,
+    control_sock: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    home: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    if let Some(path) = mcp_control_socket
+        .filter(|s| !s.is_empty())
+        .or_else(|| control_sock.filter(|s| !s.is_empty()))
+    {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(ensure_secure_runtime_dir_from(xdg_runtime_dir, home)?.join("uxp-mcp-bridge.sock"))
+}
+
+/// Resolve the `uxp-mcp-bridge` control socket path consistently for both daemon and clients:
+/// `MINOS_MCP_CONTROL_SOCKET` -> `MINOS_CONTROL_SOCK` ->
+/// `$XDG_RUNTIME_DIR/minos-mcp/uxp-mcp-bridge.sock` or `$HOME/.local/state/minos-mcp/uxp-mcp-bridge.sock`
+/// (refusing `/tmp`).
+pub fn default_control_socket_path() -> std::io::Result<PathBuf> {
+    default_control_socket_path_from(
+        non_empty_env("MINOS_MCP_CONTROL_SOCKET").as_deref(),
+        non_empty_env("MINOS_CONTROL_SOCK").as_deref(),
+        non_empty_env("XDG_RUNTIME_DIR").as_deref(),
+        non_empty_env("HOME").as_deref(),
+    )
+}
+
 /// Safely bind a Unix domain socket at `path`: creates parent dirs `0700`, refuses to unlink
 /// non-socket files/symlinks, binds, and restricts socket permissions to `0600`.
 pub fn bind_secure_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
@@ -387,6 +415,42 @@ mod tests {
         fs::create_dir_all(&sym_xdg).unwrap();
         symlink(&xdg_rt, sym_xdg.join("minos-mcp")).unwrap();
         assert!(ensure_secure_runtime_dir_from(Some(sym_xdg.to_str().unwrap()), None).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_control_socket_path_prefers_env_then_secure_runtime_dir() {
+        let tmp = std::env::temp_dir().join(format!("minos-ctrl-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(
+            default_control_socket_path_from(
+                Some("/custom/mcp.sock"),
+                Some("/custom/ctrl.sock"),
+                Some(tmp.to_str().unwrap()),
+                None,
+            )
+            .unwrap(),
+            PathBuf::from("/custom/mcp.sock")
+        );
+        assert_eq!(
+            default_control_socket_path_from(
+                None,
+                Some("/custom/ctrl.sock"),
+                Some(tmp.to_str().unwrap()),
+                None,
+            )
+            .unwrap(),
+            PathBuf::from("/custom/ctrl.sock")
+        );
+        assert_eq!(
+            default_control_socket_path_from(None, None, Some(tmp.to_str().unwrap()), None)
+                .unwrap(),
+            tmp.join("minos-mcp/uxp-mcp-bridge.sock")
+        );
+        assert!(default_control_socket_path_from(None, None, None, None).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

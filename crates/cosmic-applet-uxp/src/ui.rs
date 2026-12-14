@@ -82,6 +82,8 @@ pub fn render_sections(model: &AppletModel) -> PopupSections {
             let bat = p
                 .battery
                 .as_deref()
+                .map(crate::model::format_battery_summary)
+                .filter(|b| !b.is_empty())
                 .map(|b| format!(" · {b}"))
                 .unwrap_or_default();
             format!("{}{star}{bat}", p.name)

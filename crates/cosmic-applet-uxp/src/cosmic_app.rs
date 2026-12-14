@@ -1,6 +1,6 @@
 //! Native `libcosmic` panel applet for `cosmic-applet-uxp`.
 
-use crate::model::{AppletModel, GuestShareKind};
+use crate::model::{AppletModel, GuestShareKind, RefreshSnapshot, default_agent_sock};
 use crate::ui::render_sections;
 use cosmic::Element;
 use cosmic::app::{Core, Task};
@@ -11,7 +11,7 @@ use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{button, container, list_column, row, settings, text, toggler};
 use std::path::PathBuf;
 use std::time::Duration;
-use uxp_mcp_bridge::control::ControlClient;
+use uxp_mcp_bridge::control::{ControlClient, default_control_socket_path};
 
 const APP_ID: &str = "com.minos.CosmicAppletUxp";
 
@@ -22,11 +22,13 @@ pub struct UxpApplet {
     control: ControlClient,
     uxp_root: PathBuf,
     updating_os: bool,
+    refreshing: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Tick,
+    RefreshDone(Option<RefreshSnapshot>),
     PopupClosed(Id),
     Surface(cosmic::surface::Action<Message>),
     ToggleMaster(bool),
@@ -40,11 +42,24 @@ pub enum Message {
     OsUpdateDone(Result<String, String>),
 }
 
-fn default_agent_sock() -> PathBuf {
-    std::env::var("UXP_AGENT_SOCKET")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("uxp-agent.sock")))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/uxp-agent.sock"))
+impl UxpApplet {
+    fn spawn_refresh_task(&mut self) -> Task<Message> {
+        if self.refreshing {
+            return Task::none();
+        }
+        self.refreshing = true;
+        let control = self.control.clone();
+        let uxp_root = self.uxp_root.clone();
+        let default_compute_peer = self.model.default_compute_peer.clone();
+        cosmic::task::future(async move {
+            let snapshot = tokio::task::spawn_blocking(move || {
+                AppletModel::collect_refresh_snapshot(&control, &uxp_root, default_compute_peer)
+            })
+            .await
+            .ok();
+            cosmic::Action::App(Message::RefreshDone(snapshot))
+        })
+    }
 }
 
 impl cosmic::Application for UxpApplet {
@@ -63,27 +78,24 @@ impl cosmic::Application for UxpApplet {
 
     fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Message>) {
         let uxp_root = PathBuf::from(std::env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
-        let sock = std::env::var("MINOS_CONTROL_SOCK")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-                PathBuf::from(dir).join("minos/uxp-mcp-bridge.sock")
-            });
+        let sock = default_control_socket_path().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to resolve uxp-mcp-bridge control socket path");
+            PathBuf::new()
+        });
         let control = ControlClient::new(sock);
-        let mut model = AppletModel::new();
-        let _ = model.refresh(&control, &uxp_root);
+        let model = AppletModel::new();
 
-        (
-            Self {
-                core,
-                popup: None,
-                model,
-                control,
-                uxp_root,
-                updating_os: false,
-            },
-            Task::none(),
-        )
+        let mut app = Self {
+            core,
+            popup: None,
+            model,
+            control,
+            uxp_root,
+            updating_os: false,
+            refreshing: false,
+        };
+        let init_refresh = app.spawn_refresh_task();
+        (app, init_refresh)
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -97,7 +109,13 @@ impl cosmic::Application for UxpApplet {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                let _ = self.model.refresh(&self.control, &self.uxp_root);
+                return self.spawn_refresh_task();
+            }
+            Message::RefreshDone(snapshot) => {
+                self.refreshing = false;
+                if let Some(snap) = snapshot {
+                    self.model.apply_refresh_snapshot(snap);
+                }
             }
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
@@ -156,7 +174,7 @@ impl cosmic::Application for UxpApplet {
                     Ok(msg) => self.model.os_update_note = Some(msg),
                     Err(e) => self.model.os_update_note = Some(format!("Update check: {e}")),
                 }
-                let _ = self.model.refresh(&self.control, &self.uxp_root);
+                return self.spawn_refresh_task();
             }
         }
         Task::none()
@@ -265,7 +283,7 @@ impl cosmic::Application for UxpApplet {
 
                             for guest in &state.model.guest_invitations {
                                 let tid = guest.token_id.clone();
-                                let mode_tag = if guest.host_pid.is_some() {
+                                let mode_tag = if guest.is_live() {
                                     "live · copied"
                                 } else {
                                     "local"

@@ -128,9 +128,10 @@ async fn run_cli_ask(query: &str) {
     };
 
     println!("{}", intent.enter_hint);
-    let sock = std::env::var("XDG_RUNTIME_DIR")
-        .map(|d| PathBuf::from(d).join("minos/uxp-mcp-bridge.sock"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/minos-bridge.sock"));
+    let sock = uxp_mcp_bridge::control::default_control_socket_path().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to resolve uxp-mcp-bridge control socket path");
+        PathBuf::new()
+    });
 
     match run_intent(&cfg, &intent, false, &sock).await {
         Ok(AgentOutcome::Answered(text)) => println!("\n{text}"),
