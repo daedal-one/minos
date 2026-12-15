@@ -354,6 +354,8 @@ in
       before = [
         "initrd-fs.target"
         "initrd-parse-etc.service"
+        "initrd-find-nixos-closure.service"
+        "initrd-nixos-activation.service"
       ];
       after = [
         "systemd-modules-load.service"
@@ -366,7 +368,10 @@ in
         "sysroot.mount"
         "sysroot-mnt-state.mount"
       ];
-      unitConfig.DefaultDependencies = false;
+      unitConfig = {
+        DefaultDependencies = false;
+        IgnoreOnIsolate = true;
+      };
       path = [
         pkgs.util-linux
         pkgs.coreutils
@@ -374,6 +379,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        KillMode = "none";
         ExecStart = lib.concatStringsSep " " (
           [
             bootBin
@@ -386,6 +392,11 @@ in
           ++ lib.optional (cfg.publisherPublicKeys != [ ]) pubkeyArgs
         );
       };
+    };
+
+    boot.initrd.systemd.services.initrd-find-nixos-closure = lib.mkIf (!config.system.nixos-init.enable) {
+      after = [ "uxp-boot.service" ];
+      requires = [ "uxp-boot.service" ];
     };
 
     # systemd-boot with editor disabled (no cmdline overrides) and automatic boot counting.

@@ -495,8 +495,11 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
 
     #[cfg(target_os = "linux")]
     {
-        let resolver = CasResolver::new(store, upstreams);
-        crate::cas_fuse::linux_fuse::serve_cas_fuse(resolver, &mount_dir)
+        let abs_mount_dir = fs::canonicalize(&mount_dir).unwrap_or(mount_dir);
+        std::env::set_current_dir(&blobs_dir).map_err(|e| BootError::io(&blobs_dir, e))?;
+        let live_store = CasStore::new(".");
+        let resolver = CasResolver::new(live_store, upstreams);
+        crate::cas_fuse::linux_fuse::serve_cas_fuse(resolver, &abs_mount_dir)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -664,6 +667,14 @@ mod linux_exec {
             }
             sys_mount(&bm.source, &bm.target, "none", libc::MS_BIND, None)?;
             guard.push_mount(bm.target.clone());
+        }
+
+        let nixos_marker = plan.sysroot.join("etc/NIXOS");
+        if let Some(p) = nixos_marker.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        if !nixos_marker.exists() {
+            let _ = fs::write(&nixos_marker, b"");
         }
 
         guard.commit();
