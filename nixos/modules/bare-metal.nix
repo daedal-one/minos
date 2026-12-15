@@ -221,6 +221,14 @@ in
         "emergency.target"
         "cryptsetup-pre.target"
       ];
+      after = [
+        "systemd-modules-load.service"
+        "tpm2.target"
+      ];
+      wants = [
+        "systemd-modules-load.service"
+        "tpm2.target"
+      ];
       before = [
         "cryptsetup-pre.target"
         "systemd-cryptsetup@state.service"
@@ -244,8 +252,11 @@ in
     };
 
     # Skip standard cryptsetup prompt on Boot #1 if `minos-firstboot-luks` already unlocked `/dev/mapper/state`
-    # via the one-time USB->NVMe Secure Boot transition keyfile.
-    boot.initrd.systemd.services."systemd-cryptsetup@state".unitConfig.ConditionPathExists = "!/dev/mapper/state";
+    # via the one-time USB->NVMe Secure Boot transition keyfile (use asDropin so we don't shadow cryptsetup-generator).
+    boot.initrd.systemd.services."systemd-cryptsetup@state" = {
+      overrideStrategy = "asDropin";
+      unitConfig.ConditionPathExists = "!/dev/mapper/state";
+    };
 
     boot.initrd.systemd.services.minos-firstboot-luks = {
       description = "Seamless Boot #1 LUKS2 transition unlock before first-boot TPM 2.0 PCR 7 sealing";
@@ -255,6 +266,7 @@ in
         "cryptsetup.target"
       ];
       after = [
+        "systemd-modules-load.service"
         "dev-disk-by\\x2dpartlabel-MINOS\\x2dESP.device"
         "dev-disk-by\\x2dpartlabel-MINOS\\x2dSTATE.device"
       ];
@@ -344,6 +356,7 @@ in
         "initrd-parse-etc.service"
       ];
       after = [
+        "systemd-modules-load.service"
         "sysroot.mount"
         "sysroot-mnt-state.mount"
         "systemd-cryptsetup@state.service"

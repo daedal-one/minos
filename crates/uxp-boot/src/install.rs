@@ -129,6 +129,7 @@ pub fn seed_initial_install(opts: &SeedInstallOptions) -> Result<SeedInstallResu
 pub fn write_hardened_loader_conf(esp_dir: &Path) -> Result<(), BootError> {
     let loader_conf = esp_dir.join("loader/loader.conf");
     let content = "\
+default minos-gen*
 timeout 2
 editor no
 auto-entries 1
@@ -201,6 +202,7 @@ mod tests {
         assert!(esp_dir.join("EFI/Linux/minos-rescue.efi").exists());
 
         let loader = fs::read_to_string(esp_dir.join("loader/loader.conf")).unwrap();
+        assert!(loader.contains("default minos-gen*"));
         assert!(loader.contains("editor no"));
 
         let machine_id = fs::read_to_string(state_dir.join("persist/current/etc/machine-id")).unwrap();

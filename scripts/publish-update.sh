@@ -115,11 +115,27 @@ if [ -z "$REMOTE_HOST" ]; then
   SDBOOT="$STUB_DRV/lib/systemd/boot/efi/systemd-boot${EFI_ARCH}.efi"
   CMDLINE="init=$(readlink -f "$WORK/toplevel")/init $BASE_PARAMS minos.gen=$GEN minos.cid=$ROOT_CID"
 
+  "$WORK/ukify/bin/ukify" --version >/dev/null 2>&1 || true
+  grep -Ev '^(PRETTY_NAME|SORT_KEY|VERSION_ID)=' "$WORK/toplevel/etc/os-release" > "$WORK/os-release-gen" || true
+  cat >> "$WORK/os-release-gen" <<EOF
+PRETTY_NAME="MinOS (Generation $GEN)"
+SORT_KEY=minos
+VERSION_ID=$GEN
+EOF
+
+  cat > "$WORK/os-release-rescue" <<'EOF'
+ID=minos-rescue
+NAME="MinOS Rescue"
+PRETTY_NAME="MinOS Rescue Recovery (LUKS2 Recovery Key)"
+SORT_KEY=zz-minos-rescue
+VERSION_ID=0
+EOF
+
   "$WORK/ukify/bin/ukify" build \
     --linux="$KERNEL_IMG" \
     --initrd="$WORK/initrd/initrd" \
     --stub="$STUB" \
-    --os-release="@$WORK/toplevel/etc/os-release" \
+    --os-release="@$WORK/os-release-gen" \
     --cmdline="$CMDLINE" \
     --uname="$UNAME_VER" \
     --output="$WORK/minos-gen${GEN}.efi"
@@ -128,7 +144,7 @@ if [ -z "$REMOTE_HOST" ]; then
     --linux="$KERNEL_IMG" \
     --initrd="$WORK/initrd/initrd" \
     --stub="$STUB" \
-    --os-release="@$WORK/toplevel/etc/os-release" \
+    --os-release="@$WORK/os-release-rescue" \
     --cmdline="$CMDLINE minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none" \
     --uname="$UNAME_VER" \
     --output="$WORK/minos-rescue.efi"

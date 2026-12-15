@@ -62,11 +62,17 @@ let
       ''
         ROOT_CID="$(cat ${erofsBundle}/root-cid)"
         CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID"
+        grep -Ev '^(PRETTY_NAME|SORT_KEY|VERSION_ID)=' "${osReleaseFile}" > "$TMPDIR/os-release-gen" || true
+        cat >> "$TMPDIR/os-release-gen" <<'EOF'
+PRETTY_NAME="MinOS (Generation ${toString generation})"
+SORT_KEY=minos
+VERSION_ID=${toString generation}
+EOF
         ukify build \
           --linux="${kernelFile}" \
           --initrd="${initrdFile}" \
           --stub="${systemdStub}" \
-          --os-release="@${osReleaseFile}" \
+          --os-release="@$TMPDIR/os-release-gen" \
           --cmdline="$CMDLINE" \
           --uname="${bareMetalConfig.boot.kernelPackages.kernel.modDirVersion}" \
           --output="$out"
@@ -82,11 +88,18 @@ let
       ''
         ROOT_CID="$(cat ${erofsBundle}/root-cid)"
         CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none"
+        cat > "$TMPDIR/os-release-rescue" <<'EOF'
+ID=minos-rescue
+NAME="MinOS Rescue"
+PRETTY_NAME="MinOS Rescue Recovery (LUKS2 Recovery Key)"
+SORT_KEY=zz-minos-rescue
+VERSION_ID=0
+EOF
         ukify build \
           --linux="${kernelFile}" \
           --initrd="${initrdFile}" \
           --stub="${systemdStub}" \
-          --os-release="@${osReleaseFile}" \
+          --os-release="@$TMPDIR/os-release-rescue" \
           --cmdline="$CMDLINE" \
           --uname="${bareMetalConfig.boot.kernelPackages.kernel.modDirVersion}" \
           --output="$out"
