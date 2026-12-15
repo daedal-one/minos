@@ -92,12 +92,7 @@ if [ -z "$REMOTE_HOST" ]; then
   trap 'rm -rf "$WORK"' EXIT
 
   echo "[1/3] Building MinOS bare-metal closure, initrd, and uxp-boot for $ARCH..."
-  UXP_INPUT_DIR="$UXP_REPO"
-  if [ "$(basename "$UXP_INPUT_DIR")" = "UXP" ] && [ ! -d "$UXP_INPUT_DIR/.git" ]; then
-    ln -sfn "$UXP_INPUT_DIR" "$WORK/uxp-src"
-    UXP_INPUT_DIR="$WORK/uxp-src"
-  fi
-  NIX_FLAGS=(--no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" --max-jobs 1 --cores 4)
+  NIX_FLAGS=(--impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --max-jobs 1 --cores 4)
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#packages.$ARCH.uxp-boot" --out-link "$WORK/uxp-boot"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#packages.$ARCH.bare-metal-erofs" --out-link "$WORK/erofs"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.system.build.toplevel" --out-link "$WORK/toplevel"
@@ -112,10 +107,10 @@ if [ -z "$REMOTE_HOST" ]; then
   [ "$ARCH" = "aarch64-linux" ] && KERNEL_IMG="$WORK/kernel/Image"
 
   echo "[2/3] Assembling canonical UKIs for generation $GEN (cid=$ROOT_CID)..."
-  STUB_DRV="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemd.outPath")"
+  STUB_DRV="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemd.outPath")"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemdUkify" --out-link "$WORK/ukify"
-  BASE_PARAMS="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" --apply 'ps: builtins.concatStringsSep " " (builtins.filter (p: !(builtins.substring 0 10 p == "minos.gen=") && !(builtins.substring 0 10 p == "minos.cid=")) ps)' "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelParams")"
-  UNAME_VER="$(nix eval --raw --no-write-lock-file --override-input uxp "path:$UXP_INPUT_DIR" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel.modDirVersion")"
+  BASE_PARAMS="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --apply 'ps: builtins.concatStringsSep " " (builtins.filter (p: !(builtins.substring 0 10 p == "minos.gen=") && !(builtins.substring 0 10 p == "minos.cid=")) ps)' "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelParams")"
+  UNAME_VER="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel.modDirVersion")"
   STUB="$STUB_DRV/lib/systemd/boot/efi/linux${EFI_ARCH}.efi.stub"
   SDBOOT="$STUB_DRV/lib/systemd/boot/efi/systemd-boot${EFI_ARCH}.efi"
   CMDLINE="init=$(readlink -f "$WORK/toplevel")/init $BASE_PARAMS minos.gen=$GEN minos.cid=$ROOT_CID"
