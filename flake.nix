@@ -162,7 +162,11 @@
       mkInstallerSystem =
         {
           system,
-          repoPath ? null,
+          repoPath ?
+            let
+              envRepo = builtins.getEnv "MINOS_INSTALLER_REPO";
+            in
+            if envRepo != "" then /. + envRepo else null,
         }:
         nixpkgs.lib.nixosSystem {
           inherit system;

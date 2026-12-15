@@ -53,10 +53,10 @@ fi
 REPO_ABS="$(CDPATH= cd -- "$REPO_DIR" && pwd)"
 if [ -z "$REMOTE_HOST" ]; then
   echo "Building bootable x86_64 zero-setup USB installer ISO..."
-  ISO_OUT="$(nix build --no-link --print-out-paths --impure \
-    --argstr flakePath "$MINOS_REPO" \
-    --argstr repoPath "$REPO_ABS" \
-    --expr '{ flakePath, repoPath }: ((builtins.getFlake ("path:" + flakePath)).lib.mkSignedInstallerIso { system = "x86_64-linux"; repoPath = /. + repoPath; }).config.system.build.isoImage'
+  ISO_OUT="$(MINOS_INSTALLER_REPO="$REPO_ABS" nix build --no-link --print-out-paths --impure \
+    --no-write-lock-file \
+    --override-input uxp "path:$UXP_REPO" \
+    "path:$MINOS_REPO#packages.x86_64-linux.installer-iso"
   )"
   cp -f "$ISO_OUT"/iso/*.iso "$OUT_ISO"
   chmod 0644 "$OUT_ISO"
@@ -71,13 +71,12 @@ else
 
   REMOTE_ISO="$(ssh "$REMOTE_HOST" "bash -s -- $(printf '%q' "$REMOTE_BASE")" <<'REMOTE_EOF'
 set -euo pipefail
+export PATH="/nix/var/nix/profiles/default/bin:$PATH"
 REMOTE_DIR="$1"
-nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 \
+MINOS_INSTALLER_REPO="$REMOTE_DIR/repo" nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 \
   --override-input uxp "path:$REMOTE_DIR/uxp-src" \
   --no-write-lock-file \
-  --argstr flakePath "$REMOTE_DIR/minos" \
-  --argstr repoPath "$REMOTE_DIR/repo" \
-  --expr '{ flakePath, repoPath }: ((builtins.getFlake ("path:" + flakePath)).lib.mkSignedInstallerIso { system = "x86_64-linux"; repoPath = /. + repoPath; }).config.system.build.isoImage'
+  "path:$REMOTE_DIR/minos#packages.x86_64-linux.installer-iso"
 REMOTE_EOF
   )"
   REMOTE_ISO_FILE="$(ssh "$REMOTE_HOST" "ls $(printf '%q' "$REMOTE_ISO")/iso/*.iso | head -n1")"
