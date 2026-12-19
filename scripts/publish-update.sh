@@ -13,8 +13,12 @@
 #   ./scripts/publish-update.sh --gen 2 [--publisher-keys ~/.config/uxp/os-publisher] [--repo ~/UXP-Shared/os] [--remote carlo@dsh-dev]
 set -euo pipefail
 
-MINOS_REPO="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-UXP_REPO="$(CDPATH= cd -- "$MINOS_REPO/../UXP" && pwd)"
+MINOS_REPO="$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)"
+if [ -d "$MINOS_REPO/../uxp-src" ]; then
+  UXP_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../uxp-src" && pwd -P)"
+else
+  UXP_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../UXP" && pwd -P)"
+fi
 GEN=""
 PUBLISHER_DIR="${MINOS_OS_PUBLISHER_DIR:-$HOME/.config/uxp/os-publisher}"
 REPO_DIR="${UXP_SHARE_DIR:-$HOME/UXP-Shared}/os"
@@ -169,9 +173,8 @@ else
   REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\'' '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
   ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' && chmod 0700 '$REMOTE_BASE' '$REMOTE_KEYS'"
-  rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
+  rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
-  ssh "$REMOTE_HOST" "ln -sfn '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/UXP'"
   rsync -az --chmod=F600,D700 "$PUBLISHER_DIR/" "$REMOTE_HOST:$REMOTE_KEYS/"
   [ -d "$REPO_DIR" ] && rsync -az "$REPO_DIR/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
 
