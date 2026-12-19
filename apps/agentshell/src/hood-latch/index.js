@@ -129,11 +129,19 @@ function createFallbackHttpRpc(baseUrl = '') {
   };
 }
 
+function normalizeRpcFn(candidate) {
+  if (typeof candidate === 'function') return candidate;
+  if (candidate && typeof candidate.call === 'function') return candidate.call.bind(candidate);
+  if (candidate && typeof candidate.rpc === 'function') return candidate.rpc.bind(candidate);
+  return null;
+}
+
 function resolveRpc(ctx) {
-  if (typeof ctx?.rpc === 'function') return ctx.rpc.bind(ctx);
-  if (typeof ctx?.callRpc === 'function') return ctx.callRpc.bind(ctx);
-  if (typeof ctx?.client?.rpc === 'function') return ctx.client.rpc.bind(ctx.client);
-  if (typeof ctx?.client?.call === 'function') return ctx.client.call.bind(ctx.client);
+  const direct =
+    normalizeRpcFn(ctx?.rpc) ||
+    normalizeRpcFn(ctx?.callRpc) ||
+    normalizeRpcFn(ctx?.client);
+  if (direct) return direct;
   if (typeof globalThis.fetch === 'function') {
     return createFallbackHttpRpc(ctx?.baseUrl || '');
   }
@@ -474,7 +482,7 @@ export function initHoodLatch(ctx = {}) {
       container: opts.container,
       bubble: opts.bubble,
       snapshot: opts.snapshot || getLatestSnapshot(),
-      rpc: opts.rpc || rpc,
+      rpc: normalizeRpcFn(opts.rpc) || rpc,
       subscribe: opts.subscribe || subscribe,
       initialCols: opts.initialCols,
       initialRows: opts.initialRows,
@@ -490,7 +498,7 @@ export function initHoodLatch(ctx = {}) {
       container: opts.container,
       bubble: opts.bubble,
       snapshot: opts.snapshot || getLatestSnapshot(),
-      rpc: opts.rpc || rpc,
+      rpc: normalizeRpcFn(opts.rpc) || rpc,
       subscribe: opts.subscribe || subscribe,
       limit: opts.limit,
     });

@@ -172,6 +172,13 @@ function renderEmptyOrFallbackSurface(doc, container, { bubble, rpc, onOpenCatal
  *
  * @returns {() => void} Cleanup teardown callback.
  */
+function normalizeRpcCallable(candidate) {
+  if (typeof candidate === "function") return candidate;
+  if (candidate && typeof candidate.call === "function") return candidate.call.bind(candidate);
+  if (candidate && typeof candidate.rpc === "function") return candidate.rpc.bind(candidate);
+  return null;
+}
+
 export function renderLensSurface({
   container,
   bubble = null,
@@ -192,7 +199,7 @@ export function renderLensSurface({
 
   runPriorCleanup(surfaceCleanups, container);
 
-  const effectiveRpc = rpc || registeredCtx?.rpc || null;
+  const effectiveRpc = normalizeRpcCallable(rpc) || normalizeRpcCallable(registeredCtx?.rpc) || normalizeRpcCallable(registeredCtx?.callRpc);
   const effectiveProfile = uiProfile || snapshot?.ui_profile || registeredCtx?.uiProfile || null;
   const effectiveHoodLatch = hoodLatch || registeredCtx?.hoodLatch || null;
 
@@ -350,7 +357,7 @@ export function renderApprovalBanner({
 
   runPriorCleanup(approvalCleanups, container);
 
-  const effectiveRpc = rpc || registeredCtx?.rpc || null;
+  const effectiveRpc = normalizeRpcCallable(rpc) || normalizeRpcCallable(registeredCtx?.rpc) || normalizeRpcCallable(registeredCtx?.callRpc);
   const stopBanner = renderApprovalGates({
     container,
     approvals,
