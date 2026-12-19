@@ -241,6 +241,8 @@
           installer-iso = installer.system.build.isoImage;
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
           uxp-clipd = mkCrate pkgs "uxp-clipd";
+          minos-harness = mkCrate pkgs "minos-harness";
+          minosd = mkCrate pkgs "minosd";
           # ArtCraft apps built from the storytold revisions pinned in flake.lock (the HVF
           # profile defaults to nixpkgs' prebuilt ones; see minos.craftApps.source).
           inherit (hvf.minos.craftApps.flakePinnedPackages) pdfcraft vectorcraft photocraft wordcraft;

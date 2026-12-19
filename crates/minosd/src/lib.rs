@@ -1,0 +1,34 @@
+//! Shared MinOS session, Organic Focus bubble, SEP-1865 MCP Apps / Generative UI,
+//! persistent POSIX PTY, multi-harness, and guarded UI-adaptation daemon (`minosd`).
+
+pub mod client;
+pub mod mcp_servers;
+pub mod protocol;
+pub mod pty;
+pub mod server;
+pub mod store;
+pub mod ui_guardrails;
+
+pub use client::{ClientError, MinosdClient, UnixEventSubscription, default_minosd_socket_path};
+pub use mcp_servers::{BuiltinMcpKind, BuiltinMcpServer};
+pub use protocol::{
+    ApprovalDecision, ApprovalGate, ApprovalSeverity, ApprovalStatus, Bubble, BubbleMessage,
+    BubbleResidency, BubbleStatus, CatalogLensKind, DaemonEvent, DaemonStateSnapshot,
+    FocusGovernorState, LensInstance, LensSpec, McpAppResource, MessageRole, POP_UNDO_WINDOW_MS,
+    PROTOCOL_VERSION, PeerRole, PopSnapshotSummary, PtySessionSummary, PtySize, Room, RpcError,
+    RpcRequest, RpcResponse, SedimentReason, TaskItem, TaskPriority, TaskStatus,
+};
+pub use pty::{PTY_RING_CAPACITY_BYTES, PtyHistorySlice, PtyManager, PtyOutputChunk, PtySession, PtySpawnSpec};
+pub use server::{
+    MinosdServerHandle, SEP1865_GUEST_SDK_SCRIPT, ServerConfig, compute_websocket_accept,
+    dispatch_rpc, encode_client_ws_frame, encode_client_ws_text_frame, encode_server_ws_frame,
+    inject_sep1865_guest_sdk, read_ws_message, sha1_digest, spawn_server,
+};
+pub use store::MinosStateStore;
+pub use ui_guardrails::{
+    CardDensity, ComputedContrast, CspValidator, FontPreset, GuardrailError, GuardrailValidator,
+    LandingLens, LayoutTopology, LensNavStyle, PROTECTED_ACTIONS, PROTECTED_SHORTCUTS,
+    SavedPerspective, ShaderPreset, ThemeMode, UiAdaptationRecord, UiCspMeta, UiLayout, UiMotion,
+    UiNavigation, UiPalette, UiProfile, UiProfileHistory, UiProfilePatch, UiStyles,
+    UiTrustAnchors, UiTypography, ValidationReport,
+};

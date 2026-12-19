@@ -6,6 +6,8 @@ members = [
     "crates/minos-launcher",
     "crates/uxp-clipd",
     "crates/uxp-boot",
+    "crates/minos-harness",
+    "crates/minosd",
 ]
 
 [workspace.package]

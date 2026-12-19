@@ -4,6 +4,7 @@
     (import ./cosmic.nix { inherit self; })
     (import ./craft-apps.nix { inherit craftInputs; })
     (import ./uxp-desktop.nix { inherit self; })
+    (import ./minosd.nix { inherit self; })
     (import ./updates.nix { inherit self; })
     (import ./bare-metal.nix { inherit self; })
   ];

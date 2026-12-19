@@ -5,6 +5,7 @@ pub mod cosmic_app;
 pub mod hud;
 pub mod intent;
 pub mod llm;
+pub mod minosd_bridge;
 #[cfg(feature = "cosmic-ui")]
 pub mod orb;
 pub mod pop_ipc;
