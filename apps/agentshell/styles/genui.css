@@ -1,0 +1,975 @@
+/* ==========================================================================
+ * MinOS AgentShell — GenUI, Typed Catalog Lenses, SEP-1865 MCP App Frame &
+ * OS-Trusted Approval Gate Styles (`styles/genui.css`)
+ * Zero external dependencies. Honours live UiProfile CSS custom properties.
+ * ========================================================================== */
+
+:root {
+  --genui-bg-void: var(--minos-bg-void, #0b0e14);
+  --genui-surface: var(--minos-surface-glass, #151b26);
+  --genui-surface-elevated: color-mix(in srgb, var(--genui-surface) 86%, #ffffff 14%);
+  --genui-text-primary: var(--minos-text-primary, #f3f5f8);
+  --genui-text-secondary: var(--minos-text-secondary, #9ba7b8);
+  --genui-accent: var(--minos-accent-primary, #38bdf8);
+  --genui-accent-secondary: var(--minos-accent-secondary, #a78bfa);
+  --genui-border: color-mix(in srgb, var(--genui-text-secondary) 22%, transparent);
+  --genui-border-strong: color-mix(in srgb, var(--genui-accent) 44%, transparent);
+  --genui-blur: var(--minos-glass-blur, 20px);
+  --genui-radius-lg: 16px;
+  --genui-radius-md: 12px;
+  --genui-radius-sm: 8px;
+  --genui-font-sans: var(
+    --minos-font-sans,
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    system-ui,
+    sans-serif
+  );
+  --genui-font-mono: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, monospace;
+
+  --genui-ok: #10b981;
+  --genui-warn: #f59e0b;
+  --genui-danger: #ef4444;
+  --genui-critical: #f43f5e;
+}
+
+/* --------------------------------------------------------------------------
+ * Root Lens Surface & Whiteboard Masonry
+ * -------------------------------------------------------------------------- */
+
+.genui-lens-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  color: var(--genui-text-primary);
+  font-family: var(--genui-font-sans);
+  box-sizing: border-box;
+}
+
+.genui-lens-Root *,
+.genui-lens-root * {
+  box-sizing: border-box;
+}
+
+.genui-lens-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--genui-radius-md);
+  background: color-mix(in srgb, var(--genui-surface) 78%, transparent);
+  border: 1px solid var(--genui-border);
+  backdrop-filter: blur(var(--genui-blur));
+  -webkit-backdrop-filter: blur(var(--genui-blur));
+}
+
+.genui-lens-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.genui-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--genui-accent);
+  background: color-mix(in srgb, var(--genui-accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--genui-accent) 32%, transparent);
+  white-space: nowrap;
+}
+
+.genui-lens-heading {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--genui-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.genui-context-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.genui-context-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--genui-font-mono);
+  color: var(--genui-accent-secondary);
+  background: color-mix(in srgb, var(--genui-accent-secondary) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--genui-accent-secondary) 32%, transparent);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 2-Column Masonry Whiteboard Grid with Drag-to-Reorder */
+
+.genui-whiteboard-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 780px) {
+  .genui-whiteboard-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.genui-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 15px 16px;
+  border-radius: var(--genui-radius-lg);
+  background: color-mix(in srgb, var(--genui-surface) 88%, transparent);
+  border: 1px solid var(--genui-border);
+  backdrop-filter: blur(var(--genui-blur));
+  -webkit-backdrop-filter: blur(var(--genui-blur));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.genui-card:hover {
+  border-color: color-mix(in srgb, var(--genui-accent) 34%, var(--genui-border));
+}
+
+.genui-card--span-2 {
+  grid-column: 1 / -1;
+}
+
+.genui-card--dragging {
+  opacity: 0.72;
+  transform: scale(0.985);
+  border-color: var(--genui-accent);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.34);
+  z-index: 10;
+}
+
+.genui-card--drop-target {
+  outline: 2px dashed var(--genui-accent);
+  outline-offset: 2px;
+}
+
+.genui-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.genui-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--genui-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.genui-drag-handle {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--genui-text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.genui-drag-handle:hover {
+  color: var(--genui-text-primary);
+  background: color-mix(in srgb, var(--genui-text-secondary) 14%, transparent);
+}
+
+.genui-drag-handle:active {
+  cursor: grabbing;
+}
+
+/* --------------------------------------------------------------------------
+ * Buttons, Chips & Ghost Suggestions
+ * -------------------------------------------------------------------------- */
+
+.genui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--genui-radius-sm);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--genui-text-primary);
+  background: color-mix(in srgb, var(--genui-surface-elevated) 85%, transparent);
+  border: 1px solid var(--genui-border);
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    transform 100ms ease;
+}
+
+.genui-btn:hover:not(:disabled) {
+  border-color: var(--genui-border-strong);
+  background: color-mix(in srgb, var(--genui-accent) 16%, var(--genui-surface));
+}
+
+.genui-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.genui-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.genui-btn--primary {
+  color: #061018;
+  background: var(--genui-accent);
+  border-color: color-mix(in srgb, var(--genui-accent) 80%, #ffffff 20%);
+}
+
+.genui-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--genui-accent) 88%, #ffffff 12%);
+}
+
+.genui-ghost-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.genui-ghost-label {
+  font-size: 12px;
+  color: var(--genui-text-secondary);
+  font-style: italic;
+}
+
+.genui-ghost-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--genui-text-primary);
+  background: color-mix(in srgb, var(--genui-accent) 10%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--genui-accent) 42%, transparent);
+  cursor: pointer;
+  transition: background 140ms ease, border-style 140ms ease;
+}
+
+.genui-ghost-chip:hover {
+  background: color-mix(in srgb, var(--genui-accent) 22%, transparent);
+  border-style: solid;
+}
+
+/* --------------------------------------------------------------------------
+ * 1. Todo Lens: Progress Pulse Ring & Task Cards
+ * -------------------------------------------------------------------------- */
+
+.genui-progress-pill {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.genui-ring-svg {
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.genui-ring-track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--genui-text-secondary) 20%, transparent);
+  stroke-width: 4.5;
+}
+
+.genui-ring-meter {
+  fill: none;
+  stroke: var(--genui-accent);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 280ms ease;
+}
+
+.genui-progress-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.genui-progress-headline {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.genui-progress-sub {
+  font-size: 12px;
+  color: var(--genui-text-secondary);
+}
+
+.genui-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.genui-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--genui-radius-md);
+  background: color-mix(in srgb, var(--genui-bg-void) 46%, var(--genui-surface));
+  border: 1px solid var(--genui-border);
+  color: inherit;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.genui-task-item:hover {
+  border-color: var(--genui-border-strong);
+}
+
+.genui-task-item[data-status="done"] .genui-task-title {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+
+.genui-task-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--genui-accent);
+  font-size: 11px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.genui-task-item[data-status="done"] .genui-task-check {
+  background: var(--genui-ok);
+  border-color: var(--genui-ok);
+  color: #04130d;
+}
+
+.genui-task-item[data-status="blocked"] .genui-task-check {
+  border-color: var(--genui-danger);
+  color: var(--genui-danger);
+}
+
+.genui-task-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.genui-task-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.genui-task-notes {
+  font-size: 11.5px;
+  color: var(--genui-text-secondary);
+}
+
+.genui-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.genui-badge[data-priority="critical"],
+.genui-badge[data-severity="critical"] {
+  color: #fecdd3;
+  background: rgba(244, 63, 94, 0.22);
+  border: 1px solid rgba(244, 63, 94, 0.5);
+}
+
+.genui-badge[data-priority="high"],
+.genui-badge[data-severity="high"] {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+}
+
+.genui-badge[data-priority="normal"],
+.genui-badge[data-severity="medium"] {
+  color: var(--genui-accent);
+  background: color-mix(in srgb, var(--genui-accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--genui-accent) 36%, transparent);
+}
+
+.genui-badge[data-priority="low"],
+.genui-badge[data-severity="low"] {
+  color: var(--genui-text-secondary);
+  background: color-mix(in srgb, var(--genui-text-secondary) 14%, transparent);
+  border: 1px solid var(--genui-border);
+}
+
+.genui-inline-form {
+  display: flex;
+  gap: 8px;
+}
+
+.genui-input,
+.genui-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--genui-radius-sm);
+  background: color-mix(in srgb, var(--genui-bg-void) 64%, var(--genui-surface));
+  border: 1px solid var(--genui-border);
+  color: var(--genui-text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.genui-textarea {
+  min-height: 86px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.genui-input:focus,
+.genui-textarea:focus {
+  outline: none;
+  border-color: var(--genui-accent);
+}
+
+/* --------------------------------------------------------------------------
+ * 2. Emails Lens: Unified Mail + Teams Thread & Draft Card
+ * -------------------------------------------------------------------------- */
+
+.genui-message-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.genui-message-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: var(--genui-radius-md);
+  background: color-mix(in srgb, var(--genui-bg-void) 48%, var(--genui-surface));
+  border: 1px solid var(--genui-border);
+}
+
+.genui-message-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--genui-text-secondary);
+}
+
+.genui-channel-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.genui-channel-pill[data-channel="teams"] {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.2);
+  border: 1px solid rgba(139, 92, 246, 0.42);
+}
+
+.genui-channel-pill[data-channel="mail"] {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+}
+
+.genui-message-subject {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.genui-message-snippet {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--genui-text-secondary);
+}
+
+.genui-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* --------------------------------------------------------------------------
+ * 3. Chart Lens: Multi-Series SVG & Hover Tooltip
+ * -------------------------------------------------------------------------- */
+
+.genui-chart-stage {
+  position: relative;
+  width: 100%;
+  padding: 8px 4px 4px;
+}
+
+.genui-chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.genui-chart-tooltip {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 6px 10px;
+  border-radius: var(--genui-radius-sm);
+  background: color-mix(in srgb, var(--genui-bg-void) 92%, var(--genui-surface));
+  border: 1px solid var(--genui-border-strong);
+  font-size: 11.5px;
+  font-family: var(--genui-font-mono);
+  color: var(--genui-text-primary);
+  pointer-events: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.genui-chart-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--genui-text-secondary);
+}
+
+.genui-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.genui-legend-swatch {
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+/* --------------------------------------------------------------------------
+ * 4. PDF Lens: Crisp Paper Sheet & Quick-Edit Toggles
+ * -------------------------------------------------------------------------- */
+
+.genui-pdf-paper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px 22px;
+  border-radius: 10px;
+  background: #faf8f4;
+  color: #18181b;
+  border: 1px solid rgba(24, 24, 27, 0.14);
+  box-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 #ffffff;
+}
+
+.genui-pdf-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid rgba(24, 24, 27, 0.12);
+  padding-bottom: 8px;
+  font-size: 11px;
+  font-family: var(--genui-font-mono);
+  color: #52525b;
+}
+
+.genui-pdf-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #09090b;
+}
+
+.genui-pdf-line {
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #27272a;
+  background: rgba(24, 24, 27, 0.03);
+}
+
+.genui-pdf-line--critical {
+  background: #fef08a;
+  color: #18181b;
+  border-left: 3px solid #eab308;
+  font-weight: 600;
+}
+
+.genui-pdf-signature {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(24, 24, 27, 0.25);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: #0f766e;
+  font-style: italic;
+  font-weight: 600;
+}
+
+.genui-toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.genui-toggle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--genui-radius-sm);
+  background: color-mix(in srgb, var(--genui-bg-void) 45%, var(--genui-surface));
+  border: 1px solid var(--genui-border);
+  color: var(--genui-text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.genui-toggle-btn[aria-pressed="true"] {
+  border-color: var(--genui-accent);
+  background: color-mix(in srgb, var(--genui-accent) 16%, var(--genui-surface));
+}
+
+/* --------------------------------------------------------------------------
+ * 5. Diff Lens: Unified & Side-by-Side Syntax-Colored Patch View
+ * -------------------------------------------------------------------------- */
+
+.genui-diff-container {
+  font-family: var(--genui-font-mono);
+  font-size: 12px;
+  border-radius: var(--genui-radius-md);
+  overflow: hidden;
+  border: 1px solid var(--genui-border);
+  background: color-mix(in srgb, var(--genui-bg-void) 76%, var(--genui-surface));
+}
+
+.genui-diff-filebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--genui-surface) 92%, transparent);
+  border-bottom: 1px solid var(--genui-border);
+}
+
+.genui-diff-stats {
+  display: inline-flex;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.genui-diff-stat-add {
+  color: #34d399;
+}
+
+.genui-diff-stat-del {
+  color: #f87171;
+}
+
+.genui-diff-lines {
+  display: flex;
+  flex-direction: column;
+  overflow-x: auto;
+}
+
+.genui-diff-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--genui-border);
+}
+
+.genui-diff-pane {
+  overflow-x: auto;
+}
+
+.genui-diff-pane + .genui-diff-pane {
+  border-left: 1px solid var(--genui-border);
+}
+
+.genui-diff-row {
+  display: grid;
+  grid-template-columns: 44px 20px minmax(0, 1fr);
+  padding: 2px 10px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.genui-diff-row[data-kind="hunk"] {
+  color: var(--genui-accent);
+  background: color-mix(in srgb, var(--genui-accent) 10%, transparent);
+}
+
+.genui-diff-row[data-kind="add"] {
+  color: #d1fae5;
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.genui-diff-row[data-kind="del"] {
+  color: #fee2e2;
+  background: rgba(239, 68, 68, 0.16);
+}
+
+.genui-diff-lineno {
+  color: var(--genui-text-secondary);
+  opacity: 0.65;
+  user-select: none;
+}
+
+/* --------------------------------------------------------------------------
+ * 6. SEP-1865 MCP App Origin-Isolated Iframe Host
+ * -------------------------------------------------------------------------- */
+
+.genui-mcp-host {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.genui-mcp-frame-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: var(--genui-radius-lg);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--genui-bg-void) 70%, var(--genui-surface));
+}
+
+.genui-mcp-frame-wrap--bordered {
+  border: 1px solid var(--genui-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+
+.genui-mcp-iframe {
+  display: block;
+  width: 100%;
+  height: 360px;
+  min-height: 150px;
+  max-height: 900px;
+  border: 0;
+  background: transparent;
+  transition: height 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.genui-mcp-origin-pill {
+  font-family: var(--genui-font-mono);
+  font-size: 11px;
+  color: var(--genui-text-secondary);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--genui-bg-void) 60%, transparent);
+  border: 1px solid var(--genui-border);
+}
+
+/* --------------------------------------------------------------------------
+ * 7. OS-Trusted Approval Gate Banner (Strictly Host-Chrome Only)
+ * -------------------------------------------------------------------------- */
+
+.genui-approval-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.genui-approval-stack:empty {
+  display: none;
+}
+
+.genui-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--genui-radius-lg);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--genui-surface) 94%, #f59e0b 6%),
+    color-mix(in srgb, var(--genui-bg-void) 92%, #ef4444 8%)
+  );
+  border: 1.5px solid rgba(245, 158, 11, 0.55);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.35),
+    0 0 0 1px rgba(245, 158, 11, 0.14);
+  color: var(--genui-text-primary);
+  font-family: var(--genui-font-sans);
+}
+
+.genui-approval-card[data-severity="critical"] {
+  border-color: rgba(244, 63, 94, 0.78);
+}
+
+.genui-approval-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.genui-approval-shield {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #fcd34d;
+}
+
+.genui-approval-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.genui-approval-summary {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--genui-text-secondary);
+  line-height: 1.45;
+}
+
+.genui-approval-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.genui-approval-tool {
+  font-family: var(--genui-font-mono);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--genui-border);
+  color: var(--genui-accent);
+}
+
+.genui-approval-countdown {
+  font-family: var(--genui-font-mono);
+  font-size: 11.5px;
+  color: #fde68a;
+  margin-left: auto;
+}
+
+.genui-approval-args {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--genui-radius-sm);
+  background: rgba(5, 8, 14, 0.62);
+  border: 1px solid var(--genui-border);
+  font-family: var(--genui-font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--genui-text-primary);
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.genui-approval-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.genui-btn--allow-once {
+  background: #10b981;
+  border-color: #34d399;
+  color: #03150e;
+}
+
+.genui-btn--allow-lease {
+  background: color-mix(in srgb, var(--genui-accent) 22%, var(--genui-surface));
+  border-color: var(--genui-accent);
+  color: var(--genui-text-primary);
+}
+
+.genui-btn--deny {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.52);
+  color: #fecaca;
+}
+
+.genui-approval-error {
+  font-size: 12px;
+  color: #fca5a5;
+}
