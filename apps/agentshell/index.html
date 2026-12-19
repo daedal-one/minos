@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="it" data-theme="dark" data-topology="orbital-cluster" data-density="comfortable" data-lens-nav="floating-pills" data-font-preset="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MinOS · AgentShell (minosd/v1)</title>
+  <link rel="stylesheet" href="./styles/core.css" />
+</head>
+<body>
+  <!-- Half-Resolution (0.5x DPR) WebGL2 Ambient Shader Stage -->
+  <canvas id="webgl-stage-canvas" class="stage-canvas" aria-hidden="true"></canvas>
+  <!-- Full-DPR Canvas2D FX Overlay (Orizzonte Voice, Thought Motes, Bezier Threads, Crimson Pop Ring) -->
+  <canvas id="fx-overlay-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+
+  <div id="app-shell" class="app-shell" data-view-mode="hub">
+    <!-- Top OS Status & Trust Bar -->
+    <header id="top-bar" class="top-bar" role="banner">
+      <div class="topbar-left">
+        <div class="popover-anchor">
+          <button type="button" id="room-switcher-btn" class="glass-pill room-pill" aria-haspopup="true" aria-expanded="false">
+            <span class="minos-mark" aria-hidden="true">◈</span>
+            <span id="active-room-icon" class="room-icon">✦</span>
+            <span id="active-room-title" class="room-title">LAIF</span>
+            <span class="chevron" aria-hidden="true">▾</span>
+          </button>
+          <div id="room-popover" class="glass-popover room-popover" hidden></div>
+        </div>
+
+        <div id="focus-budget-pill" class="meta-pill" title="Budget Organic Focus attivo nella stanza">
+          Focus 100%
+        </div>
+
+        <div id="transport-pill" class="meta-pill transport-pill" title="Stato protocollo minosd/v1 e Idle FPS Governor">
+          <span id="transport-dot" class="status-dot is-online"></span>
+          <span id="transport-label">minosd/v1</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <!-- Protected OS Trust Anchor 1: Active UXP Lease & Middle-Click Panic Revoke -->
+        <div class="popover-anchor" data-trust-anchor="panic-revoke">
+          <button
+            type="button"
+            id="lease-badge-btn"
+            class="trust-pill lease-pill"
+            title="UXP Capability Leases · Clic centrale o Shift+Clic per Panic Revoke immediato"
+          >
+            <span class="bolt-icon" aria-hidden="true">⚡</span>
+            <span id="lease-count-label">4 Leases</span>
+          </button>
+          <div id="lease-popover" class="glass-popover lease-popover" hidden></div>
+        </div>
+
+        <!-- Protected OS Trust Anchor 2: UI Adaptation Undo / Safe-Mode Factory Reset -->
+        <div id="ui-reset-pill" class="trust-pill ui-adapted-pill" data-trust-anchor="reset-ui">
+          <span id="ui-rev-badge" class="ui-rev-label">UI v1</span>
+          <button type="button" id="ui-undo-btn" class="inline-pill-btn" hidden title="Annulla ultima modifica UI">
+            Undo
+          </button>
+          <button type="button" id="ui-reset-btn" class="inline-pill-btn" title="Safe-Mode Factory Reset (Ctrl+Alt+R)">
+            Reset
+          </button>
+        </div>
+
+        <button
+          type="button"
+          id="customize-ui-btn"
+          class="glass-pill action-pill"
+          title="Apri Studio Personalizzazione Spaziale UI"
+          aria-expanded="false"
+        >
+          <span aria-hidden="true">◐</span>
+          <span class="hide-compact">Personalizza</span>
+        </button>
+
+        <button
+          type="button"
+          id="hood-latch-btn"
+          class="glass-pill icon-pill"
+          title="Terminale PTY & Traccia Harness (Ctrl+`)"
+          aria-label="Terminale e Traccia"
+        >
+          &gt;_
+        </button>
+
+        <button
+          type="button"
+          id="topbar-mic-btn"
+          class="glass-pill icon-pill"
+          title="Push-to-Talk Orizzonte (Tieni premuto Spazio)"
+          aria-label="Microfono Orizzonte"
+        >
+          🎙
+        </button>
+
+        <time id="topbar-clock" class="clock-pill">12:00</time>
+      </div>
+    </header>
+
+    <!-- Protected OS Trust Anchor 3: Global Approval Gate Slot (visible in Hub when pending) -->
+    <section
+      id="global-approval-slot"
+      class="global-approval-slot"
+      data-trust-anchor="approval-slot"
+      aria-live="assertive"
+    ></section>
+
+    <!-- Main Spatial Stage: Morphs smoothly between Hub Topologies and Split Detail -->
+    <main id="spatial-workspace" class="spatial-workspace">
+      <!-- Hub Mode Spatial Bubble Field -->
+      <section id="hub-stage" class="hub-stage" aria-label="Spazio Bolle Attive">
+        <div id="bubble-nodes-layer" class="bubble-nodes-layer"></div>
+        <!-- Structured Workspace Overview Panel shown alongside Left Dock Rail in `docked-columns` -->
+        <aside id="columns-overview-panel" class="columns-overview-panel" hidden></aside>
+      </section>
+
+      <!-- Split Detail Mode: Left Bubble Rail + Right Lens Whiteboard -->
+      <section id="detail-stage" class="detail-stage" aria-label="Dettaglio Bolla e Lenti" hidden>
+        <aside id="detail-left-rail" class="detail-left-rail">
+          <div id="detail-hero-card" class="detail-hero-card"></div>
+          <div id="detail-messages" class="detail-messages" role="log" aria-live="polite"></div>
+          <div id="detail-siblings" class="detail-siblings"></div>
+        </aside>
+
+        <section id="detail-right-stage" class="detail-right-stage">
+          <div id="detail-approval-container" class="detail-approval-container"></div>
+          <div class="lens-workspace-shell">
+            <nav id="lens-nav-bar" class="lens-nav-bar" aria-label="Lenti aperte"></nav>
+            <div id="lens-surface-container" class="lens-surface-container"></div>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <!-- Bottom Spatial Chrome: Sediment Tray + Omni Voice/Command Capsule + Undo Toasts -->
+    <footer class="bottom-chrome">
+      <!-- Bottom-Left: Sediment Archive Tray -->
+      <div class="sediment-zone popover-anchor">
+        <button
+          type="button"
+          id="sediment-tray-btn"
+          class="glass-pill sediment-pill"
+          aria-haspopup="true"
+          aria-expanded="false"
+          title=" Bolle archiviate o spostate in Sediment per overflow capacità"
+        >
+          <span class="sediment-icon" aria-hidden="true">⏷</span>
+          <span>Sediment</span>
+          <span id="sediment-count-badge" class="count-chip">0</span>
+        </button>
+        <div id="sediment-popover" class="glass-popover sediment-popover" hidden></div>
+      </div>
+
+      <!-- Protected OS Trust Anchor 4: Omni Command & Orizzonte Voice Capsule -->
+      <form
+        id="omni-form"
+        class="omni-capsule"
+        data-trust-anchor="omni-input"
+        autocomplete="off"
+      >
+        <button
+          type="button"
+          id="omni-mode-btn"
+          class="omni-context-chip"
+          title="Clicca per alternare invio alla bolla attiva o creazione nuova bolla (+)"
+        >
+          <span id="omni-context-label">✦ Email Davide</span>
+        </button>
+
+        <input
+          id="omni-input"
+          class="omni-input"
+          type="text"
+          placeholder="Scrivi un intento, +Nuova bolla, o 'personalizza ui'…"
+          aria-label="Comando Omni o messaggio alla bolla attiva"
+        />
+
+        <span id="voice-hint-chip" class="voice-hint-chip">Hold Space</span>
+
+        <button
+          type="button"
+          id="omni-voice-btn"
+          class="omni-voice-orb"
+          title="Tieni premuto per parlare (Orizzonte Voice)"
+          aria-label="Parla con Orizzonte"
+        >
+          <span class="orb-core"></span>
+        </button>
+
+        <button type="submit" class="omni-send-btn" title="Invia (Invio)" aria-label="Invia">
+          ↵
+        </button>
+      </form>
+
+      <!-- Bottom-Right: 8-Second Hold-to-Pop Undo & System Toasts -->
+      <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+    </footer>
+
+    <!-- Personalization Studio Slide-Over Drawer -->
+    <aside
+      id="personalization-studio-drawer"
+      class="studio-drawer"
+      aria-label="Studio Personalizzazione UI"
+      hidden
+    ></aside>
+
+    <!-- Hood-Latch Global Quake Supervisor Slot -->
+    <div id="supervisor-overlay-slot"></div>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
