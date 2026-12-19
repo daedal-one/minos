@@ -1,0 +1,34 @@
+[package]
+name = "minosd"
+description = "Shared MinOS session, bubble, Generative UI / MCP Apps, PTY, and guarded UI adaptation daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "minosd"
+path = "src/bin/minosd.rs"
+
+[[bin]]
+name = "minosctl"
+path = "src/bin/minosctl.rs"
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+getrandom = "0.3"
+minos-harness = { path = "../minos-harness" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

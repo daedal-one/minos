@@ -1,0 +1,23 @@
+[package]
+name = "minos-harness"
+description = "Multi-harness execution abstraction, Focus-% scheduler, and normalized session trace store for MinOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+getrandom = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
