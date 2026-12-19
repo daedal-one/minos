@@ -8,6 +8,7 @@ members = [
     "crates/uxp-boot",
     "crates/minos-harness",
     "crates/minosd",
+    "crates/minos-agentshell-session",
 ]
 
 [workspace.package]
