@@ -168,21 +168,31 @@ EOF
   cp "$SDBOOT" "$REPO_DIR/ukis/systemd-boot${EFI_ARCH}.efi"
 else
   echo "Syncing MinOS + UXP sources to remote Linux builder ($REMOTE_HOST) and building Gen $GEN..."
+  RSYNC_PROGRESS=(--progress)
+  if rsync --info=progress2 --version >/dev/null 2>&1; then
+    RSYNC_PROGRESS=(--info=progress2)
+  fi
+  REMOTE_REPO="$(ssh "$REMOTE_HOST" 'mkdir -p "$HOME/.cache/minos-os-repo" && printf "%s" "$HOME/.cache/minos-os-repo"')"
   REMOTE_KEYS="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-pubkeys-XXXXXX")"
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
   REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\'' '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
-  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' && chmod 0700 '$REMOTE_BASE' '$REMOTE_KEYS'"
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' && chmod 0700 '$REMOTE_BASE' '$REMOTE_KEYS'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
   rsync -az --chmod=F600,D700 "$PUBLISHER_DIR/" "$REMOTE_HOST:$REMOTE_KEYS/"
-  [ -d "$REPO_DIR" ] && rsync -az "$REPO_DIR/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
+  if [ -d "$REPO_DIR" ] && ! ssh "$REMOTE_HOST" "[ -f '$REMOTE_REPO/channels/$ARCH/$CHANNEL.json' ]"; then
+    echo "Seeding remote repo cache ($REMOTE_HOST:$REMOTE_REPO) from local $REPO_DIR..."
+    rsync -a "${RSYNC_PROGRESS[@]}" "$REPO_DIR/" "$REMOTE_HOST:$REMOTE_REPO/"
+  fi
 
-  ssh "$REMOTE_HOST" "chmod +x '$REMOTE_BASE/minos/scripts/publish-update.sh' && '$REMOTE_BASE/minos/scripts/publish-update.sh' --gen '$GEN' --publisher-keys '$REMOTE_KEYS' --repo '$REMOTE_BASE/repo' --channel '$CHANNEL' --arch '$ARCH'"
-  mkdir -p "$REPO_DIR"
-  rsync -az "$REMOTE_HOST:$REMOTE_BASE/repo/" "$REPO_DIR/"
+  ssh "$REMOTE_HOST" "chmod +x '$REMOTE_BASE/minos/scripts/publish-update.sh' && '$REMOTE_BASE/minos/scripts/publish-update.sh' --gen '$GEN' --publisher-keys '$REMOTE_KEYS' --repo '$REMOTE_REPO' --channel '$CHANNEL' --arch '$ARCH'"
   # Immediately scrub the OS Publisher seed from the remote builder after signing
   ssh "$REMOTE_HOST" "rm -rf '$REMOTE_KEYS'"
+
+  echo "Syncing published Generation $GEN repository to local $REPO_DIR..."
+  mkdir -p "$REPO_DIR"
+  rsync -a "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
 fi
 
 if [ -n "$SYNC_DEST" ]; then

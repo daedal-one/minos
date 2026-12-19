@@ -39,13 +39,25 @@ if [ ! -f "$PUBLISHER_DIR/publisher.seed" ] && [ ! -f "$PUBLISHER_DIR/publisher/
   "$MINOS_REPO/scripts/generate-keys.sh" "$PUBLISHER_DIR"
 fi
 
+RSYNC_PROGRESS=(--progress)
+if rsync --info=progress2 --version >/dev/null 2>&1; then
+  RSYNC_PROGRESS=(--info=progress2)
+fi
+
 # 1. Ensure Generation 1 OS-Publisher-signed repository exists in ~/UXP-Shared/os
 if [ ! -f "$REPO_DIR/releases/gen-1.json" ]; then
-  echo "Publishing OS-Publisher-signed Generation 1 repository into $REPO_DIR..."
-  if [ -n "$REMOTE_HOST" ]; then
-    "$MINOS_REPO/scripts/publish-update.sh" --gen 1 --publisher-keys "$PUBLISHER_DIR" --repo "$REPO_DIR" --remote "$REMOTE_HOST"
+  if [ -n "$REMOTE_HOST" ] && ssh "$REMOTE_HOST" '[ -f "$HOME/.cache/minos-os-repo/releases/gen-1.json" ]'; then
+    REMOTE_REPO="$(ssh "$REMOTE_HOST" 'printf "%s" "$HOME/.cache/minos-os-repo"')"
+    echo "Resuming Generation 1 sync from remote cache ($REMOTE_HOST:$REMOTE_REPO) -> $REPO_DIR..."
+    mkdir -p "$REPO_DIR"
+    rsync -a "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
   else
-    "$MINOS_REPO/scripts/publish-update.sh" --gen 1 --publisher-keys "$PUBLISHER_DIR" --repo "$REPO_DIR"
+    echo "Publishing OS-Publisher-signed Generation 1 repository into $REPO_DIR..."
+    if [ -n "$REMOTE_HOST" ]; then
+      "$MINOS_REPO/scripts/publish-update.sh" --gen 1 --publisher-keys "$PUBLISHER_DIR" --repo "$REPO_DIR" --remote "$REMOTE_HOST"
+    else
+      "$MINOS_REPO/scripts/publish-update.sh" --gen 1 --publisher-keys "$PUBLISHER_DIR" --repo "$REPO_DIR"
+    fi
   fi
 fi
 
@@ -62,25 +74,35 @@ if [ -z "$REMOTE_HOST" ]; then
   chmod 0644 "$OUT_ISO"
 else
   echo "Building bootable x86_64 zero-setup USB installer ISO on $REMOTE_HOST..."
+  REMOTE_REPO="$(ssh "$REMOTE_HOST" 'mkdir -p "$HOME/.cache/minos-os-repo" && printf "%s" "$HOME/.cache/minos-os-repo"')"
   REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
-  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/repo' && chmod 0700 '$REMOTE_BASE'"
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' && chmod 0700 '$REMOTE_BASE'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
-  rsync -az "$REPO_ABS/" "$REMOTE_HOST:$REMOTE_BASE/repo/"
+  LOCAL_GEN1_REL="$(cat "$REPO_ABS/releases/gen-1.json")"
+  REMOTE_GEN1_REL="$(ssh "$REMOTE_HOST" "cat '$REMOTE_REPO/releases/gen-1.json' 2>/dev/null || true")"
+  if [ "$LOCAL_GEN1_REL" != "$REMOTE_GEN1_REL" ]; then
+    echo "Syncing local $REPO_ABS -> remote cache ($REMOTE_REPO)..."
+    rsync -a "${RSYNC_PROGRESS[@]}" "$REPO_ABS/" "$REMOTE_HOST:$REMOTE_REPO/"
+  else
+    echo "Remote repo cache ($REMOTE_REPO) already matches signed Generation 1 — skipping upload!"
+  fi
 
-  REMOTE_ISO="$(ssh "$REMOTE_HOST" "bash -s -- $(printf '%q' "$REMOTE_BASE")" <<'REMOTE_EOF'
+  REMOTE_ISO="$(ssh "$REMOTE_HOST" "bash -s -- $(printf '%q' "$REMOTE_BASE") $(printf '%q' "$REMOTE_REPO")" <<'REMOTE_EOF'
 set -euo pipefail
 export PATH="/nix/var/nix/profiles/default/bin:$PATH"
 REMOTE_DIR="$1"
-MINOS_INSTALLER_REPO="$REMOTE_DIR/repo" nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 \
+REPO_CACHE="$2"
+MINOS_INSTALLER_REPO="$REPO_CACHE" nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 \
   --override-input uxp "path:$REMOTE_DIR/uxp-src" \
   --no-write-lock-file \
   "path:$REMOTE_DIR/minos#packages.x86_64-linux.installer-iso"
 REMOTE_EOF
   )"
   REMOTE_ISO_FILE="$(ssh "$REMOTE_HOST" "ls $(printf '%q' "$REMOTE_ISO")/iso/*.iso | head -n1")"
-  rsync -az --progress "$REMOTE_HOST:$REMOTE_ISO_FILE" "$OUT_ISO"
+  echo "Downloading installer ISO to $OUT_ISO..."
+  rsync -a "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_ISO_FILE" "$OUT_ISO"
 fi
 
 echo ""
