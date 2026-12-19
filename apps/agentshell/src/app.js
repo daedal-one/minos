@@ -155,10 +155,20 @@ export async function bootAgentShell() {
   });
   profileEngine.startTrustChromeWatchdog();
 
+  const rpcCallable = Object.assign((method, params) => rpc.call(method, params), {
+    call: (method, params) => rpc.call(method, params),
+    onEvent: (fn) => rpc.onEvent(fn),
+    subscribe: (fn) => rpc.subscribe(fn),
+    getSnapshot: () => rpc.getSnapshot(),
+  });
+
   // Shared context passed to `./hood-latch/index.js` and `./genui/index.js`
   const pluginCtx = {
-    rpc,
+    rpc: rpcCallable,
+    client: rpc,
     callRpc: (method, params) => rpc.call(method, params),
+    onEvent: (fn) => rpc.onEvent(fn),
+    onDaemonEvent: (fn) => rpc.onEvent(fn),
     getSnapshot: () => state.snapshot,
     getUiProfile: () => profileEngine.getProfile(),
     getActiveRoom: () => getActiveRoom(),
