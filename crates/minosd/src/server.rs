@@ -15,8 +15,8 @@
 use crate::protocol::{
     ApprovalDecision, ApprovalSeverity, CatalogLensKind, DaemonEvent, ERR_NOT_FOUND,
     ERR_PRIVILEGED_UI_ONLY, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES, METHOD_NOT_FOUND,
-    PARSE_ERROR, PROTOCOL_VERSION, PeerRole, RpcError, RpcRequest, RpcResponse, TaskPriority,
-    TaskStatus,
+    NativeStageSlot, PARSE_ERROR, PROTOCOL_VERSION, PeerRole, RpcError, RpcRequest, RpcResponse,
+    TaskPriority, TaskStatus,
 };
 use crate::store::MinosStateStore;
 use crate::ui_guardrails::{CspValidator, UiCspMeta};
@@ -1123,6 +1123,56 @@ pub async fn dispatch_rpc(
                 "ui_revision": ui_rev,
                 "profile": profile,
             }))
+        }
+
+        "minosd.app.list" => Ok(json!({ "apps": store.list_native_apps() })),
+
+        "minosd.app.launch" => {
+            let app_id = req_str(params, "app_id")?;
+            let bubble_id = params.get("bubble_id").and_then(Value::as_str);
+            let target = opt_string(params, "target");
+            let slot = params
+                .get("stage_slot")
+                .and_then(Value::as_str)
+                .map(NativeStageSlot::parse_flexible);
+            let spawn_proc = params
+                .get("spawn_process")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let sess = store.launch_native_app(role, bubble_id, app_id, target, slot, spawn_proc)?;
+            Ok(json!({
+                "revision": store.current_revision(),
+                "app": sess,
+            }))
+        }
+
+        "minosd.app.set_slot" => {
+            let session_id = req_str(params, "session_id")?;
+            let slot_str = req_str(params, "stage_slot")?;
+            let sess = store.set_native_app_slot(session_id, NativeStageSlot::parse_flexible(slot_str))?;
+            Ok(json!({
+                "revision": store.current_revision(),
+                "app": sess,
+            }))
+        }
+
+        "minosd.app.close" => {
+            let session_id = req_str(params, "session_id")?;
+            let closed = store.close_native_app(session_id)?;
+            Ok(json!({ "closed": closed }))
+        }
+
+        "minosd.usb.list" => Ok(json!({ "volumes": store.list_usb_volumes() })),
+
+        "minosd.usb.copy" => {
+            let src = req_str(params, "source_path")?;
+            let volume_id = params.get("volume_id").and_then(Value::as_str);
+            store.copy_file_to_usb(std::path::Path::new(src), volume_id)
+        }
+
+        "minosd.usb.eject" => {
+            let volume_id = req_str(params, "volume_id")?;
+            store.eject_usb_volume(volume_id)
         }
 
         other => Err(RpcError::new(
