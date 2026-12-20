@@ -142,9 +142,37 @@ pub fn parse_gatt_chunk_total(chunk: &[u8], expected_tag: u8) -> Result<u8, Stri
 #[cfg(unix)]
 mod bluez {
     use super::*;
-    use zbus::{Array, Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Str, Type, Variant};
+    use tokio::sync::Mutex as AsyncMutex;
+    use zbus::{
+        Array, Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Str, Type, Variant,
+        fdo::ObjectManager, interface,
+    };
 
     type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+
+    const UXP_GATT_APP_PATH: &str = "/org/minos/uxp";
+    const UXP_GATT_PROFILE_PATH: &str = "/org/minos/uxp/gatt_profile";
+
+    struct UxpBleGattProfile;
+
+    #[interface(name = "org.bluez.GattProfile1")]
+    impl UxpBleGattProfile {
+        fn release(&self) {}
+
+        #[zbus(property, name = "UUIDs")]
+        fn uuids(&self) -> Vec<String> {
+            vec![BLE_QUICKSTART_SERVICE_UUID.to_string()]
+        }
+    }
+
+    struct ActiveScanSession {
+        conn: Connection,
+        adapter_path: Option<String>,
+        gatt_app_registered: bool,
+    }
+
+    static ACTIVE_SCAN_SESSION: LazyLock<AsyncMutex<Option<ActiveScanSession>>> =
+        LazyLock::new(|| AsyncMutex::new(None));
 
     async fn system_bus() -> Result<Connection, String> {
         if !Path::new("/run/dbus/system_bus_socket").exists()
@@ -155,6 +183,56 @@ mod bluez {
         Connection::system()
             .await
             .map_err(|e| format!("D-Bus system connection failed: {e}"))
+    }
+
+    async fn register_gatt_profile_app(conn: &Connection, adapter_path: &str) -> bool {
+        let _ = conn.object_server().at(UXP_GATT_APP_PATH, ObjectManager).await;
+        let _ = conn
+            .object_server()
+            .at(UXP_GATT_PROFILE_PATH, UxpBleGattProfile)
+            .await;
+        let Ok(app_obj) = ObjectPath::try_from(UXP_GATT_APP_PATH) else {
+            return false;
+        };
+        let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            conn.call_method(
+                Some("org.bluez"),
+                adapter_path,
+                Some("org.bluez.GattManager1"),
+                "RegisterApplication",
+                &(app_obj, opts),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if msg.contains("AlreadyExists") {
+                    true
+                } else {
+                    tracing::debug!("[ble-quickstart] GattManager1.RegisterApplication skipped: {e}");
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    async fn ensure_scan_session() -> Result<Connection, String> {
+        let mut guard = ACTIVE_SCAN_SESSION.lock().await;
+        if let Some(sess) = guard.as_ref() {
+            return Ok(sess.conn.clone());
+        }
+        let conn = system_bus().await?;
+        *guard = Some(ActiveScanSession {
+            conn: conn.clone(),
+            adapter_path: None,
+            gatt_app_registered: false,
+        });
+        Ok(conn)
     }
 
     async fn get_managed_objects(conn: &Connection) -> Result<ManagedObjects, String> {
@@ -201,9 +279,19 @@ mod bluez {
             .find(|(_, ifaces)| ifaces.contains_key("org.bluez.Adapter1"))?;
         let adapter_str = adapter_path.as_str().to_string();
 
+        {
+            let mut guard = ACTIVE_SCAN_SESSION.lock().await;
+            if let Some(sess) = guard.as_mut() {
+                sess.adapter_path = Some(adapter_str.clone());
+                if !sess.gatt_app_registered {
+                    sess.gatt_app_registered = register_gatt_profile_app(conn, &adapter_str).await;
+                }
+            }
+        }
+
         if let Some(props) = adapter_ifaces.get("org.bluez.Adapter1") {
-            if prop_bool(props, "Powered") == Some(false) {
-                let _ = conn
+            if prop_bool(props, "Powered") == Some(false)
+                && let Err(e) = conn
                     .call_method(
                         Some("org.bluez"),
                         adapter_str.as_str(),
@@ -211,26 +299,33 @@ mod bluez {
                         "Set",
                         &("org.bluez.Adapter1", "Powered", Variant::from(true)),
                     )
-                    .await;
+                    .await
+            {
+                eprintln!("[ble-quickstart] Failed to power on BlueZ adapter {adapter_str}: {e}");
             }
-            if prop_bool(props, "Discovering") != Some(true) {
-                let mut filter: HashMap<&str, Variant<'_>> = HashMap::new();
-                filter.insert("Transport", Variant::from("le"));
-                let mut uuids = Array::new(Str::SIGNATURE);
-                let _ = uuids.append(Variant::from(BLE_QUICKSTART_SERVICE_UUID));
-                filter.insert("UUIDs", Variant::Array(uuids));
-                filter.insert("DuplicateData", Variant::from(true));
 
-                let _ = conn
-                    .call_method(
-                        Some("org.bluez"),
-                        adapter_str.as_str(),
-                        Some("org.bluez.Adapter1"),
-                        "SetDiscoveryFilter",
-                        &(filter,),
-                    )
-                    .await;
-                let _ = conn
+            let mut filter: HashMap<&str, Variant<'_>> = HashMap::new();
+            filter.insert("Transport", Variant::from("le"));
+            let mut uuids = Array::new(Str::SIGNATURE);
+            let _ = uuids.append(Variant::from(BLE_QUICKSTART_SERVICE_UUID));
+            filter.insert("UUIDs", Variant::Array(uuids));
+            filter.insert("DuplicateData", Variant::from(true));
+
+            if let Err(e) = conn
+                .call_method(
+                    Some("org.bluez"),
+                    adapter_str.as_str(),
+                    Some("org.bluez.Adapter1"),
+                    "SetDiscoveryFilter",
+                    &(filter,),
+                )
+                .await
+            {
+                eprintln!("[ble-quickstart] SetDiscoveryFilter(le) failed on {adapter_str}: {e}");
+            }
+
+            if prop_bool(props, "Discovering") != Some(true)
+                && let Err(e) = conn
                     .call_method(
                         Some("org.bluez"),
                         adapter_str.as_str(),
@@ -238,16 +333,58 @@ mod bluez {
                         "StartDiscovery",
                         &(),
                     )
-                    .await;
+                    .await
+            {
+                let msg = e.to_string();
+                if !msg.contains("InProgress") {
+                    eprintln!("[ble-quickstart] StartDiscovery failed on {adapter_str}: {e}");
+                }
             }
         }
         Some(adapter_str)
     }
 
     pub async fn stop_discovery_best_effort() {
-        let Ok(conn) = system_bus().await else {
-            return;
+        let prev = {
+            let mut guard = ACTIVE_SCAN_SESSION.lock().await;
+            guard.take()
         };
+        let conn = match prev {
+            Some(sess) => {
+                if sess.gatt_app_registered
+                    && let Some(ref adapter_path) = sess.adapter_path
+                    && let Ok(app_obj) = ObjectPath::try_from(UXP_GATT_APP_PATH)
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        sess.conn.call_method(
+                            Some("org.bluez"),
+                            adapter_path.as_str(),
+                            Some("org.bluez.GattManager1"),
+                            "UnregisterApplication",
+                            &(app_obj,),
+                        ),
+                    )
+                    .await;
+                }
+                sess.conn
+            }
+            None => match system_bus().await {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        };
+        let tracked_paths: Vec<String> = BLE_DEVICE_PATHS
+            .lock()
+            .ok()
+            .map(|mut m| m.drain().map(|(_, p)| p).collect())
+            .unwrap_or_default();
+        if let Ok(mut cache) = BLE_BEACON_CACHE.lock() {
+            cache.clear();
+        }
+        for dev_path in tracked_paths {
+            disconnect_device_best_effort(&conn, &dev_path).await;
+        }
         let Ok(objects) = get_managed_objects(&conn).await else {
             return;
         };
@@ -268,7 +405,25 @@ mod bluez {
         }
     }
 
-    fn find_uxp_device_paths(objects: &ManagedObjects) -> Vec<(String, bool, bool)> {
+    fn device_le_connected(
+        ifaces: &HashMap<String, HashMap<String, OwnedVariant>>,
+        objects: &ManagedObjects,
+        dev_path: &str,
+    ) -> bool {
+        if let Some(le_props) = ifaces.get("org.bluez.Bearer.LE1") {
+            return prop_bool(le_props, "Connected").unwrap_or(false);
+        }
+        let dev_connected = ifaces
+            .get("org.bluez.Device1")
+            .and_then(|p| prop_bool(p, "Connected"))
+            .unwrap_or(false);
+        // Never mistake a Classic BR/EDR audio connection (`Device1.Connected == true` with zero
+        // GATT characteristics) for an active BLE GATT link.
+        dev_connected
+            && find_gatt_char_path(objects, dev_path, BLE_CHAR_BEACON_INFO_UUID).is_some()
+    }
+
+    fn find_uxp_device_paths(objects: &ManagedObjects) -> Vec<(String, bool)> {
         let mut out = Vec::new();
         for (path, ifaces) in objects {
             let Some(dev_props) = ifaces.get("org.bluez.Device1") else {
@@ -279,9 +434,9 @@ mod bluez {
                 .iter()
                 .any(|u| u.eq_ignore_ascii_case(BLE_QUICKSTART_SERVICE_UUID));
             if has_uxp {
-                let connected = prop_bool(dev_props, "Connected").unwrap_or(false);
-                let resolved = prop_bool(dev_props, "ServicesResolved").unwrap_or(false);
-                out.push((path.as_str().to_string(), connected, resolved));
+                let dev_str = path.as_str().to_string();
+                let le_connected = device_le_connected(ifaces, objects, &dev_str);
+                out.push((dev_str, le_connected));
             }
         }
         out
@@ -309,73 +464,193 @@ mod bluez {
         None
     }
 
+    fn is_benign_connect_err(err_msg: &str) -> bool {
+        err_msg.contains("AlreadyConnected") || err_msg.contains("InProgress")
+    }
+
+    /// Connect strictly over Bluetooth Low Energy (GATT) — NEVER over Classic BR/EDR (`a2dp-source`
+    /// / `Hands-Free`), which dual-mode peers like macOS also advertise on the same controller.
     async fn connect_and_resolve_gatt(
         conn: &Connection,
         dev_path: &str,
     ) -> Result<ManagedObjects, String> {
         let initial = get_managed_objects(conn).await?;
-        let (connected, resolved) = initial
+        let dev_ifaces = initial
             .iter()
             .find(|(p, _)| p.as_str() == dev_path)
-            .and_then(|(_, ifaces)| ifaces.get("org.bluez.Device1"))
-            .map(|pr| {
-                (
-                    prop_bool(pr, "Connected").unwrap_or(false),
-                    prop_bool(pr, "ServicesResolved").unwrap_or(false),
-                )
-            })
-            .unwrap_or((false, false));
+            .map(|(_, ifaces)| ifaces);
+        let has_le_bearer = dev_ifaces.is_some_and(|i| i.contains_key("org.bluez.Bearer.LE1"));
+        let le_connected = dev_ifaces
+            .is_some_and(|i| device_le_connected(i, &initial, dev_path));
+        let has_beacon_char =
+            find_gatt_char_path(&initial, dev_path, BLE_CHAR_BEACON_INFO_UUID).is_some();
 
-        if !connected {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(6),
-                conn.call_method(
-                    Some("org.bluez"),
-                    dev_path,
-                    Some("org.bluez.Device1"),
-                    "Connect",
-                    &(),
-                ),
-            )
-            .await
-            .map_err(|_| "Bluetooth LE connection timed out.".to_string())?
-            .map_err(|e| format!("Bluetooth LE connect failed: {e}"))?;
-        }
-
-        if resolved {
+        if le_connected && has_beacon_char {
             return Ok(initial);
         }
 
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let objs = get_managed_objects(conn).await?;
-            let is_resolved = objs
-                .iter()
-                .find(|(p, _)| p.as_str() == dev_path)
-                .and_then(|(_, ifaces)| ifaces.get("org.bluez.Device1"))
-                .and_then(|pr| prop_bool(pr, "ServicesResolved"))
-                .unwrap_or(false);
-            if is_resolved {
-                return Ok(objs);
+        // 1. Force PreferredBearer="le" when supported by BlueZ (`Experimental = true`).
+        let _ = conn
+            .call_method(
+                Some("org.bluez"),
+                dev_path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.bluez.Device1", "PreferredBearer", Variant::from("le")),
+            )
+            .await;
+
+        if !le_connected {
+            let mut connected_ok = false;
+            let mut last_err = String::new();
+
+            // 2a. Prefer explicit LE bearer (`org.bluez.Bearer.LE1.Connect`) when available.
+            if has_le_bearer {
+                match tokio::time::timeout(
+                    Duration::from_secs(6),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        dev_path,
+                        Some("org.bluez.Bearer.LE1"),
+                        "Connect",
+                        &(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => connected_ok = true,
+                    Ok(Err(e)) if is_benign_connect_err(&e.to_string()) => connected_ok = true,
+                    Ok(Err(e)) => {
+                        last_err = format!("Bearer.LE1.Connect: {e}");
+                    }
+                    Err(_) => {
+                        last_err = "Bearer.LE1.Connect timed out".into();
+                    }
+                }
+            }
+
+            // 2b. Connect specifically to our registered LE `GattProfile1` UUID via `ConnectProfile`
+            // so BlueZ never selects BR/EDR A2DP/HFP profiles on dual-mode MacBooks.
+            if !connected_ok {
+                match tokio::time::timeout(
+                    Duration::from_secs(6),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        dev_path,
+                        Some("org.bluez.Device1"),
+                        "ConnectProfile",
+                        &(BLE_QUICKSTART_SERVICE_UUID,),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => connected_ok = true,
+                    Ok(Err(e)) if is_benign_connect_err(&e.to_string()) => connected_ok = true,
+                    Ok(Err(e)) => {
+                        last_err = format!("ConnectProfile(UXP-BLE): {e}");
+                    }
+                    Err(_) => {
+                        last_err = "ConnectProfile(UXP-BLE) timed out".into();
+                    }
+                }
+            }
+
+            // 2c. Final fallback (with PreferredBearer="le" set above) for pure-LE single-mode peers.
+            if !connected_ok {
+                match tokio::time::timeout(
+                    Duration::from_secs(6),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        dev_path,
+                        Some("org.bluez.Device1"),
+                        "Connect",
+                        &(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if is_benign_connect_err(&e.to_string()) => {}
+                    Ok(Err(e)) => {
+                        let msg = format!("Bluetooth LE connect failed ({last_err}; Device1.Connect: {e})");
+                        eprintln!("[ble-quickstart] {dev_path}: {msg}");
+                        return Err(msg);
+                    }
+                    Err(_) => {
+                        let msg = format!("Bluetooth LE connection timed out ({last_err}).");
+                        eprintln!("[ble-quickstart] {dev_path}: {msg}");
+                        return Err(msg);
+                    }
+                }
             }
         }
-        Err("Timed out resolving Bluetooth GATT services.".into())
+
+        // Wait until the actual UXP GATT characteristics (`0992`) appear in ObjectManager —
+        // `Device1.ServicesResolved` alone can already be `true` from cached BR/EDR SDP records!
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < deadline {
+            let objs = get_managed_objects(conn).await?;
+            if find_gatt_char_path(&objs, dev_path, BLE_CHAR_BEACON_INFO_UUID).is_some() {
+                return Ok(objs);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let msg = "Timed out waiting for UXP BLE GATT characteristics to resolve.".to_string();
+        eprintln!("[ble-quickstart] {dev_path}: {msg}");
+        Err(msg)
     }
 
     async fn disconnect_device_best_effort(conn: &Connection, dev_path: &str) {
-        let _ = ObjectPath::try_from(dev_path);
-        let _ = tokio::time::timeout(
+        let has_le_bearer = get_managed_objects(conn)
+            .await
+            .ok()
+            .and_then(|objs| {
+                objs.into_iter()
+                    .find(|(p, _)| p.as_str() == dev_path)
+                    .map(|(_, ifaces)| ifaces.contains_key("org.bluez.Bearer.LE1"))
+            })
+            .unwrap_or(false);
+
+        if has_le_bearer {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                conn.call_method(
+                    Some("org.bluez"),
+                    dev_path,
+                    Some("org.bluez.Bearer.LE1"),
+                    "Disconnect",
+                    &(),
+                ),
+            )
+            .await;
+            return;
+        }
+
+        // Disconnect only the UXP BLE GATT profile so we don't drop unrelated Classic audio links.
+        let res = tokio::time::timeout(
             Duration::from_secs(2),
             conn.call_method(
                 Some("org.bluez"),
                 dev_path,
                 Some("org.bluez.Device1"),
-                "Disconnect",
-                &(),
+                "DisconnectProfile",
+                &(BLE_QUICKSTART_SERVICE_UUID,),
             ),
         )
         .await;
+        if !matches!(res, Ok(Ok(_))) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                conn.call_method(
+                    Some("org.bluez"),
+                    dev_path,
+                    Some("org.bluez.Device1"),
+                    "Disconnect",
+                    &(),
+                ),
+            )
+            .await;
+        }
     }
 
     async fn gatt_read_value(conn: &Connection, char_path: &str) -> Result<Vec<u8>, String> {
@@ -442,10 +717,12 @@ mod bluez {
     }
 
     pub async fn scan_and_submit_candidates(agent_sock: &Path) -> Vec<PairingCandidate> {
-        let Ok(conn) = system_bus().await else {
+        let Ok(conn) = ensure_scan_session().await else {
             return Vec::new();
         };
         let Ok(mut objects) = get_managed_objects(&conn).await else {
+            // Reset cached D-Bus connection if system bus restarted.
+            let _ = ACTIVE_SCAN_SESSION.lock().await.take();
             return Vec::new();
         };
         if ensure_adapter_discovering(&conn, &objects).await.is_none() {
@@ -462,7 +739,7 @@ mod bluez {
         }
 
         let mut found = Vec::new();
-        for (dev_path, was_connected, _) in uxp_devs {
+        for (dev_path, was_le_connected) in uxp_devs {
             if let Ok(cache) = BLE_BEACON_CACHE.lock()
                 && let Some((cached_opt, ts)) = cache.get(&dev_path)
                 && ts.elapsed() < Duration::from_secs(10)
@@ -479,14 +756,21 @@ mod bluez {
             };
             let cand_opt = if let Some(beacon_char) =
                 find_gatt_char_path(&resolved_objs, &dev_path, BLE_CHAR_BEACON_INFO_UUID)
-                && let Ok(raw) = gatt_read_value(&conn, &beacon_char).await
             {
-                parse_ble_beacon_candidate(&raw, now_unix())
+                match gatt_read_value(&conn, &beacon_char).await {
+                    Ok(raw) => parse_ble_beacon_candidate(&raw, now_unix()),
+                    Err(e) => {
+                        eprintln!("[ble-quickstart] {dev_path}: beacon 0992 read failed: {e}");
+                        None
+                    }
+                }
             } else {
                 None
             };
 
-            if !was_connected {
+            // Only drop the LE link immediately when the peer is NOT in Pairing Mode (`pair: false`).
+            // Keeping the LE GATT link warm for an active Pairing Mode host makes tapping "Pair" instant.
+            if cand_opt.is_none() && !was_le_connected {
                 disconnect_device_best_effort(&conn, &dev_path).await;
             }
 
@@ -511,7 +795,10 @@ mod bluez {
     ) -> Result<serde_json::Value, IdentityError> {
         let map_err = |msg: String| IdentityError::Invite(msg);
 
-        let conn = system_bus().await.map_err(map_err)?;
+        let conn = match ensure_scan_session().await {
+            Ok(c) => c,
+            Err(_) => system_bus().await.map_err(map_err)?,
+        };
         let mut dev_path = BLE_DEVICE_PATHS
             .lock()
             .ok()
