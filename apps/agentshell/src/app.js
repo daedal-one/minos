@@ -1,160 +1,783 @@
 /**
- * MinOS AgentShell — Spatial Host Shell (`src/app.js`)
+ * MinOS AgentShell — Organic Focus Hub & Generative Split Detail Desktop UI
  *
- * Orchestrates:
- * - `MinosdRpcClient` (`ws://.../ws` + HTTP JSON-RPC + seamless offline mock)
- * - `WebGLStage` (`0.5x` DPR WebGL2 4-shader pipeline + 60->8fps Idle Governor + Canvas2D FX)
- * - `ProfileEngine` (4 spatial topologies, 4 nav styles, WCAG AA & Trust Chrome guardrails, Studio)
- * - Zero-conflict dynamic plug-in mounts for `./genui/index.js` & `./hood-latch/index.js`
+ * Restores 100% of the reference prototype's refractive WebGL2 SDF metaball + aurora
+ * shader, typography, spatial morphing, floating whiteboard cards, Bezier light threads,
+ * and Orizzonte glyph-to-light thought dissolution — wired live to `minosd` (`minosd/v1`),
+ * Guarded UI Adaptation, SEP-1865 MCP Apps (`*.views.localhost`), and the hidden
+ * `Ctrl+\`` / `Ctrl+Shift+\`` Hood Latch.
  */
 
-import { MinosdRpcClient, tierForFocus } from './core/rpc-client.js';
-import { WebGLStage } from './stage/webgl-stage.js';
+import { MinosdRpcClient } from './core/rpc-client.js';
+import { IdleFpsGovernor, SHADER_PRESET_INDEX } from './stage/webgl-stage.js';
 import {
-  computeTopologyLayout,
+  hexToRgbVec3,
   parseNaturalUiIntent,
   ProfileEngine,
-  renderPersonalizationStudio,
+  STUDIO_PRESETS,
 } from './adaptation/profile-engine.js';
 
-const ROOM_ICONS = {
-  sparkles: '✦',
-  briefcase: '💼',
-  sun: '☀',
+/* =====================================================================
+   1. CRISP STROKE ICONS
+   ===================================================================== */
+const ICONS = {
+  briefcase: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2.5"/><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3h3A2.5 2.5 0 0 1 16 5.5V7"/><line x1="3" y1="12.5" x2="21" y2="12.5"/></svg>`,
+  search: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.8"/><line x1="16.2" y1="16.2" x2="20.5" y2="20.5"/></svg>`,
+  bulb: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.9.7 1.4 1.6 1.6 2.7h4c.2-1.1.7-2 1.6-2.7A6 6 0 0 0 12 3Z"/></svg>`,
+  mail: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.8 6.5 8.2 6.2 8.2-6.2"/></svg>`,
+  layers: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 21 8 12 13 3 8 12 3"/><polyline points="3 13 12 18 21 13"/><polyline points="3 17.5 12 22.5 21 17.5"/></svg>`,
+  plus: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+  sparkles: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.5 4.5 2.5 6.5 7 7-4.5.5-6.5 2.5-7 7-.5-4.5-2.5-6.5-7-7 4.5-.5 6.5-2.5 7-7Z"/><circle cx="19" cy="18" r="1.4"/></svg>`,
 };
 
-const LENS_ICONS = {
-  todo: '☑',
-  emails: '✉',
-  chart: '📊',
-  pdf: '📄',
-  diff: '±',
-  terminal: '>_',
-  trace: '◈',
-  mcp_app: '⬡',
-};
+const BUBBLE_PALETTE = [
+  { color: [0.16, 0.96, 0.72], colorHex: '#2ef2b8', glowHex: '#22d3ee', icon: 'mail', preview: 'window' },
+  { color: [0.31, 0.61, 1.0],  colorHex: '#4f9cff', glowHex: '#8b5cf6', icon: 'search', preview: 'search' },
+  { color: [0.98, 0.72, 0.24], colorHex: '#fbbf24', glowHex: '#f472b6', icon: 'bulb', preview: 'graph' },
+  { color: [0.64, 0.9, 0.26],  colorHex: '#a3e635', glowHex: '#6366f1', icon: 'layers', preview: 'list' },
+  { color: [0.46, 0.44, 0.95], colorHex: '#7c78f6', glowHex: '#3b2e7e', icon: 'plus', preview: 'none' },
+];
 
-function escHtml(val) {
-  return String(val ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+/* =====================================================================
+   2. RICH PROTOTYPE ROOM & BUBBLE CONTENT (merged live with minosd!)
+   ===================================================================== */
+const createRooms = () => ({
+  laif: {
+    id: 'laif',
+    name: 'Laif',
+    meta: '3 incarichi · 1 in pausa',
+    liveTitle: 'In lavorazione…',
+    liveSub: 'Incrocio Teams e Mail di Davide',
+    callout: 'Torni esattamente\ndove avevi lasciato.',
+    inspiration: {
+      title: 'Ispirazione salvata',
+      body: 'Nuova idea parcheggiata: “analizza report vocali”.',
+      btn: 'Avvia in background',
+      launched: false,
+      targetId: 'report-vocali',
+    },
+    bubbles: [
+      {
+        id: 'email-davide',
+        aliases: ['davide', 'email-davide'],
+        slot: 0,
+        title: 'Email Davide',
+        status: 'active',
+        statusLabel: 'Attivo',
+        icon: 'mail',
+        color: [0.16, 0.96, 0.72],
+        colorHex: '#2ef2b8',
+        glowHex: '#22d3ee',
+        focus: 45,
+        progress: 0.68,
+        preview: 'window',
+        popped: false,
+        summary: 'Conversazione unificata tra Teams e posta + PDF e budget collegati.',
+        defaultView: 'emails',
+        emails: [
+          {
+            id: 'e1',
+            sender: 'Davide R.',
+            source: 'Mail · 14:18',
+            subject: 'Re: Budget Q4 & deck SearchBridge v3',
+            snippet: 'Ti ho allegato il PDF aggiornato: controlli la riga storage prima di giovedì?',
+            unread: true,
+            draft: 'Ciao Davide, confermo giovedì mattina. Sul PDF ho evidenziato la riga storage e aggiunto il confronto latenza di SearchBridge.',
+          },
+          {
+            id: 'e2',
+            sender: 'Davide R.',
+            source: 'Teams · 14:12',
+            subject: 'Conferma veloce su SearchBridge',
+            snippet: '“Mi confermi se il deck va fuori entro giovedì così avviso il cliente?”',
+            unread: true,
+            draft: 'Sì, ti confermo: chiudiamo tutto oggi pomeriggio.',
+          },
+          {
+            id: 'e3',
+            sender: 'Marta B.',
+            source: 'Mail · 11:42',
+            subject: 'Report vocale riunione fornitori',
+            snippet: 'Qui trovi la sintesi dei 3 punti aperti da inserire nel riepilogo settimanale.',
+            unread: false,
+            draft: 'Grazie Marta, l’ho già collegato alla bozza di giovedì.',
+          },
+        ],
+        todos: [
+          { id: 't1', title: 'Confermare invio deck SearchBridge entro giovedì', meta: 'Chiesto sia su Teams che via Mail', done: true, progress: 1 },
+          { id: 't2', title: 'Verificare voce Storage nel PDF Budget Q4', meta: 'Segnalato come scostamento +14%', done: false, progress: 0.55 },
+          { id: 't3', title: 'Inviare risposta unica a Davide', meta: 'Bozza pronta nella vista “Ultime email”', done: false, progress: 0.8 },
+        ],
+        chart: {
+          title: 'Andamento costi infrastruttura Q4',
+          subtitle: 'Vista generata dai numeri del PDF di Davide',
+          unit: '€k',
+          labels: ['Set', 'Ott', 'Nov', 'Dic', 'Gen*', 'Feb*'],
+          seriesA: { name: 'Attuale', data: [14, 16, 18, 22, 24, 26], color: '#2ef2b8' },
+          seriesB: { name: 'Ottimizzato', data: [14, 15, 14, 15, 13, 12], color: '#4f9cff' },
+        },
+        pdf: {
+          filename: 'Budget_Q4_v3.pdf',
+          size: '4.8 MB · 4 pagine',
+          compressedSize: '1.1 MB · 3 pagine',
+          rows: [
+            { label: 'Compute nodi core', val: '€ 11.400', highlight: false },
+            { label: 'Storage replica & backup', val: '€ 6.900 (+14%)', highlight: true },
+            { label: 'Rete & traffico CDN', val: '€ 3.700', highlight: false },
+          ],
+          total: '€ 22.000',
+        },
+      },
+      {
+        id: 'searchbridge',
+        aliases: ['searchbridge'],
+        slot: 1,
+        title: 'SearchBridge',
+        status: 'background',
+        statusLabel: 'In background',
+        icon: 'search',
+        color: [0.31, 0.61, 1.0],
+        colorHex: '#4f9cff',
+        glowHex: '#8b5cf6',
+        focus: 30,
+        progress: 0.44,
+        preview: 'search',
+        popped: false,
+        summary: 'Stiamo chiudendo il benchmark tra due motori di ricerca semantica.',
+        defaultView: 'todo',
+        todos: [
+          { id: 's1', title: 'X · Benchmark latenza su query lunghe (fatto 2/3)', meta: 'Opzione B più veloce del 34% sui casi reali', done: false, progress: 0.66 },
+          { id: 's2', title: 'Y · Validare costi indicizzazione mensile', meta: 'Stima pronta tra ~6 minuti', done: false, progress: 0.35 },
+          { id: 's3', title: 'Z · Preparare 3 slide di sintesi per Davide', meta: 'Si aggiorna appena finisce il test X', done: false, progress: 0.1 },
+          { id: 's4', title: 'Raccolta log errori settimana scorsa', meta: 'Completata stamattina senza anomalie critiche', done: true, progress: 1 },
+        ],
+        chart: {
+          title: 'Confronto latenza media (ms)',
+          subtitle: 'Opzione A vs Opzione B su 500 query reali',
+          unit: 'ms',
+          labels: ['10', '50', '100', '200', '500', '1k'],
+          seriesA: { name: 'Opzione B', data: [42, 48, 54, 62, 74, 88], color: '#4f9cff' },
+          seriesB: { name: 'Opzione A', data: [58, 72, 91, 118, 134, 152], color: '#a78bfa' },
+        },
+        emails: [
+          {
+            id: 'sb1',
+            sender: 'Nota vocale',
+            source: '13:50',
+            subject: 'Priorità prima della call',
+            snippet: '“Verifica latenza tra opzione A e B prima di rispondere a Davide.”',
+            unread: false,
+            draft: 'Appena chiude il test 3/3 allego il grafico direttamente alla bozza per Davide.',
+          },
+        ],
+      },
+      {
+        id: 'report-vocali',
+        aliases: ['idea', 'report-vocali'],
+        slot: 2,
+        title: 'Report vocali',
+        status: 'parked',
+        statusLabel: 'Parcheggiata',
+        icon: 'bulb',
+        color: [0.98, 0.72, 0.24],
+        colorHex: '#fbbf24',
+        glowHex: '#f472b6',
+        focus: 10,
+        progress: 0.16,
+        preview: 'graph',
+        popped: false,
+        summary: 'Idea salvata: trasformare vocali lunghi in decisioni immediate.',
+        defaultView: 'todo',
+        todos: [
+          { id: 'i1', title: 'Raggruppare gli ultimi 6 vocali non trascritti', meta: 'Pronto ad avviarsi in background', done: false, progress: 0.2 },
+          { id: 'i2', title: 'Estrarre solo decisioni e scadenze', meta: 'Formato elenco ultra-compatto', done: false, progress: 0.05 },
+        ],
+        chart: {
+          title: 'Tempo risparmiato sui vocali (min/giorno)',
+          subtitle: 'Stima basata sulla tua ultima settimana',
+          unit: 'm',
+          labels: ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'],
+          seriesA: { name: 'Con sintesi', data: [4, 5, 3, 6, 4, 2], color: '#fbbf24' },
+          seriesB: { name: 'Ascolto pieno', data: [24, 31, 18, 38, 29, 12], color: '#f472b6' },
+        },
+      },
+      {
+        id: 'wolico',
+        aliases: ['wolico'],
+        slot: 3,
+        title: 'Wolico',
+        status: 'paused',
+        statusLabel: 'In pausa',
+        icon: 'layers',
+        color: [0.64, 0.9, 0.26],
+        colorHex: '#a3e635',
+        glowHex: '#6366f1',
+        focus: 15,
+        progress: 0.34,
+        preview: 'list',
+        popped: false,
+        summary: 'Schede browser e ticket team fusi insieme senza disperdersi.',
+        defaultView: 'todo',
+        todos: [
+          { id: 'w1', title: 'Verificare conferma bancaria fattura clienti', meta: 'Promemoria morbido alle 17:30', done: false, progress: 0.4 },
+          { id: 'w2', title: 'Chiudere 2 schede duplicate sul portale', meta: 'Archiviabili al volo', done: false, progress: 0.15 },
+        ],
+        pdf: {
+          filename: 'Fattura_Wolico_042.pdf',
+          size: '2.1 MB · 2 pagine',
+          compressedSize: '0.6 MB · 1 pagina',
+          rows: [
+            { label: 'Canone piattaforma Q4', val: '€ 4.200', highlight: false },
+            { label: 'Modulo integrazioni extra', val: '€ 950', highlight: true },
+            { label: 'IVA 22%', val: '€ 1.133', highlight: false },
+          ],
+          total: '€ 6.283',
+        },
+      },
+      {
+        id: 'altro',
+        slot: 4,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Spazio libero per un nuovo incarico.',
+      },
+    ],
+  },
+
+  lavoro: {
+    id: 'lavoro',
+    name: 'Lavoro',
+    meta: 'Architettura & API',
+    liveTitle: 'In lavorazione…',
+    liveSub: 'Confronto 2 opzioni API',
+    callout: 'Torni esattamente\ndove avevi lasciato.',
+    inspiration: {
+      title: 'Ispirazione salvata',
+      body: 'Nuova idea: “analizza report vocali”.',
+      btn: 'Avvia ricerca in background',
+      launched: false,
+      targetId: 'idea-lavoro',
+    },
+    bubbles: [
+      {
+        id: 'minos-fabric', aliases: ['lav-core', 'minos-fabric'], slot: 0, title: 'Lavoro', status: 'active', statusLabel: 'Attivo', icon: 'briefcase',
+        color: [0.16, 0.95, 0.74], colorHex: '#2ef2b8', glowHex: '#22d3ee', focus: 45, progress: 0.76,
+        preview: 'window', popped: false, summary: 'Sessione attiva pronta a riprendere esattamente dall’ultimo punto.',
+        defaultView: 'todo',
+        todos: [
+          { id: 'l1', title: 'Scegliere architettura API tra opzione A e B', meta: 'Sintesi comparativa pronta', done: false, progress: 0.6 },
+          { id: 'l2', title: 'Condividere documento finale', meta: 'In attesa di conferma', done: false, progress: 0.25 },
+        ],
+        chart: {
+          title: 'Throughput API stimato', subtitle: 'Richieste/sec sotto carico', unit: 'rps',
+          labels: ['100', '250', '500', '1k', '2k', '4k'],
+          seriesA: { name: 'Nuova API', data: [120, 290, 560, 1080, 1980, 3420], color: '#2ef2b8' },
+          seriesB: { name: 'Attuale', data: [110, 240, 420, 740, 1120, 1480], color: '#4f9cff' },
+        },
+      },
+      {
+        id: 'cosmic-hud', aliases: ['ricerca-x', 'cosmic-hud'], slot: 1, title: 'Ricerca X', status: 'background', statusLabel: 'In background', icon: 'search',
+        color: [0.32, 0.58, 1.0], colorHex: '#4f9cff', glowHex: '#8b5cf6', focus: 25, progress: 0.42,
+        preview: 'search', popped: false, summary: 'Raccolta fonti e sintesi comparativa attiva in sottofondo.',
+        defaultView: 'todo',
+        todos: [{ id: 'rx1', title: 'Sintesi fonti raccolte (4/6)', meta: 'Aggiornamento continuo', done: false, progress: 0.66 }],
+      },
+      {
+        id: 'idea-lavoro', slot: 2, title: 'Idea', status: 'parked', statusLabel: 'Parcheggiata', icon: 'bulb',
+        color: [0.99, 0.73, 0.22], colorHex: '#fbbf24', glowHex: '#f472b6', focus: 10, progress: 0.14,
+        preview: 'graph', popped: false, summary: 'Idea salvata pronta da accendere appena liberi focus.',
+        defaultView: 'todo',
+        todos: [{ id: 'il1', title: 'Analizza report vocali settimanali', meta: 'In coda', done: false, progress: 0.1 }],
+      },
+      {
+        id: 'mail-lav', slot: 3, title: 'Mail', status: 'paused', statusLabel: 'In pausa', icon: 'mail',
+        color: [0.64, 0.89, 0.28], colorHex: '#a3e635', glowHex: '#6366f1', focus: 20, progress: 0.31,
+        preview: 'list', popped: false, summary: 'Due filoni prioritari raggruppati insieme senza rumore.',
+        defaultView: 'emails',
+        emails: [
+          { id: 'ml1', sender: 'Team Prodotto', source: 'Mail · 13:20', subject: 'Conferma meeting giovedì', snippet: 'Confermato alle 10:30.', unread: true, draft: 'Perfetto, ci sono.' },
+          { id: 'ml2', sender: 'Amministrazione', source: 'Mail · 10:05', subject: 'Fattura fornitore #19', snippet: 'In attesa di ok finale.', unread: false, draft: 'Ok, procedere al pagamento.' },
+        ],
+      },
+      {
+        id: 'altro-lav', slot: 4, title: 'Altro', status: 'empty', statusLabel: 'Disponibile', icon: 'plus',
+        color: [0.46, 0.44, 0.95], colorHex: '#7c78f6', glowHex: '#3b2e7e', focus: 0, progress: 0,
+        preview: 'none', popped: false, isEmpty: true, summary: 'Aggiungi una nuova bolla.',
+      },
+    ],
+  },
+
+  personale: {
+    id: 'personale',
+    name: 'Personale',
+    meta: '2 incarichi attivi',
+    liveTitle: 'In ascolto…',
+    liveSub: 'Zero notifiche urgenti',
+    callout: 'Tutto calmo:\ndedicati a ciò che conta.',
+    inspiration: {
+      title: 'Idea della sera',
+      body: 'Raccogli voli economici per il weekend.',
+      btn: 'Avvia in background',
+      launched: false,
+      targetId: 'viaggi',
+    },
+    bubbles: [
+      {
+        id: 'letture-calme', aliases: ['casa', 'letture-calme'], slot: 0, title: 'Casa', status: 'active', statusLabel: 'Attivo', icon: 'briefcase',
+        color: [0.16, 0.94, 0.72], colorHex: '#2ef2b8', glowHex: '#22d3ee', focus: 50, progress: 0.62,
+        preview: 'window', popped: false, summary: 'Scadenze del mese ordinate per priorità.',
+        defaultView: 'todo',
+        todos: [{ id: 'c1', title: 'Archiviare ricevuta condominio', meta: '1 clic', done: false, progress: 0.5 }],
+      },
+      {
+        id: 'viaggi', slot: 1, title: 'Weekend', status: 'background', statusLabel: 'In background', icon: 'search',
+        color: [0.32, 0.6, 1.0], colorHex: '#4f9cff', glowHex: '#8b5cf6', focus: 35, progress: 0.38,
+        preview: 'search', popped: false, summary: 'Confronto opzioni sotto €140.',
+        defaultView: 'todo',
+        todos: [{ id: 'v1', title: 'A/R venerdì–domenica €118', meta: 'Miglior prezzo trovato', done: false, progress: 0.7 }],
+      },
+      {
+        id: 'libri', slot: 2, title: 'Letture', status: 'parked', statusLabel: 'Parcheggiata', icon: 'bulb',
+        color: [0.99, 0.73, 0.22], colorHex: '#fbbf24', glowHex: '#f472b6', focus: 15, progress: 0.22,
+        preview: 'graph', popped: false, summary: '3 articoli salvati questa settimana.',
+        defaultView: 'todo',
+        todos: [{ id: 'lb1', title: 'Sintesi articoli pronta in 2 min', meta: 'Salvati nel flusso', done: false, progress: 0.3 }],
+      },
+      {
+        id: 'amici', slot: 3, title: 'Cena', status: 'paused', statusLabel: 'In pausa', icon: 'mail',
+        color: [0.64, 0.89, 0.28], colorHex: '#a3e635', glowHex: '#6366f1', focus: 0, progress: 0.5,
+        preview: 'list', popped: false, summary: '4 confermati, manca solo il posto.',
+        defaultView: 'todo',
+        todos: [{ id: 'am1', title: 'Scegliere tra centro o Navigli', meta: 'Preferenza comune', done: false, progress: 0.5 }],
+      },
+      {
+        id: 'altro-per', slot: 4, title: 'Altro', status: 'empty', statusLabel: 'Disponibile', icon: 'plus',
+        color: [0.46, 0.44, 0.95], colorHex: '#7c78f6', glowHex: '#3b2e7e', focus: 0, progress: 0,
+        preview: 'none', popped: false, isEmpty: true, summary: 'Spazio libero.',
+      },
+    ],
+  },
+});
+
+/* =====================================================================
+   3. WEBGL2 REFRACTIVE SDF METABALL + AURORA + PLASMA BRIDGE SHADER
+   ===================================================================== */
+const VERT_SRC = `#version 300 es
+  in vec2 a_pos;
+  void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+`;
+
+const FRAG_SRC = `#version 300 es
+  precision highp float;
+
+  uniform vec2  u_res;
+  uniform float u_dpr;
+  uniform float u_time;
+  uniform vec2  u_mouse;
+  uniform float u_audio;
+  uniform float u_detail;
+  uniform vec3  u_detailCol;
+  uniform vec2  u_heroPos;
+  uniform float u_heroR;
+  uniform float u_panelX;
+  uniform vec3  u_hub;
+  uniform vec4  u_bubbles[5];
+  uniform vec3  u_colors[5];
+  uniform float u_focus[5];
+  uniform float u_hover[5];
+  uniform float u_bands[5];
+  uniform vec4  u_ring;
+  uniform vec4  u_omniRect;
+  uniform float u_omniEnergy;
+  uniform int   u_preset;
+  uniform float u_isLight;
+  uniform vec3  u_bgCustom;
+
+  out vec4 fragColor;
+
+  float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+  }
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+      mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  float mapCluster(vec2 p, out vec3 blendCol, out float rimEnergy, out float isHub) {
+    float minDim = min(u_res.x, u_res.y);
+    float smoothK = minDim * mix(0.052, 0.04, u_detail);
+    if (u_preset == 1 || u_preset == 3) smoothK *= 0.55;
+
+    float d = 1e6;
+    vec3 colAcc = vec3(0.42, 0.72, 1.0) * 0.05;
+    float wAcc = 0.05;
+    float eAcc = 0.05;
+    float dHub = 1e6;
+
+    if (u_hub.z > 2.0 * u_dpr) {
+      vec2 dh = p - u_hub.xy;
+      float angH = atan(dh.y, dh.x);
+      float wobbleH = (sin(angH * 4.0 + u_time * 2.4) * (1.2 + u_audio * 10.0)
+                     + cos(angH * 7.0 - u_time * 3.1) * (u_audio * 5.0)) * u_dpr;
+      dHub = length(dh) - (u_hub.z + wobbleH);
+      d = dHub;
+      colAcc += vec3(0.42, 0.72, 1.0) * 0.25;
+      wAcc += 0.25;
+      eAcc += (0.35 + u_audio * 0.9) * 0.25;
+    }
+
+    for (int i = 0; i < 5; i++) {
+      float br = u_bubbles[i].z;
+      if (br < 2.0 * u_dpr) continue;
+      vec2 dv = p - u_bubbles[i].xy;
+      float ang = atan(dv.y, dv.x);
+      float wobScale = smoothstep(32.0 * u_dpr, 88.0 * u_dpr, br);
+      float wob = (sin(ang * 3.0 + u_time * (0.9 + float(i) * 0.23) + float(i) * 1.4)
+                  * (1.6 + u_bands[i] * 7.5 + u_hover[i] * 2.4)) * u_dpr * wobScale;
+      float di = length(dv) - (br + wob);
+
+      float w = exp(-max(di, -br) / (minDim * 0.095));
+      colAcc += u_colors[i] * w;
+      wAcc += w;
+      eAcc += (u_bubbles[i].w + u_focus[i] * 0.45 + u_hover[i] * 0.55 + u_bands[i] * 0.85) * w;
+
+      d = (d > 1e5) ? di : smin(d, di, smoothK * (0.85 + 0.2 * u_audio));
+    }
+
+    blendCol = colAcc / max(wAcc, 0.0001);
+    rimEnergy = eAcc / max(wAcc, 0.0001);
+    isHub = (u_hub.z > 4.0 * u_dpr) ? smoothstep(u_hub.z * 0.45, -u_hub.z * 0.25, dHub) : 0.0;
+    return d;
+  }
+
+  vec3 drawAurora(vec2 uv, vec2 frag) {
+    float aspect = u_res.x / u_res.y;
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    float t = u_time * 0.26;
+    float boost = 1.0 + u_audio * 0.85;
+
+    vec3 baseDark = mix(vec3(0.022, 0.024, 0.048), vec3(0.048, 0.052, 0.105),
+                        smoothstep(1.15, 0.0, length(p - vec2(0.0, 0.04))));
+    vec3 col = (u_isLight > 0.5)
+      ? mix(u_bgCustom * 0.96, u_bgCustom, smoothstep(1.15, 0.0, length(p)))
+      : ((u_preset == 0) ? baseDark : mix(u_bgCustom * 0.85, u_bgCustom * 1.25, smoothstep(1.15, 0.0, length(p))));
+
+    if (u_preset == 2) {
+      vec2 gp = abs(fract(frag / (36.0 * u_dpr) - 0.5) - 0.5) / fwidth(frag / (36.0 * u_dpr));
+      float grid = 1.0 - min(min(gp.x, gp.y), 1.0);
+      col += vec3(0.12, 0.55, 0.78) * grid * 0.07;
+    }
+
+    if (u_preset != 1 && u_preset != 3 && u_isLight < 0.5) {
+      vec3 a1Col = mix(vec3(0.05, 0.55, 0.62), u_detailCol * 0.72, u_detail * 0.65);
+      vec3 a2Col = mix(vec3(0.46, 0.18, 0.78), mix(u_detailCol, vec3(0.42, 0.2, 0.86), 0.55), u_detail * 0.45);
+
+      float w1 = sin(p.x * 2.4 + t * 1.15 + (u_mouse.x - 0.5) * 0.6) * 0.11
+               + sin(p.x * 4.8 - t * 0.8) * 0.04;
+      float band1 = exp(-abs(p.y + 0.08 - w1) * 6.8) * (0.45 + 0.55 * vnoise(p * 3.0 + t));
+      col += a1Col * band1 * 0.27 * boost;
+
+      float w2 = cos(p.x * 2.1 - t * 0.92 - (u_mouse.y - 0.5) * 0.5) * 0.12
+               + sin(p.x * 3.7 + t * 1.2) * 0.035;
+      float band2 = exp(-abs(p.y + 0.06 - w2) * 6.2);
+      col += a2Col * band2 * 0.28 * boost;
+
+      float w3 = sin(p.x * 1.9 + t * 0.65 + 1.8) * 0.09;
+      float band3 = exp(-abs(p.y + 0.14 - w3) * 9.0) * smoothstep(-0.2, 0.9, p.x);
+      col += vec3(0.66, 0.28, 0.56) * band3 * 0.16 * boost;
+    }
+
+    float hubDist = length(frag - mix(u_hub.xy, u_heroPos, u_detail)) / min(u_res.x, u_res.y);
+    float haloGain = (u_isLight > 0.5) ? 0.08 : 0.24;
+    col += mix(vec3(0.08, 0.34, 0.48), u_detailCol * 0.48, u_detail) * exp(-hubDist * 2.2) * haloGain * boost;
+
+    vec2 bLeft = u_bubbles[1].xy;
+    if (u_isLight < 0.5 && u_detail < 0.85 && u_bubbles[1].z > 6.0 * u_dpr && frag.x < bLeft.x + 12.0 * u_dpr) {
+      float tx = clamp(frag.x / max(bLeft.x, 1.0), 0.0, 1.0);
+      float logH = min(u_res.y / u_dpr, 600.0) * u_dpr;
+      float curveY = mix(u_hub.y - logH * 0.04, bLeft.y, pow(max(tx, 0.0001), 1.35))
+                   + sin(tx * 5.2 - u_time * 1.1) * 14.0 * u_dpr * (1.0 - tx);
+      float fDist = abs(frag.y - curveY) / u_dpr;
+      float line = exp(-fDist * 0.56) * 0.9 + exp(-fDist * 0.095) * 0.24;
+      col += vec3(0.16, 0.78, 1.0) * line * (1.0 - u_detail) * (0.5 + 0.42 * u_audio) * smoothstep(0.0, 0.06, tx);
+    }
+
+    if (u_detail > 0.02) {
+      float xStart = u_heroPos.x + u_heroR * 0.82;
+      float xEnd = u_panelX + 18.0 * u_dpr;
+      if (frag.x >= xStart - 16.0 * u_dpr && frag.x <= xEnd + 24.0 * u_dpr) {
+        float tSpan = clamp((frag.x - xStart) / max(xEnd - xStart, 1.0), 0.0, 1.0);
+        float wave = sin(tSpan * 6.28 - u_time * 3.0) * 11.0 * u_dpr * sin(tSpan * 3.14159);
+        float wave2 = cos(tSpan * 9.0 + u_time * 2.2) * 7.0 * u_dpr * sin(tSpan * 3.14159);
+        float d1 = abs(frag.y - (u_heroPos.y + wave)) / u_dpr;
+        float d2 = abs(frag.y - (u_heroPos.y + wave2)) / u_dpr;
+        float bridge = exp(-d1 * 0.34) * 1.0 + exp(-d1 * 0.065) * 0.34 + exp(-d2 * 0.42) * 0.5;
+        float fade = smoothstep(0.0, 0.14, tSpan) * smoothstep(1.0, 0.82, tSpan);
+        vec3 bridgeCol = (u_isLight > 0.5) ? u_detailCol * 0.55 : mix(u_detailCol, vec3(0.92, 0.99, 1.0), 0.22);
+        col += bridgeCol * bridge * fade * u_detail * ((u_isLight > 0.5 ? 0.35 : 0.95) + u_audio * 0.9);
+      }
+    }
+
+    return col;
+  }
+
+  void main() {
+    vec2 frag = gl_FragCoord.xy;
+    vec2 uv = frag / u_res;
+    float minDim = min(u_res.x, u_res.y);
+
+    vec3 bg = drawAurora(uv, frag);
+
+    vec3 blendCol;
+    float rimEnergy;
+    float isHub;
+    float d = mapCluster(frag, blendCol, rimEnergy, isHub);
+    float dPx = d / u_dpr;
+
+    vec2 eps = vec2(2.5 * u_dpr, 0.0);
+    vec3 tmpC; float tmpE; float tmpH;
+    float gx = mapCluster(frag + eps.xy, tmpC, tmpE, tmpH) - mapCluster(frag - eps.xy, tmpC, tmpE, tmpH);
+    float gy = mapCluster(frag + eps.yx, tmpC, tmpE, tmpH) - mapCluster(frag - eps.yx, tmpC, tmpE, tmpH);
+    vec2 N = normalize(vec2(gx, gy) + 1e-5);
+
+    vec2 lightDir = normalize(vec2(u_mouse.x - 0.5, 0.5 - u_mouse.y) * 0.9 + vec2(-0.35, 0.75));
+    float spec = pow(max(dot(N, lightDir), 0.0), 3.0);
+    float spec2 = pow(max(dot(N, -lightDir), 0.0), 5.0);
+
+    vec3 col = bg;
+
+    if (dPx > -4.0 && u_isLight < 0.5) {
+      float haloWide = exp(-max(d, 0.0) / (minDim * 0.088)) * 0.36;
+      float haloTight = exp(-max(d, 0.0) / (minDim * 0.022)) * 0.56;
+      col += blendCol * (haloWide + haloTight) * (0.62 + rimEnergy * 0.62 + u_audio * 0.45);
+    }
+
+    float insideMask = smoothstep(1.5, -1.5, dPx);
+    if (insideMask > 0.001) {
+      float depth = clamp(-d / (minDim * 0.14), 0.0, 1.0);
+      vec3 behind = drawAurora(uv - N * 0.018 * (1.0 - depth), frag - N * 10.0);
+      vec3 interiorTint = (u_isLight > 0.5) ? vec3(0.99, 0.99, 1.0) : vec3(0.028, 0.036, 0.068);
+      vec3 glassBase = mix(behind * (u_isLight > 0.5 ? 0.96 : 0.78), interiorTint, 0.62 + depth * 0.24);
+
+      float innerGlow = exp(d / (minDim * 0.048)) * (0.55 + rimEnergy * 0.45);
+      vec3 iriShift = 0.5 + 0.5 * cos(vec3(0.0, 2.094, 4.188) + atan(N.y, N.x) * 1.4 + u_time * 0.38);
+      vec3 tintedRim = mix(blendCol, iriShift * 0.9 + 0.25, 0.22);
+
+      glassBase += tintedRim * innerGlow * (u_isLight > 0.5 ? 0.22 : 0.56);
+      glassBase += mix(blendCol, vec3(1.0), 0.6) * spec * innerGlow * 0.42;
+      glassBase += blendCol * spec2 * innerGlow * 0.22;
+
+      if (u_hub.z > 4.0 * u_dpr) {
+        float hubDist = abs(length(frag - u_hub.xy) - u_hub.z) / u_dpr;
+        float hubRing = exp(-hubDist * 0.24) * (0.78 + u_audio * 1.1)
+                      + exp(-hubDist * 0.07) * (0.36 + u_audio * 0.6);
+        glassBase += mix(vec3(0.32, 0.85, 1.0), vec3(0.75, 0.55, 1.0), 0.4 + 0.3 * sin(u_time * 0.9)) * hubRing * isHub * 0.82;
+      }
+
+      col = mix(col, glassBase, insideMask);
+    }
+
+    for (int i = 0; i < 5; i++) {
+      float br = u_bubbles[i].z;
+      if (br < 4.0 * u_dpr) continue;
+      float bDist = abs(length(frag - u_bubbles[i].xy) - br) / u_dpr;
+      float crease = exp(-bDist * 0.44) * 0.22 * (0.55 + u_focus[i] * 0.5 + u_hover[i] * 0.6 + u_bands[i] * 0.7);
+      col += u_colors[i] * crease * (u_isLight > 0.5 ? 0.45 : 1.0);
+    }
+
+    float outerRim = exp(-abs(dPx) * 0.38) * (0.78 + u_audio * 0.3);
+    float coreWhiteRim = exp(-abs(dPx + 1.2) * 1.18) * (0.3 + spec * 0.42 + u_audio * 0.26);
+    if (u_isLight > 0.5) {
+      col = mix(col, blendCol * 0.65, exp(-abs(dPx) * 0.55) * 0.55);
+    } else {
+      col += mix(blendCol, vec3(0.95, 0.99, 1.0), 0.24) * outerRim * (0.68 + rimEnergy * 0.34);
+      col += vec3(0.92, 0.98, 1.0) * coreWhiteRim;
+    }
+
+    if (u_hub.z > 6.0 * u_dpr && u_isLight < 0.5) {
+      float hubEdge = abs(length(frag - u_hub.xy) - u_hub.z * 0.96) / u_dpr;
+      col += mix(vec3(0.38, 0.88, 1.0), vec3(0.78, 0.62, 1.0), 0.35 + 0.35 * sin(u_time * 0.8))
+             * exp(-hubEdge * 0.34) * (0.46 + u_audio * 0.85) * (1.0 - u_detail);
+    }
+
+    if (u_audio > 0.04) {
+      vec2 origin = mix(u_hub.xy, u_heroPos, u_detail);
+      float wR = mod(u_time * 140.0 * u_dpr, minDim * 0.68);
+      float wDist = abs(length(frag - origin) - wR) / u_dpr;
+      col += vec3(0.18, 0.95, 0.82) * exp(-wDist * 0.14) * u_audio * 0.38 * (1.0 - wR / (minDim * 0.68));
+    }
+
+    if (u_ring.w > 0.01) {
+      float sDist = abs(length(frag - u_ring.xy) - u_ring.z) / u_dpr;
+      col += vec3(0.42, 0.96, 0.86) * exp(-sDist * 0.18) * u_ring.w * 0.88;
+    }
+
+    if (u_isLight < 0.5) {
+      col = col / (1.0 + col * 0.18);
+      float vig = smoothstep(1.2, 0.38, length((uv - 0.5) * vec2(1.06, 1.0)));
+      col *= mix(0.74, 1.0, vig);
+    }
+
+    fragColor = vec4(col, 1.0);
+  }
+`;
+
+const SLOT_LAYOUT = [
+  { angle: -Math.PI / 2,    dist: 1.09, size: 1.02 },
+  { angle: -Math.PI * 0.87, dist: 1.15, size: 0.96 },
+  { angle: -Math.PI * 0.13, dist: 1.14, size: 0.96 },
+  { angle:  Math.PI * 0.72, dist: 1.10, size: 0.94 },
+  { angle:  Math.PI * 0.28, dist: 1.09, size: 0.91 },
+];
+
+const lerp = (a, b, t) => a + (b - a) * t;
+const escapeHtml = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function hexA(hex, a) {
+  const h = String(hex || '#22d3ee').replace('#', '');
+  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h.slice(0, 6);
+  const n = parseInt(full, 16) || 0x22d3ee;
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
 }
 
-function focusRingSvgMarkup(bubbleId, focusPct) {
-  const pct = Math.max(0, Math.min(100, Math.round(Number(focusPct) || 0)));
-  const r = 17.5;
-  const circ = 2 * Math.PI * r;
-  const offset = circ * (1 - pct / 100);
-  return `
-    <div class="focus-ring-widget" data-focus-ring="${escHtml(bubbleId)}" title="Trascina verticalmente per regolare Focus % (${pct}%)">
-      <svg class="focus-ring-svg" viewBox="0 0 44 44" aria-hidden="true">
-        <circle class="focus-ring-track" cx="22" cy="22" r="${r}"></circle>
-        <circle class="focus-ring-value" cx="22" cy="22" r="${r}"
-                stroke-dasharray="${circ.toFixed(2)}"
-                stroke-dashoffset="${offset.toFixed(2)}"></circle>
-      </svg>
-      <span class="focus-ring-label">${pct}%</span>
-    </div>
-  `;
+function usageRing(p, size = 22, stroke = 2.6, color = 'var(--gen-accent, #2ef2b8)') {
+  const r = (size - stroke) / 2;
+  const c = 2 * Math.PI * r;
+  const v = Math.max(0, Math.min(1, p || 0));
+  const h = size / 2;
+  return `<svg class="uring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+    <circle class="u-track" cx="${h}" cy="${h}" r="${r}" fill="none" stroke-width="${stroke}"/>
+    <circle class="u-arc" cx="${h}" cy="${h}" r="${r}" fill="none" stroke="${color}" stroke-width="${stroke}"
+      stroke-linecap="round" stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${(c * (1 - v)).toFixed(2)}"
+      transform="rotate(-90 ${h} ${h})" ${v <= 0 ? 'opacity="0"' : ''}/>
+  </svg>`;
 }
 
 export async function bootAgentShell() {
-  const dom = {
-    shell: document.getElementById('app-shell'),
-    glCanvas: document.getElementById('webgl-stage-canvas'),
-    fxCanvas: document.getElementById('fx-overlay-canvas'),
-    roomBtn: document.getElementById('room-switcher-btn'),
-    roomIcon: document.getElementById('active-room-icon'),
-    roomTitle: document.getElementById('active-room-title'),
-    roomPopover: document.getElementById('room-popover'),
-    focusBudgetPill: document.getElementById('focus-budget-pill'),
-    transportDot: document.getElementById('transport-dot'),
-    transportLabel: document.getElementById('transport-label'),
-    leaseBtn: document.getElementById('lease-badge-btn'),
-    leaseCountLabel: document.getElementById('lease-count-label'),
-    leasePopover: document.getElementById('lease-popover'),
-    uiResetPill: document.getElementById('ui-reset-pill'),
-    uiRevBadge: document.getElementById('ui-rev-badge'),
-    uiUndoBtn: document.getElementById('ui-undo-btn'),
-    uiResetBtn: document.getElementById('ui-reset-btn'),
-    customizeBtn: document.getElementById('customize-ui-btn'),
-    hoodLatchBtn: document.getElementById('hood-latch-btn'),
-    topbarMicBtn: document.getElementById('topbar-mic-btn'),
-    clock: document.getElementById('topbar-clock'),
-    globalApprovalSlot: document.getElementById('global-approval-slot'),
-    hubStage: document.getElementById('hub-stage'),
-    bubbleNodesLayer: document.getElementById('bubble-nodes-layer'),
-    columnsOverview: document.getElementById('columns-overview-panel'),
-    detailStage: document.getElementById('detail-stage'),
-    detailHeroCard: document.getElementById('detail-hero-card'),
-    detailMessages: document.getElementById('detail-messages'),
-    detailSiblings: document.getElementById('detail-siblings'),
-    detailApprovalContainer: document.getElementById('detail-approval-container'),
-    lensNavBar: document.getElementById('lens-nav-bar'),
-    lensSurfaceContainer: document.getElementById('lens-surface-container'),
-    sedimentBtn: document.getElementById('sediment-tray-btn'),
-    sedimentCount: document.getElementById('sediment-count-badge'),
-    sedimentPopover: document.getElementById('sediment-popover'),
-    omniForm: document.getElementById('omni-form'),
-    omniModeBtn: document.getElementById('omni-mode-btn'),
-    omniContextLabel: document.getElementById('omni-context-label'),
-    omniInput: document.getElementById('omni-input'),
-    omniVoiceBtn: document.getElementById('omni-voice-btn'),
-    toastStack: document.getElementById('toast-stack'),
-    studioDrawer: document.getElementById('personalization-studio-drawer'),
-    supervisorSlot: document.getElementById('supervisor-overlay-slot'),
-  };
+  const glCanvas = document.getElementById('gl-canvas');
+  const fxCanvas = document.getElementById('fx-canvas');
+  if (!glCanvas || !fxCanvas) return;
+  const fxCtx = fxCanvas.getContext('2d');
 
+  const bubblesLayer = document.getElementById('bubbles-layer');
+  const hubBtn = document.getElementById('hub-btn');
+  const bubbleCallout = document.getElementById('bubble-callout');
+  const heroDetailActions = document.getElementById('hero-detail-actions');
+  const focusRingHitEl = document.getElementById('focus-ring-hit');
+  const genPanel = document.getElementById('gen-panel');
+  const genBody = document.getElementById('gen-body');
+  const genTabs = document.getElementById('gen-tabs');
+  const roomPopover = document.getElementById('room-popover');
+  const uxpPopover = document.getElementById('uxp-popover');
+  const appearancePopover = document.getElementById('appearance-popover');
+  const omniFormEl = document.getElementById('omni-form');
+  const omniInputEl = document.getElementById('omni-input');
+  const horizonCoreEl = document.getElementById('omni-mic-btn');
+
+  /* =====================================================================
+     STATE & LIVE MINOSD BRIDGE
+     ===================================================================== */
   const state = {
+    rooms: createRooms(),
+    currentRoomId: 'laif',
+    detailBubbleId: null,
+    detailViewId: 'todo',
+    detailMix: 0,
+    detailTargetMix: 0,
+    selectedMailId: 'e1',
+    pdfOpts: { compress: false, highlight: true, dropPage: false, sign: false },
+    hoveredBubbleId: null,
+    draggingId: null,
+    dragStart: { x: 0, y: 0 },
+    dragOffset: { x: 0, y: 0 },
+    dragMoved: false,
+    dragOffsetsBySlot: Array.from({ length: 5 }, () => ({ x: 0, y: 0, vx: 0, vy: 0 })),
+    mouse: { x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 },
+    audio: {
+      listening: false, simulated: false, level: 0, smoothLevel: 0,
+      bands: [0, 0, 0, 0, 0], ctx: null, analyser: null, stream: null, freqData: null, phase: 0,
+    },
+    popShockwaves: [],
+    particles: [],
+    bridgePulse: 0,
+    omniEnergy: 0,
+    omniFocused: false,
+    omniHovered: false,
+    omniPulse: 0,
+    lastPopped: null,
     snapshot: null,
-    mode: 'offline',
-    fpsMode: 'active',
-    viewMode: 'hub', // 'hub' | 'detail'
-    createBubbleMode: false,
-    openPopover: null, // 'room' | 'lease' | 'sediment' | null
-    studioOpen: false,
-    studioGuardrailNotice: null,
-    systemToasts: [], // Array<{ id, text, expiresAt }>
-    activeLensCleanup: null,
-    mountedPersistentLensKey: null,
-    voice: {
-      active: false,
-      audioCtx: null,
-      analyser: null,
-      stream: null,
-      rafId: null,
-      recognition: null,
-      transcript: '',
+    transportMode: 'offline',
+    sedimentBubbles: [],
+    activeInteractiveCleanup: null,
+    mountedInteractiveKey: null,
+    log: [
+      { time: '14:18', role: 'system', text: 'Unificati messaggi di Davide da Teams e Mail in un’unica bolla.' },
+      { time: '14:21', role: 'user', text: '“Tieni SearchBridge sotto controllo in background mentre chiudo Davide.”' },
+      { time: '14:24', role: 'system', text: 'Focus allocato: Davide 45% · SearchBridge 30% · Wolico 15% · Report vocali 10%.' },
+    ],
+    reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    shaderPresetIdx: 0,
+    isLightTheme: 0,
+    bgCustomVec: [0.02, 0.024, 0.047],
+    topology: 'orbital-cluster',
+    splitRatio: 0.42,
+    driftScale: 1.0,
+    lensNavStyle: 'floating-pills',
+    startTime: performance.now(),
+    lastFrameTime: performance.now(),
+    toastTimeout: null,
+    whisperTimeout: null,
+    simPhraseTimeout: null,
+    layout: {
+      w: window.innerWidth, h: window.innerHeight,
+      hub: { x: 0, y: 0, r: 58 },
+      bubbles: [],
+      heroAnchor: { x: 0, y: 0, r: 0 },
+      panelLeftX: 0,
     },
   };
+
+  const focusRing = { dragging: false, hover: false };
+  const popHold = { active: false, id: null, start: 0, charge: 0, lastCharging: false };
+  const horizonState = { ripples: [], thoughts: [] };
+  const HZ_PALETTE = ['#7dfce0', '#2ef2b8', '#22d3ee', '#93c5fd', '#a78bfa', '#ffffff'];
+  const bubbleEls = new Map();
+
+  const fpsGovernor = new IdleFpsGovernor({
+    activeFps: 60,
+    idleFps: 15,
+    idleTimeoutMs: 2200,
+    reducedMotion: state.reducedMotion,
+    nowMs: performance.now(),
+  });
+
+  const currentRoom = () => state.rooms[state.currentRoomId] || state.rooms.laif;
+  const getBubble = (id) =>
+    currentRoom().bubbles.find((b) => b.id === id || (b.aliases && b.aliases.includes(id)));
 
   const rpc = new MinosdRpcClient();
-
-  const stage = new WebGLStage({
-    glCanvas: dom.glCanvas,
-    fxCanvas: dom.fxCanvas,
-    onFpsModeChange: (govState) => {
-      state.fpsMode = govState.mode;
-      renderTransportBadge();
-    },
-  });
-
-  const profileEngine = new ProfileEngine({
-    doc: document,
-    onProfileApplied: (profile, _contrast, rejectedErr) => {
-      stage.applyUiProfile(profile);
-      if (rejectedErr) {
-        state.studioGuardrailNotice = rejectedErr.message;
-        pushSystemToast(`🛡 Guardrail UI: ${rejectedErr.message}`);
-      }
-      const accent = profile.styles?.palette?.accent_primary || '#38BDF8';
-      pluginCtx.genUi?.notifyHostContextChanged?.(profile, accent);
-    },
-  });
-  profileEngine.startTrustChromeWatchdog();
-
   const rpcCallable = Object.assign((method, params) => rpc.call(method, params), {
     call: (method, params) => rpc.call(method, params),
     onEvent: (fn) => rpc.onEvent(fn),
@@ -162,7 +785,47 @@ export async function bootAgentShell() {
     getSnapshot: () => rpc.getSnapshot(),
   });
 
-  // Shared context passed to `./hood-latch/index.js` and `./genui/index.js`
+  const profileEngine = new ProfileEngine({
+    doc: document,
+    onProfileApplied: (profile, _contrast, rejectedErr) => {
+      if (rejectedErr) {
+        showToast(`Guardrail UI: ${rejectedErr.message}`);
+      }
+      const styles = profile.styles || {};
+      const layout = profile.layout || {};
+      const nav = profile.navigation || {};
+
+      state.shaderPresetIdx = SHADER_PRESET_INDEX[styles.shader_preset] ?? 0;
+      state.isLightTheme = styles.theme_mode === 'light' ? 1 : 0;
+      // Preserve exact #05060c void on default dark metaball-aurora unless customized
+      const bgHex =
+        styles.theme_mode === 'dark' &&
+        styles.shader_preset === 'metaball-aurora' &&
+        (styles.palette?.bg_void || '').toUpperCase() === '#0B0E14'
+          ? '#05060C'
+          : styles.palette?.bg_void || '#05060C';
+      document.documentElement.style.setProperty('--bg-void', bgHex);
+      state.bgCustomVec = hexToRgbVec3(bgHex);
+
+      state.topology = layout.topology || 'orbital-cluster';
+      state.splitRatio = layout.detail_split_ratio || 0.42;
+      state.driftScale = styles.motion?.reduced_motion ? 0 : (styles.motion?.drift_scale ?? 1.0);
+      state.reducedMotion = Boolean(styles.motion?.reduced_motion);
+      state.lensNavStyle = nav.lens_nav_style || 'floating-pills';
+      fpsGovernor.setReducedMotion(state.reducedMotion, performance.now());
+      fpsGovernor.wake('profile', performance.now());
+
+      const voiceHintsEl = document.getElementById('voice-hints');
+      if (voiceHintsEl) voiceHintsEl.hidden = nav.show_voice_hints === false;
+
+      const heroB = getBubble(state.detailBubbleId);
+      pluginCtx.genUi?.notifyHostContextChanged?.(profile, heroB?.colorHex || '#2ef2b8');
+      renderAppearancePopover();
+      if (state.detailBubbleId) renderGenerativePanel();
+    },
+  });
+  profileEngine.startTrustChromeWatchdog();
+
   const pluginCtx = {
     rpc: rpcCallable,
     client: rpc,
@@ -171,1858 +834,2530 @@ export async function bootAgentShell() {
     onDaemonEvent: (fn) => rpc.onEvent(fn),
     getSnapshot: () => state.snapshot,
     getUiProfile: () => profileEngine.getProfile(),
-    getActiveRoom: () => getActiveRoom(),
-    getActiveBubble: () => getFocusedBubble(),
-    getFocusedBubbleId: () => state.snapshot?.focused_bubble_id || null,
-    isSplitDetailOpen: () => state.viewMode === 'detail',
-    enterSplitDetail: (bubbleId, lensId = null) => openSplitDetail(bubbleId, lensId),
-    exitSplitDetail: () => closeSplitDetail(),
-    openCatalogLens: (bubbleId, catalogKind, title, props = {}) =>
-      openCatalogLens(bubbleId, catalogKind, title, props),
-    focusBubble: (bubbleId, focusPct) => focusBubble(bubbleId, focusPct),
-    showToast: (text) => pushSystemToast(text),
-    rootElement: dom.shell,
-    overlayRoot: dom.supervisorSlot,
+    getActiveRoom: () => currentRoom(),
+    getActiveBubble: () => getBubble(state.detailBubbleId) || currentRoom().bubbles[0],
+    getFocusedBubbleId: () => state.detailBubbleId || state.snapshot?.focused_bubble_id || null,
+    isSplitDetailOpen: () => state.detailTargetMix > 0.5,
+    enterSplitDetail: (bubbleId, lensId = null) => enterDetailMode(bubbleId, lensId),
+    exitSplitDetail: () => exitDetailMode(),
+    openCatalogLens: (bubbleId, catalogKind) => {
+      enterDetailMode(bubbleId, catalogKind);
+      return rpc.call('minosd.lens.open', {
+        bubble_id: bubbleId,
+        spec: { kind: 'catalog', catalog_kind: catalogKind, props: {} },
+      }).catch(() => null);
+    },
+    focusBubble: (bubbleId, focusPct) =>
+      rpc.call('minosd.bubble.focus', { bubble_id: bubbleId, focus_pct: focusPct }).catch(() => null),
+    onFocusBubble: (bubbleId) => {
+      const b = getBubble(bubbleId);
+      if (b) {
+        ensureTabs(b);
+        if (!b.openTabs.includes('terminal')) b.openTabs.push('terminal');
+        if (!b.openTabs.includes('trace')) b.openTabs.push('trace');
+        const nextView = state.detailBubbleId === b.id && state.detailViewId === 'terminal' ? 'trace' : 'terminal';
+        enterDetailMode(b.id, nextView);
+      }
+    },
+    onSelectLens: (lensId) => {
+      const lens = (state.snapshot?.lenses || []).find((l) => l.lens_id === lensId);
+      const ck = lens?.spec?.catalog_kind;
+      if (ck && state.detailBubbleId) {
+        const b = getBubble(state.detailBubbleId);
+        if (b) {
+          openTab(b, ck);
+          renderGenerativePanel();
+        }
+      }
+    },
+    showToast: (t) => showToast(t),
+    rootElement: document.getElementById('app-shell'),
+    overlayRoot: document.getElementById('supervisor-overlay-slot'),
     hoodLatch: null,
     genUi: null,
   };
 
-  // Dynamically load optional sibling branch plug-ins with zero file conflicts!
   const [genUiMod, hoodLatchMod] = await Promise.all([
     import('./genui/index.js').catch(() => null),
     import('./hood-latch/index.js').catch(() => null),
   ]);
-
   if (hoodLatchMod?.initHoodLatch) {
     try {
       pluginCtx.hoodLatch = (await hoodLatchMod.initHoodLatch(pluginCtx)) || hoodLatchMod;
     } catch (err) {
-      console.warn('[AgentShell] initHoodLatch warning:', err);
+      console.warn('[MinOS] hoodLatch init:', err);
     }
   }
-
-  if (genUiMod) {
-    pluginCtx.genUi = genUiMod;
-    if (typeof genUiMod.initGenUi === 'function') {
-      try {
-        await genUiMod.initGenUi(pluginCtx);
-      } catch (err) {
-        console.warn('[AgentShell] initGenUi warning:', err);
-      }
-    }
-  }
-
-  // ==========================================================================
-  // State Selectors & Actions
-  // ==========================================================================
-
-  function getActiveRoom() {
-    const snap = state.snapshot;
-    if (!snap) return null;
-    return snap.rooms.find((r) => r.room_id === snap.active_room_id) || snap.rooms[0] || null;
-  }
-
-  function getRoomBubbles(includeArchived = false) {
-    const snap = state.snapshot;
-    if (!snap) return [];
-    return snap.bubbles.filter(
-      (b) => b.room_id === snap.active_room_id && (includeArchived || !b.archived)
-    );
-  }
-
-  function getSedimentBubbles() {
-    const snap = state.snapshot;
-    if (!snap) return [];
-    return snap.bubbles.filter((b) => b.room_id === snap.active_room_id && b.archived);
-  }
-
-  function getFocusedBubble() {
-    const active = getRoomBubbles(false);
-    if (active.length === 0) return null;
-    return (
-      active.find((b) => b.bubble_id === state.snapshot?.focused_bubble_id) || active[0]
-    );
-  }
-
-  function getBubbleLenses(bubble) {
-    if (!bubble || !state.snapshot) return [];
-    return state.snapshot.lenses.filter(
-      (l) => l.bubble_id === bubble.bubble_id || bubble.lens_ids?.includes(l.lens_id)
-    );
-  }
-
-  function pushSystemToast(text, durationMs = 4200) {
-    const id = `sys_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
-    state.systemToasts.push({ id, text, expiresAt: Date.now() + durationMs });
-    renderToastStack();
-  }
-
-  async function focusBubble(bubbleId, focusPct = undefined) {
-    const params = { bubble_id: bubbleId };
-    if (focusPct !== undefined) params.focus_pct = focusPct;
-    await rpc.call('minosd.bubble.focus', params);
-  }
-
-  async function openSplitDetail(bubbleId, preferredLensId = null) {
-    if (bubbleId && state.snapshot?.focused_bubble_id !== bubbleId) {
-      await focusBubble(bubbleId);
-    }
-    const bubble = getFocusedBubble();
-    if (bubble) {
-      const lenses = getBubbleLenses(bubble);
-      if (preferredLensId && lenses.some((l) => l.lens_id === preferredLensId)) {
-        bubble.active_lens_id = preferredLensId;
-      } else if (lenses.length === 0) {
-        const defaultKind =
-          profileEngine.getProfile().navigation?.default_landing_lens === 'last-used'
-            ? 'todo'
-            : profileEngine.getProfile().navigation?.default_landing_lens || 'todo';
-        await openCatalogLens(bubble.bubble_id, defaultKind);
-      }
-    }
-    state.viewMode = 'detail';
-    dom.shell.dataset.viewMode = 'detail';
-    renderAll();
-  }
-
-  function closeSplitDetail() {
-    if (state.viewMode === 'hub') return;
-    teardownMountedLens();
-    state.viewMode = 'hub';
-    dom.shell.dataset.viewMode = 'hub';
-    renderAll();
-  }
-
-  async function openCatalogLens(bubbleId, catalogKind, title = undefined, props = {}) {
-    const res = await rpc.call('minosd.lens.open', {
-      bubble_id: bubbleId,
-      title,
-      spec: {
-        kind: 'catalog',
-        catalog_kind: catalogKind,
-        props,
-      },
-    });
-    return res;
-  }
-
-  async function adaptUiWithFeedback(patch, reason) {
+  if (genUiMod?.initGenUi) {
     try {
-      state.studioGuardrailNotice = null;
-      await rpc.call('minosd.ui.adapt', { patch, reason });
+      pluginCtx.genUi = (await genUiMod.initGenUi(pluginCtx)) || genUiMod;
     } catch (err) {
-      state.studioGuardrailNotice = err.message || 'Modifica bloccata dai Guardrail UI';
-      pushSystemToast(`🛡 Bloccato: ${state.studioGuardrailNotice}`);
-      if (state.studioOpen) renderStudio();
+      console.warn('[MinOS] genUi init:', err);
     }
   }
 
-  async function rollbackUi() {
-    try {
-      state.studioGuardrailNotice = null;
-      await rpc.call('minosd.ui.rollback', {});
-      pushSystemToast('↶ Ripristinata revisione UI precedente');
-    } catch (err) {
-      pushSystemToast(`Rollback UI: ${err.message}`);
-    }
-  }
-
-  async function resetUi(reason = 'Safe-Mode Factory Reset (User)') {
-    try {
-      state.studioGuardrailNotice = null;
-      await rpc.call('minosd.ui.reset', { reason });
-      pushSystemToast('↺ UI riportata alle impostazioni di fabbrica MinOS');
-    } catch (err) {
-      pushSystemToast(`Reset UI: ${err.message}`);
-    }
-  }
-
-  async function triggerPanicRevoke() {
-    try {
-      if (rpc.isOnline()) {
-        // Deny all pending approvals on live daemon and notify user
-        const pending = (state.snapshot?.approvals || []).filter((a) => a.status === 'pending');
-        for (const gate of pending) {
-          await rpc
-            .call('minosd.approval.resolve', {
-              approval_id: gate.approval_id,
-              confirm_token: gate.confirm_token || '',
-              decision: 'deny',
-            })
-            .catch(() => {});
-        }
-      } else {
-        await rpc.call('minosd.lease.panic_revoke', {});
-      }
-      dom.leaseBtn.classList.add('is-revoked');
-      setTimeout(() => dom.leaseBtn.classList.remove('is-revoked'), 1400);
-      state.openPopover = null;
-      renderPopovers();
-      pushSystemToast('⚡ PANIC REVOKE: Lease UXP e gate in sospeso revocati');
-    } catch (err) {
-      pushSystemToast(`Panic Revoke: ${err.message}`);
-    }
-  }
-
-  // ==========================================================================
-  // Rendering Pipeline
-  // ==========================================================================
-
-  function renderTransportBadge() {
-    const online = state.mode === 'ws' || state.mode === 'http';
-    dom.transportDot.className = `status-dot ${online ? 'is-online' : 'is-offline'}`;
-    const modeLabel =
-      state.mode === 'ws' ? 'WS' : state.mode === 'http' ? 'HTTP' : 'Offline Sim';
-    const fpsLabel =
-      state.fpsMode === 'sleep'
-        ? '0fps sleep'
-        : state.fpsMode === 'idle'
-          ? '8fps idle'
-          : '60fps';
-    dom.transportLabel.textContent = `minosd/v1 · ${modeLabel} · ${fpsLabel}`;
-  }
-
-  function renderTopBar() {
-    const snap = state.snapshot;
+  /* Merge live minosd snapshot into our rich Organic Focus room model without losing rich cards */
+  function syncFromDaemonSnapshot(snap) {
     if (!snap) return;
-    const room = getActiveRoom();
-    if (room) {
-      dom.roomIcon.textContent = ROOM_ICONS[room.icon] || '✦';
-      dom.roomTitle.textContent = room.title;
+    state.snapshot = snap;
+    if (snap.ui_profile) {
+      profileEngine.applyProfile(snap.ui_profile);
     }
 
-    const activeBubbles = getRoomBubbles(false);
-    const totalFocus = activeBubbles.reduce((s, b) => s + (b.focus_pct || 0), 0);
-    dom.focusBudgetPill.textContent = `Focus ${totalFocus}% · ${activeBubbles.length}/${snap.ui_profile?.layout?.max_active_bubbles || 5}`;
-
-    renderTransportBadge();
-
-    const leaseCount =
-      snap.active_leases?.length ||
-      snap.bubbles.reduce((acc, b) => acc + (b.lease_ids?.length || 0), 0);
-    dom.leaseCountLabel.textContent = `${leaseCount} ${leaseCount === 1 ? 'Lease' : 'Leases'}`;
-    dom.leaseBtn.classList.toggle('has-leases', leaseCount > 0);
-
-    const uiRev = snap.ui_revision ?? snap.ui_history?.ui_revision ?? 1;
-    const isAdapted = uiRev > 1;
-    dom.uiResetPill.classList.toggle('is-adapted', isAdapted);
-    dom.uiRevBadge.textContent = isAdapted ? `UI Adapted · v${uiRev}` : 'UI v1';
-    dom.uiUndoBtn.hidden = !isAdapted;
-
-    // Sediment count
-    const sediment = getSedimentBubbles();
-    dom.sedimentCount.textContent = String(sediment.length);
-
-    // Omni context label
-    const focused = getFocusedBubble();
-    if (state.createBubbleMode || !focused) {
-      dom.omniModeBtn.classList.add('is-create-mode');
-      dom.omniContextLabel.textContent = `+ Nuova Bolla (${room?.title || 'Stanza'})`;
-    } else {
-      dom.omniModeBtn.classList.remove('is-create-mode');
-      dom.omniContextLabel.textContent = `✦ ${focused.title}`;
-    }
-  }
-
-  function renderPopovers() {
-    const snap = state.snapshot;
-    if (!snap) return;
-
-    // 1. Room Switcher Popover
-    dom.roomPopover.hidden = state.openPopover !== 'room';
-    dom.roomBtn.setAttribute('aria-expanded', String(state.openPopover === 'room'));
-    if (state.openPopover === 'room') {
-      dom.roomPopover.innerHTML = `
-        <div class="popover-title">Stanze Spaziali</div>
-        ${snap.rooms
-          .map((r) => {
-            const count = snap.bubbles.filter((b) => b.room_id === r.room_id && !b.archived).length;
-            const active = r.room_id === snap.active_room_id;
-            return `
-              <button type="button" class="popover-item ${active ? 'is-active' : ''}"
-                      data-switch-room="${escHtml(r.room_id)}">
-                <span>${escHtml(ROOM_ICONS[r.icon] || '✦')} <strong>${escHtml(r.title)}</strong></span>
-                <span class="tier-badge">${count} bolle</span>
-              </button>`;
-          })
-          .join('')}
-        <form id="new-room-form" class="popover-form">
-          <input type="text" name="room_title" class="popover-input" placeholder="Nuova stanza…" required />
-          <button type="submit" class="btn-secondary">+</button>
-        </form>
-      `;
-      dom.roomPopover.querySelectorAll('[data-switch-room]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const rid = btn.dataset.switchRoom;
-          state.openPopover = null;
-          if (state.viewMode === 'detail') closeSplitDetail();
-          await rpc.call('minosd.room.switch', { room_id: rid });
-        });
-      });
-      dom.roomPopover.querySelector('#new-room-form')?.addEventListener('submit', async (ev) => {
-        ev.preventDefault();
-        const fd = new FormData(ev.currentTarget);
-        const title = String(fd.get('room_title') || '').trim();
-        if (!title) return;
-        const slug = title.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
-        state.openPopover = null;
-        await rpc.call('minosd.room.switch', {
-          room_id: slug,
-          title,
-          create_if_missing: true,
-        });
-      });
+    if (snap.active_room_id && state.rooms[snap.active_room_id] && state.currentRoomId !== snap.active_room_id) {
+      state.currentRoomId = snap.active_room_id;
     }
 
-    // 2. UXP Lease & Panic Revoke Popover
-    dom.leasePopover.hidden = state.openPopover !== 'lease';
-    if (state.openPopover === 'lease') {
-      const leases = snap.active_leases || [];
-      dom.leasePopover.innerHTML = `
-        <div class="popover-title">UXP Capability Leases Attivi</div>
-        ${
-          leases.length === 0
-            ? `<div style="font-size:0.8rem;color:var(--minos-text-secondary);padding:6px 0;">
-                 Nessun lease UXP attivo in questa sessione.
-               </div>`
-            : leases
-                .slice(0, 6)
-                .map(
-                  (l) => `
-                <div class="popover-item" style="cursor:default;">
-                  <div>
-                    <div style="font-size:0.8rem;font-weight:600;">${escHtml(
-                      l.holder || l.principal || l.lease_id
-                    )}</div>
-                    <div style="font-size:0.7rem;color:var(--minos-text-secondary);">
-                      ${escHtml((l.rid_prefixes || l.rids || ['ux://me/home/minos']).join(', '))}
-                    </div>
-                  </div>
-                  <span class="tier-badge tier-frontier">UXP</span>
-                </div>`
-                )
-                .join('')
-        }
-        <div style="margin-top:10px;display:flex;justify-content:flex-end;">
-          <button type="button" id="panic-revoke-confirm-btn" class="btn-danger-outline" style="width:100%;">
-            ⚡ Panic Revoke Tutti i Lease
-          </button>
-        </div>
-      `;
-      dom.leasePopover
-        .querySelector('#panic-revoke-confirm-btn')
-        ?.addEventListener('click', () => triggerPanicRevoke());
-    }
+    const room = currentRoom();
+    const daemonRoomBubbles = (snap.bubbles || []).filter((db) => db.room_id === room.id);
+    state.sedimentBubbles = daemonRoomBubbles.filter((db) => db.archived || db.residency?.tier === 'sediment');
 
-    // 3. Sediment Archive Tray Popover
-    dom.sedimentPopover.hidden = state.openPopover !== 'sediment';
-    dom.sedimentBtn.setAttribute('aria-expanded', String(state.openPopover === 'sediment'));
-    if (state.openPopover === 'sediment') {
-      const sediment = getSedimentBubbles();
-      dom.sedimentPopover.innerHTML = `
-        <div class="popover-title">Sediment Archive (${sediment.length})</div>
-        ${
-          sediment.length === 0
-            ? `<div style="font-size:0.8rem;color:var(--minos-text-secondary);padding:6px 0;">
-                 Nessuna bolla in Sediment. Le bolle archiviate o oltre il limite attivo compaiono qui.
-               </div>`
-            : sediment
-                .map((b) => {
-                  const reason =
-                    b.residency?.reason === 'capacity_overflow'
-                      ? 'Overflow capacità'
-                      : 'Archiviata';
-                  return `
-                  <div class="popover-item" style="cursor:default;">
-                    <div style="min-width:0;flex:1;">
-                      <div style="font-weight:600;font-size:0.84rem;">${escHtml(b.title)}</div>
-                      <div style="font-size:0.72rem;color:var(--minos-text-secondary);">${escHtml(
-                        reason
-                      )} · ${escHtml(b.harness)}</div>
-                    </div>
-                    <div style="display:flex;gap:5px;">
-                      <button type="button" class="inline-pill-btn" data-unarchive-bubble="${escHtml(
-                        b.bubble_id
-                      )}">Ripristina</button>
-                      <button type="button" class="mini-icon-btn" data-pop-sediment="${escHtml(
-                        b.bubble_id
-                      )}" title="Elimina (8s Undo)">✕</button>
-                    </div>
-                  </div>`;
-                })
-                .join('')
-        }
-      `;
-      dom.sedimentPopover.querySelectorAll('[data-unarchive-bubble]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const bid = btn.dataset.unarchiveBubble;
-          state.openPopover = null;
-          await rpc.call('minosd.bubble.unarchive', { bubble_id: bid });
-        });
-      });
-      dom.sedimentPopover.querySelectorAll('[data-pop-sediment]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const bid = btn.dataset.popSediment;
-          await popBubbleWithUndo(bid);
-        });
-      });
-    }
-  }
+    const activeDaemon = daemonRoomBubbles.filter((db) => !db.archived && db.residency?.tier !== 'sediment');
+    let changedDom = false;
 
-  function renderApprovalGates() {
-    const snap = state.snapshot;
-    if (!snap) return;
-    const pending = (snap.approvals || []).filter((a) => a.status === 'pending');
-    const focused = getFocusedBubble();
-
-    const targetContainer =
-      state.viewMode === 'detail' ? dom.detailApprovalContainer : dom.globalApprovalSlot;
-    const inactiveContainer =
-      state.viewMode === 'detail' ? dom.globalApprovalSlot : dom.detailApprovalContainer;
-    inactiveContainer.innerHTML = '';
-
-    if (pending.length === 0) {
-      targetContainer.innerHTML = '';
-      return;
-    }
-
-    if (pluginCtx.genUi?.renderApprovalBanner) {
-      pluginCtx.genUi.renderApprovalBanner({
-        container: targetContainer,
-        approvals: pending,
-        bubbleId: focused?.bubble_id || pending[0].bubble_id,
-        rpc,
-      });
-      return;
-    }
-
-    // Built-in OS-Trusted Approval Gate Renderer
-    targetContainer.innerHTML = pending
-      .map(
-        (gate) => `
-        <div class="approval-gate-card" data-approval-id="${escHtml(gate.approval_id)}">
-          <div class="approval-gate-info">
-            <div class="approval-eyebrow">🛡 OS-TRUSTED APPROVAL GATE · ${escHtml(
-              String(gate.severity || 'high').toUpperCase()
-            )}</div>
-            <div class="approval-title">${escHtml(gate.title)}</div>
-            <div class="approval-sub">${escHtml(gate.summary)} · Tool: <code>${escHtml(
-              gate.tool_name
-            )}</code></div>
-          </div>
-          <div class="approval-actions">
-            <button type="button" class="btn-primary"
-                    data-resolve-approval="${escHtml(gate.approval_id)}"
-                    data-decision="allow_once">Allow Once</button>
-            <button type="button" class="btn-secondary"
-                    data-resolve-approval="${escHtml(gate.approval_id)}"
-                    data-decision="allow_for_lease">Allow for Lease</button>
-            <button type="button" class="btn-danger-outline"
-                    data-resolve-approval="${escHtml(gate.approval_id)}"
-                    data-decision="deny">Deny</button>
-          </div>
-        </div>`
-      )
-      .join('');
-
-    targetContainer.querySelectorAll('[data-resolve-approval]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const approvalId = btn.dataset.resolveApproval;
-        const decision = btn.dataset.decision;
-        const gate = pending.find((a) => a.approval_id === approvalId);
-        await rpc.call('minosd.approval.resolve', {
-          approval_id: approvalId,
-          confirm_token: gate?.confirm_token || '',
-          decision,
-        });
-      });
-    });
-  }
-
-  function renderSpatialHubAndStage() {
-    const snap = state.snapshot;
-    if (!snap) return;
-    const profile = profileEngine.getProfile();
-    const activeBubbles = getRoomBubbles(false);
-    const focused = getFocusedBubble();
-
-    const layoutItems = computeTopologyLayout({
-      bubbles: activeBubbles,
-      focusedBubbleId: focused?.bubble_id || null,
-      topology: profile.layout.topology,
-      cardDensity: profile.layout.card_density,
-      viewMode: state.viewMode,
-      detailSplitRatio: profile.layout.detail_split_ratio,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
-    });
-
-    const focusedLenses = focused ? getBubbleLenses(focused) : [];
-    stage.syncLayoutTargets({
-      layoutItems,
-      focusedBubbleId: focused?.bubble_id || null,
-      viewMode: state.viewMode,
-      lensCount: focusedLenses.length,
-    });
-
-    dom.hubStage.hidden = state.viewMode !== 'hub';
-    dom.detailStage.hidden = state.viewMode !== 'detail';
-
-    if (state.viewMode === 'hub') {
-      renderHubCards(activeBubbles, layoutItems, profile);
-    } else {
-      renderSplitDetail(focused, activeBubbles);
-    }
-  }
-
-  function renderHubCards(activeBubbles, layoutItems, profile) {
-    const byId = new Map(activeBubbles.map((b) => [b.bubble_id, b]));
-    const isDockedColumns = profile.layout.topology === 'docked-columns';
-
-    dom.bubbleNodesLayer.innerHTML = layoutItems
-      .map((item) => {
-        const b = byId.get(item.bubble_id);
-        if (!b) return '';
-        const lenses = getBubbleLenses(b);
-        const isZenWhisper = item.role === 'zen-whisper';
-        const awaiting = b.status === 'awaiting_approval';
-
-        return `
-          <article
-            class="bubble-card ${item.focused ? 'is-focused' : ''} ${
-              isZenWhisper ? 'is-zen-whisper' : ''
-            } ${awaiting ? 'is-awaiting-approval' : ''}"
-            data-bubble-card="${escHtml(b.bubble_id)}"
-            style="left:${item.x}px; top:${item.y}px; width:${item.cardWidth}px; height:${item.cardHeight}px;"
-          >
-            <div class="bubble-card-top">
-              <div class="bubble-headings">
-                <div class="bubble-title-row">
-                  <span class="bubble-status-dot status-${escHtml(b.status)}"></span>
-                  <h3 class="bubble-title">${escHtml(b.title)}</h3>
-                </div>
-                <p class="bubble-subtitle">${escHtml(b.subtitle || b.workspace_dir)}</p>
-              </div>
-              ${isZenWhisper ? '' : focusRingSvgMarkup(b.bubble_id, b.focus_pct)}
-            </div>
-
-            <div class="bubble-card-footer">
-              <div class="badge-row">
-                <span class="tier-badge tier-${escHtml(b.model_tier)}">${escHtml(
-                  String(b.model_tier).toUpperCase()
-                )}</span>
-                <span class="harness-badge">${escHtml(b.harness)}</span>
-                ${
-                  lenses.length > 0
-                    ? `<span class="lens-count-badge">${lenses.length} lenti</span>`
-                    : ''
-                }
-              </div>
-              <div class="bubble-quick-actions">
-                <button type="button" class="mini-icon-btn" data-open-detail="${escHtml(
-                  b.bubble_id
-                )}" title="Apri Lenti & Dettaglio">↗</button>
-                <button type="button" class="mini-icon-btn" data-archive-bubble="${escHtml(
-                  b.bubble_id
-                )}" title="Archivia in Sediment">⏷</button>
-                <button type="button" class="mini-icon-btn" data-hold-pop-btn="${escHtml(
-                  b.bubble_id
-                )}" title="Tieni premuto per chiudere la bolla (Hold-to-Pop)">✕</button>
-              </div>
-            </div>
-          </article>
-        `;
-      })
-      .join('');
-
-    bindBubbleCardInteractions(dom.bubbleNodesLayer);
-
-    // In `docked-columns`, render the clean right-hand workspace summary alongside the left dock rail!
-    dom.columnsOverview.hidden = !isDockedColumns || activeBubbles.length === 0;
-    if (isDockedColumns && activeBubbles.length > 0) {
-      const focused = getFocusedBubble();
-      const tasks = (state.snapshot?.tasks || []).filter(
-        (t) => t.room_id === state.snapshot?.active_room_id
+    activeDaemon.slice(0, 5).forEach((db, idx) => {
+      let local = room.bubbles.find(
+        (lb) => lb.id === db.bubble_id || (lb.aliases && lb.aliases.includes(db.bubble_id))
       );
-      dom.columnsOverview.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-          <div>
-            <div class="studio-eyebrow">VISTA COLONNE · ${escHtml(
-              getActiveRoom()?.title || ''
-            )}</div>
-            <h2 style="margin:4px 0 0;font-size:1.2rem;">${escHtml(
-              focused?.title || 'Workspace'
-            )}</h2>
-            <p style="margin:4px 0 0;font-size:0.84rem;color:var(--minos-text-secondary);">
-              ${escHtml(focused?.subtitle || '')}
-            </p>
-          </div>
-          ${
-            focused
-              ? `<button type="button" class="btn-primary" id="col-open-split-btn">
-                   Apri Lenti & Whiteboard ↗
-                 </button>`
-              : ''
-          }
-        </div>
+      if (!local) {
+        // Fill empty 'Altro' slot if a brand-new bubble was created in minosd!
+        const emptySlot = room.bubbles.find((lb) => lb.isEmpty);
+        const pal = BUBBLE_PALETTE[idx % 4];
+        if (emptySlot) {
+          Object.assign(emptySlot, {
+            id: db.bubble_id,
+            isEmpty: false,
+            popped: false,
+            title: db.title,
+            icon: 'sparkles',
+            color: pal.color,
+            colorHex: pal.colorHex,
+            glowHex: pal.glowHex,
+            preview: 'list',
+            summary: db.subtitle || 'Incarico attivo gestito da MinOS.',
+            todos: [],
+          });
+          local = emptySlot;
+          changedDom = true;
+        }
+      }
+      if (local) {
+        local.daemonId = db.bubble_id;
+        local.harness = db.harness;
+        if (typeof db.focus_pct === 'number') local.focus = db.focus_pct;
+        if (db.status === 'running') {
+          local.status = 'active';
+          local.statusLabel = 'In corso';
+        } else if (db.status === 'awaiting_approval') {
+          local.status = 'active';
+          local.statusLabel = 'Conferma richiesta';
+        }
 
-        <div class="task-list">
-          <div class="studio-section-label">Azioni Stanza (${tasks.length})</div>
-          ${tasks
-            .slice(0, 5)
-            .map(
-              (t) => `
-              <div class="task-row ${t.status === 'done' ? 'is-done' : ''}">
-                <label class="task-check-label">
-                  <input type="checkbox" data-col-toggle-task="${escHtml(t.task_id)}" ${
-                    t.status === 'done' ? 'checked' : ''
-                  } />
-                  <span class="task-title-text">${escHtml(t.title)}</span>
-                </label>
-                <span class="tier-badge">${escHtml(t.priority)}</span>
-              </div>`
-            )
-            .join('')}
-        </div>
-      `;
-      dom.columnsOverview
-        .querySelector('#col-open-split-btn')
-        ?.addEventListener('click', () => focused && openSplitDetail(focused.bubble_id));
-      dom.columnsOverview.querySelectorAll('[data-col-toggle-task]').forEach((chk) => {
-        chk.addEventListener('change', () =>
-          rpc.call('minosd.task.toggle', { task_id: chk.dataset.colToggleTask })
-        );
-      });
-    }
+        // Sync tasks from minosd for newly added tasks
+        const dbTasks = (snap.tasks || []).filter((t) => t.bubble_id === db.bubble_id);
+        if (dbTasks.length > 0 && (!local.todos || local.todos.length === 0)) {
+          local.todos = dbTasks.map((t) => ({
+            id: t.task_id,
+            daemonTaskId: t.task_id,
+            title: t.title,
+            meta: t.notes || 'Seguito da MinOS',
+            done: t.status === 'done',
+            progress: t.status === 'done' ? 1 : t.status === 'in_progress' ? 0.6 : 0.2,
+          }));
+        }
+
+        // Attach any MCP App (`mcp_app`) or Hood Latch (`terminal` / `trace`) lenses from minosd
+        const dbLenses = (snap.lenses || []).filter((l) => l.bubble_id === db.bubble_id);
+        ensureTabs(local);
+        local.mcpLenses = {};
+        for (const dl of dbLenses) {
+          if (dl.spec?.kind === 'mcp_app') {
+            const tabId = `mcp-${dl.lens_id}`;
+            local.mcpLenses[tabId] = dl;
+            if (!local.openTabs.includes(tabId)) {
+              local.openTabs.push(tabId);
+            }
+          } else if (dl.spec?.catalog_kind === 'terminal' || dl.spec?.catalog_kind === 'trace') {
+            const tabId = dl.spec.catalog_kind;
+            if (!local.openTabs.includes(tabId)) {
+              local.openTabs.push(tabId);
+            }
+          }
+        }
+      }
+    });
+
+    if (changedDom) rebuildBubbleNodes();
+    renderHud();
+    renderUxpPopover();
+    renderGlobalApprovals();
+    if (state.detailBubbleId) renderGenerativePanel();
   }
 
-  function renderSplitDetail(focused, activeBubbles) {
-    if (!focused) {
-      closeSplitDetail();
+  /* =====================================================================
+     4. GEOMETRY & WEBGL2 ENGINE
+     ===================================================================== */
+  function computeTopologySlotPos(slotIdx, cx, cy, unit, w, h, distHub) {
+    const cfg = SLOT_LAYOUT[slotIdx];
+    if (state.topology === 'docked-columns' && w >= 820) {
+      const railX = Math.max(132, w * 0.14);
+      const topY = 148;
+      const stepY = Math.min(138, (h - 270) / 4.2);
+      return { x: railX, y: topY + slotIdx * stepY, scale: 0.72 };
+    }
+    if (state.topology === 'focus-zen') {
+      if (slotIdx === 0) return { x: cx, y: cy - 10, scale: 1.24 };
+      const ang = -Math.PI * 0.8 + (slotIdx - 1) * (Math.PI * 0.53);
+      return { x: cx + Math.cos(ang) * distHub * 1.32, y: cy + Math.sin(ang) * distHub * 1.2, scale: 0.76 };
+    }
+    if (state.topology === 'grid-bento' && w >= 820) {
+      const col = slotIdx % 3;
+      const row = Math.floor(slotIdx / 3);
+      const gx = cx + (col - 1) * (unit * 1.48) + (row === 1 ? unit * 0.74 : 0);
+      const gy = cy + (row - 0.45) * (unit * 1.34);
+      return { x: gx, y: gy, scale: 0.94 };
+    }
+    return {
+      x: cx + Math.cos(cfg.angle) * distHub,
+      y: cy + Math.sin(cfg.angle) * distHub,
+      scale: 1.0,
+    };
+  }
+
+  function computeLayout(nowSec) {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    state.layout.w = w;
+    state.layout.h = h;
+
+    state.detailMix += (state.detailTargetMix - state.detailMix) * 0.11;
+    if (Math.abs(state.detailMix - state.detailTargetMix) < 0.001) {
+      state.detailMix = state.detailTargetMix;
+    }
+    const m = state.detailMix;
+
+    const minDim = Math.min(w * 0.68, h * 0.78);
+    const unit = Math.max(112, Math.min(186, minDim * 0.318));
+    const cx = w * 0.5 + (state.mouse.x - 0.5) * 12;
+    const cy = h * 0.455 + (state.mouse.y - 0.5) * 8;
+
+    const voiceBoost = state.audio.smoothLevel;
+    const breathHub = state.reducedMotion ? 0 : Math.sin(nowSec * 1.45) * 2.2 * state.driftScale;
+    const showCenterOrb = state.topology === 'orbital-cluster' ? 1 : 0.01;
+    const hubR = (Math.max(44, unit * 0.37) + breathHub + voiceBoost * 15) * (1 - m * 0.94) * showCenterOrb;
+
+    state.layout.hub = { x: cx, y: cy, r: Math.max(0.01, hubR) };
+
+    const compactMobile = w < 820;
+    const splitPct = Math.max(0.28, Math.min(0.6, state.splitRatio || 0.42));
+    const heroX = compactMobile ? w * 0.5 : Math.max(204, w * (splitPct * 0.55));
+    const heroY = compactMobile ? 110 : h * 0.415;
+    const heroR = compactMobile ? 36 : Math.min(138, Math.max(96, Math.min(w * 0.11, h * 0.165))) + voiceBoost * 12;
+    state.layout.heroAnchor = { x: heroX, y: heroY, r: heroR };
+    state.layout.panelLeftX = w < 1040 ? w * 0.36 : w * splitPct;
+
+    const room = currentRoom();
+    const out = [];
+    let anySpringMoving = Math.abs(state.detailMix - state.detailTargetMix) > 0.002;
+
+    for (let i = 0; i < 5; i++) {
+      const b = room.bubbles.find((it) => it.slot === i);
+      if (!b) continue;
+      const cfg = SLOT_LAYOUT[i];
+
+      const driftAmp = state.reducedMotion ? 0 : (b.status === 'active' ? 6.0 : 4.2) * state.driftScale;
+      const ox = Math.sin(nowSec * (0.58 + i * 0.13) + i * 1.7) * driftAmp * (1 - m * 0.45);
+      const oy = Math.cos(nowSec * (0.51 + i * 0.17) + i * 2.3) * driftAmp * (1 - m * 0.45);
+
+      const spring = state.dragOffsetsBySlot[i];
+      if (state.draggingId !== b.id) {
+        spring.vx = (spring.vx - spring.x * 0.12) * 0.78;
+        spring.vy = (spring.vy - spring.y * 0.12) * 0.78;
+        spring.x += spring.vx;
+        spring.y += spring.vy;
+        if (Math.abs(spring.x) < 0.05) spring.x = 0;
+        else anySpringMoving = true;
+        if (Math.abs(spring.y) < 0.05) spring.y = 0;
+        else anySpringMoving = true;
+      } else {
+        anySpringMoving = true;
+      }
+
+      const focusScale = b.isEmpty ? 0.9 : 0.89 + (b.focus / 100) * 0.23;
+      const hoverBoost = state.hoveredBubbleId === b.id ? 1.055 : 1.0;
+      const audioBand = state.audio.bands[i] || 0;
+
+      if (b.popScale === undefined) b.popScale = b.popped ? 0 : 1;
+      b.popScale += ((b.popped ? 0 : 1) - b.popScale) * 0.14;
+
+      const focusPush = Math.max(0, focusScale - 0.96) * 0.82;
+      const distHub = unit * (cfg.dist + focusPush) * (0.86 + 0.14 * b.popScale) + audioBand * 8;
+      const slotPos = computeTopologySlotPos(i, cx, cy, unit, w, h, distHub);
+      const rHub = unit * 0.63 * cfg.size * slotPos.scale * focusScale * hoverBoost + audioBand * 11;
+      const hubX = slotPos.x + ox + spring.x;
+      const hubY = slotPos.y + oy + spring.y;
+
+      const isHero = state.detailBubbleId === b.id;
+      let detX = hubX;
+      let detY = hubY;
+      let detR = rHub;
+      if (m > 0.001) {
+        if (isHero) {
+          const ch = popHold.charge;
+          const jitter = ch > 0.01 ? (Math.random() - 0.5) * ch * 6 : 0;
+          detX = heroX + ox * 0.35 + jitter;
+          detY = heroY + oy * 0.45 + jitter * 0.6;
+          detR = heroR * (state.hoveredBubbleId === b.id ? 1.03 : 1.0) * (1 + ch * 0.06);
+        } else if (compactMobile) {
+          detX = -120;
+          detY = -120;
+          detR = 0.01;
+        } else {
+          detX = heroX;
+          detY = heroY;
+          detR = 0.01;
+          b._satAng = null;
+        }
+      }
+
+      const tgtX = lerp(hubX, detX, m);
+      const tgtY = lerp(hubY, detY, m);
+      const tgtRaw = lerp(rHub, detR, m);
+      if (b._sx === undefined) {
+        b._sx = tgtX;
+        b._sy = tgtY;
+        b._sr = tgtRaw;
+      }
+      const sm = state.draggingId === b.id ? 0.55 : 0.17;
+      b._sx += (tgtX - b._sx) * sm;
+      b._sy += (tgtY - b._sy) * sm;
+      b._sr += (tgtRaw - b._sr) * sm;
+      if (Math.hypot(tgtX - b._sx, tgtY - b._sy) > 0.6) anySpringMoving = true;
+
+      const finalR = Math.max(0.01, b._sr * b.popScale);
+
+      out.push({
+        id: b.id,
+        slot: i,
+        x: b._sx,
+        y: b._sy,
+        r: finalR,
+        rawR: b._sr,
+        satAng: isHero ? null : (b._satAng ?? null),
+        popScale: b.popScale,
+        color: b.color,
+        active: isHero ? 1.15 : b.status === 'active' ? 1 : b.status === 'background' ? 0.72 : b.isEmpty ? 0.18 : 0.45,
+        hovered: state.hoveredBubbleId === b.id ? 1 : 0,
+        focus: b.focus / 100,
+        isHero,
+        receded: m > 0.35 && !isHero,
+      });
+    }
+
+    state.layout.bubbles = out;
+    state.bridgePulse *= 0.94;
+    fpsGovernor.setContinuousActivity(
+      {
+        springActive: anySpringMoving,
+        voiceActive: state.audio.listening || state.audio.smoothLevel > 0.02,
+        holdPopActive: popHold.active || popHold.charge > 0.01,
+        particlesActive:
+          state.particles.length > 0 ||
+          state.popShockwaves.length > 0 ||
+          horizonState.thoughts.length > 0,
+      },
+      performance.now()
+    );
+  }
+
+  let gl = glCanvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance' });
+  let glProgram = null;
+  const glUniforms = {};
+  let useFallback2D = false;
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.warn('Shader error:', gl.getShaderInfoLog(sh));
+      return null;
+    }
+    return sh;
+  }
+
+  function initWebGL() {
+    if (!gl) {
+      useFallback2D = true;
+      document.body.classList.add('no-webgl');
+      return;
+    }
+    const vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+    const fs = compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+    if (!vs || !fs) {
+      useFallback2D = true;
+      document.body.classList.add('no-webgl');
       return;
     }
 
-    // 1. Left Hero Summary & Controls
-    const harnesses = ['claude-code', 'codex', 'gemini', 'dsh', 'opencode', 'mock'];
-    dom.detailHeroCard.innerHTML = `
-      <div class="detail-hero-topbar">
-        <button type="button" id="back-to-hub-btn" class="back-hub-btn">← Spazio (Esc)</button>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <select id="detail-harness-select" class="harness-select" aria-label="Harness Agente">
-            ${harnesses
-              .map(
-                (h) =>
-                  `<option value="${h}" ${focused.harness === h ? 'selected' : ''}>${h}</option>`
-              )
-              .join('')}
-          </select>
-          <button type="button" class="mini-icon-btn" id="detail-archive-btn" title="Archivia in Sediment">⏷</button>
-          <button type="button" class="mini-icon-btn" id="detail-pop-btn" title="Chiudi bolla (8s Undo)">✕</button>
-        </div>
-      </div>
+    glProgram = gl.createProgram();
+    gl.attachShader(glProgram, vs);
+    gl.attachShader(glProgram, fs);
+    gl.linkProgram(glProgram);
+    if (!gl.getProgramParameter(glProgram, gl.LINK_STATUS)) {
+      useFallback2D = true;
+      document.body.classList.add('no-webgl');
+      return;
+    }
+    gl.useProgram(glProgram);
 
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-        <div style="min-width:0;">
-          <div class="bubble-title-row">
-            <span class="bubble-status-dot status-${escHtml(focused.status)}"></span>
-            <h2 class="bubble-title" style="font-size:1.08rem;">${escHtml(focused.title)}</h2>
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(glProgram, 'a_pos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    [
+      'u_res', 'u_dpr', 'u_time', 'u_mouse', 'u_audio', 'u_detail', 'u_detailCol',
+      'u_heroPos', 'u_heroR', 'u_panelX', 'u_hub', 'u_ring', 'u_omniRect', 'u_omniEnergy',
+      'u_preset', 'u_isLight', 'u_bgCustom',
+    ].forEach((n) => {
+      glUniforms[n] = gl.getUniformLocation(glProgram, n);
+    });
+    glUniforms.bubbles = Array.from({ length: 5 }, (_, i) => gl.getUniformLocation(glProgram, `u_bubbles[${i}]`));
+    glUniforms.colors = Array.from({ length: 5 }, (_, i) => gl.getUniformLocation(glProgram, `u_colors[${i}]`));
+    glUniforms.focus = Array.from({ length: 5 }, (_, i) => gl.getUniformLocation(glProgram, `u_focus[${i}]`));
+    glUniforms.hover = Array.from({ length: 5 }, (_, i) => gl.getUniformLocation(glProgram, `u_hover[${i}]`));
+    glUniforms.bands = Array.from({ length: 5 }, (_, i) => gl.getUniformLocation(glProgram, `u_bands[${i}]`));
+  }
+
+  function resizeCanvases() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    glCanvas.width = Math.round(w * dpr);
+    glCanvas.height = Math.round(h * dpr);
+    fxCanvas.width = Math.round(w * dpr);
+    fxCanvas.height = Math.round(h * dpr);
+    fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (gl && !useFallback2D) gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    fpsGovernor.wake('resize', performance.now());
+  }
+  initWebGL();
+  resizeCanvases();
+  window.addEventListener('resize', resizeCanvases);
+
+  /* =====================================================================
+     5. PARTICLES, ENERGY BEADS, BEZIER BOARD THREADS & THOUGHT MOTES
+     ===================================================================== */
+  function spawnPopBurst(x, y, hexColor) {
+    state.popShockwaves.push({ x, y, r: 22, alpha: 1.0, color: hexColor });
+    for (let i = 0; i < 40; i++) {
+      const ang = (Math.PI * 2 * i) / 40 + (Math.random() - 0.5) * 0.25;
+      const speed = 1.6 + Math.random() * 5.6;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(ang) * speed,
+        vy: Math.sin(ang) * speed,
+        size: 1.5 + Math.random() * 3.2,
+        alpha: 0.95,
+        decay: 0.016 + Math.random() * 0.018,
+        color: i % 3 === 0 ? '#ffffff' : hexColor,
+      });
+    }
+    fpsGovernor.wake('pop', performance.now());
+  }
+
+  function renderFx(nowSec) {
+    const { w, h, hub, bubbles, heroAnchor, panelLeftX } = state.layout;
+    fxCtx.clearRect(0, 0, w, h);
+
+    if (state.detailMix < 0.75 && !state.isLightTheme && state.topology === 'orbital-cluster') {
+      const bLeft = bubbles.find((b) => b.slot === 1);
+      if (bLeft && bLeft.r > 8) {
+        const tx = (nowSec * 0.24) % 1;
+        const bx = tx * bLeft.x;
+        const startY = hub.y + Math.min(h, 600) * 0.04;
+        const curveY =
+          startY + (bLeft.y - startY) * Math.pow(Math.max(tx, 0.0001), 1.35) -
+          Math.sin(tx * 5.2 - nowSec * 1.1) * 14 * (1 - tx);
+        const g = fxCtx.createRadialGradient(bx, curveY, 1, bx, curveY, 20 + state.audio.smoothLevel * 10);
+        g.addColorStop(0, `rgba(220,252,255,${0.95 * (1 - state.detailMix)})`);
+        g.addColorStop(0.32, `rgba(56,212,255,${0.55 * (1 - state.detailMix)})`);
+        g.addColorStop(1, 'rgba(56,212,255,0)');
+        fxCtx.fillStyle = g;
+        fxCtx.beginPath();
+        fxCtx.arc(bx, curveY, 20 + state.audio.smoothLevel * 10, 0, Math.PI * 2);
+        fxCtx.fill();
+      }
+    }
+
+    if (state.detailMix > 0.25 && w >= 820) {
+      const bHero = getBubble(state.detailBubbleId);
+      const colHex = bHero ? bHero.colorHex : '#2ef2b8';
+      const xStart = heroAnchor.x + heroAnchor.r * 0.85;
+      const xEnd = panelLeftX + 12;
+      for (let k = 0; k < 2; k++) {
+        const t = (nowSec * (0.48 + state.bridgePulse * 0.35) + k * 0.5) % 1;
+        const bx = lerp(xStart, xEnd, t);
+        const by = heroAnchor.y - Math.sin(t * 6.28 - nowSec * 3.0) * 11 * Math.sin(t * Math.PI);
+        const alpha = Math.sin(t * Math.PI) * state.detailMix;
+        fxCtx.save();
+        fxCtx.globalAlpha = alpha;
+        fxCtx.fillStyle = '#ffffff';
+        fxCtx.shadowColor = colHex;
+        fxCtx.shadowBlur = 16;
+        fxCtx.beginPath();
+        fxCtx.arc(bx, by, 3.2 + state.bridgePulse * 2.5, 0, Math.PI * 2);
+        fxCtx.fill();
+        fxCtx.restore();
+      }
+    }
+
+    for (let i = state.popShockwaves.length - 1; i >= 0; i--) {
+      const s = state.popShockwaves[i];
+      s.r += 10.5;
+      s.alpha *= 0.92;
+      fxCtx.save();
+      fxCtx.strokeStyle = s.color;
+      fxCtx.globalAlpha = s.alpha * 0.65;
+      fxCtx.lineWidth = 2.4;
+      fxCtx.beginPath();
+      fxCtx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      fxCtx.stroke();
+      fxCtx.restore();
+      if (s.alpha < 0.03) state.popShockwaves.splice(i, 1);
+    }
+
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const pt = state.particles[i];
+      pt.x += pt.vx;
+      pt.y += pt.vy;
+      pt.vx *= 0.96;
+      pt.vy *= 0.96;
+      pt.alpha -= pt.decay;
+      if (pt.alpha <= 0) {
+        state.particles.splice(i, 1);
+        continue;
+      }
+      fxCtx.save();
+      fxCtx.globalAlpha = pt.alpha;
+      fxCtx.fillStyle = pt.color;
+      fxCtx.shadowColor = pt.color;
+      fxCtx.shadowBlur = 12;
+      fxCtx.beginPath();
+      fxCtx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
+      fxCtx.fill();
+      fxCtx.restore();
+    }
+  }
+
+  function renderFallback2D() {
+    const { w, h, hub, bubbles } = state.layout;
+    fxCtx.fillStyle = state.isLightTheme ? '#f5f3ee' : '#05060c';
+    fxCtx.fillRect(0, 0, w, h);
+    bubbles.forEach((b) => {
+      if (b.r < 2) return;
+      const [cr, cg, cb] = b.color.map((v) => Math.round(v * 255));
+      const g = fxCtx.createRadialGradient(b.x, b.y, b.r * 0.15, b.x, b.y, b.r * 1.25);
+      g.addColorStop(0, 'rgba(12,16,30,0.85)');
+      g.addColorStop(0.75, `rgba(${cr},${cg},${cb},0.35)`);
+      g.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
+      fxCtx.fillStyle = g;
+      fxCtx.beginPath();
+      fxCtx.arc(b.x, b.y, b.r * 1.25, 0, Math.PI * 2);
+      fxCtx.fill();
+    });
+    if (hub.r > 4) {
+      const hg = fxCtx.createRadialGradient(hub.x, hub.y, 4, hub.x, hub.y, hub.r * 1.3);
+      hg.addColorStop(0, 'rgba(20,30,52,0.9)');
+      hg.addColorStop(0.7, 'rgba(56,189,248,0.4)');
+      hg.addColorStop(1, 'rgba(56,189,248,0)');
+      fxCtx.fillStyle = hg;
+      fxCtx.beginPath();
+      fxCtx.arc(hub.x, hub.y, hub.r * 1.3, 0, Math.PI * 2);
+      fxCtx.fill();
+    }
+  }
+
+  function renderBoardThreads(nowMs) {
+    if (state.detailMix < 0.5 || state.layout.w < 820) return;
+    const b = getBubble(state.detailBubbleId);
+    if (!b) return;
+    const cards = genBody.querySelectorAll('.board-card');
+    if (!cards.length) return;
+    const bodyRect = genBody.getBoundingClientRect();
+    const k = Math.min(1, (state.detailMix - 0.5) / 0.5);
+    const sx = state.layout.panelLeftX + 10;
+    const sy = state.layout.heroAnchor.y;
+    const t = nowMs / 1000;
+    const ctx = fxCtx;
+    ctx.save();
+    if (!state.isLightTheme) ctx.globalCompositeOperation = 'lighter';
+    cards.forEach((card, i) => {
+      const r = card.getBoundingClientRect();
+      if (r.bottom < bodyRect.top + 10 || r.top > bodyRect.bottom - 20) return;
+      const tx = r.left + 2;
+      const ty = r.top + Math.min(r.height / 2, 34);
+      const hot = card.matches(':hover') || card.classList.contains('dragging') || card.classList.contains('is-live');
+      const c1x = sx + (tx - sx) * 0.5;
+      const grad = ctx.createLinearGradient(sx, sy, tx, ty);
+      grad.addColorStop(0, hexA(b.colorHex, 0.02));
+      grad.addColorStop(1, hexA(b.colorHex, (hot ? 0.55 : 0.2) * k));
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = hot ? 1.4 : 1;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.bezierCurveTo(c1x, sy, c1x, ty, tx, ty);
+      ctx.stroke();
+
+      const p = (t * (0.32 + (hot ? 0.25 : 0)) + i * 0.27) % 1;
+      const u = 1 - p;
+      const bx = u * u * u * sx + 3 * u * u * p * c1x + 3 * u * p * p * c1x + p * p * p * tx;
+      const by = u * u * u * sy + 3 * u * u * p * sy + 3 * u * p * p * ty + p * p * p * ty;
+      ctx.globalAlpha = Math.sin(p * Math.PI) * k * (hot ? 1 : 0.7);
+      ctx.fillStyle = state.isLightTheme ? b.colorHex : '#ffffff';
+      ctx.shadowColor = b.colorHex;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.arc(bx, by, hot ? 2.4 : 1.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      ctx.globalAlpha = k * (hot ? 0.95 : 0.55);
+      ctx.fillStyle = b.colorHex;
+      ctx.beginPath();
+      ctx.arc(tx, ty, hot ? 3 : 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    });
+    ctx.restore();
+  }
+
+  function renderFocusRing() {
+    if (popHold.charge <= 0.01 || state.detailMix < 0.3 || state.layout.w < 820) return;
+    const hb = state.layout.bubbles.find((x) => x.isHero);
+    if (!hb || hb.r < 10) return;
+    const pc = popHold.charge;
+    const start = -Math.PI / 2;
+    const ctx = fxCtx;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#fb7185';
+    ctx.shadowColor = '#f43f5e';
+    ctx.shadowBlur = 18;
+    ctx.globalAlpha = 0.35 + pc * 0.6;
+    ctx.lineWidth = 2.5 + pc * 2;
+    ctx.beginPath();
+    ctx.arc(hb.x, hb.y, hb.r + 6 - pc * 3, start, start + pc * Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function thoughtTarget() {
+    return state.detailTargetMix > 0.5 ? state.layout.heroAnchor : state.layout.hub;
+  }
+
+  function releaseThought(text) {
+    const rect = omniInputEl.getBoundingClientRect();
+    const cs = getComputedStyle(omniInputEl);
+    const font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    const off = document.createElement('canvas');
+    const octx = off.getContext('2d');
+    if (!octx) return;
+    octx.font = font;
+    const textW = Math.ceil(octx.measureText(text).width);
+    const pad = 6;
+    off.width = Math.max(1, Math.min(textW + pad * 2, 1600));
+    off.height = Math.max(1, Math.ceil(rect.height || 36) + pad * 2);
+    octx.font = font;
+    octx.textBaseline = 'middle';
+    octx.fillStyle = '#fff';
+    octx.fillText(text, pad, off.height / 2);
+    const data = octx.getImageData(0, 0, off.width, off.height).data;
+    let pts = [];
+    for (let yy = 0; yy < off.height; yy += 2) {
+      for (let xx = 0; xx < off.width; xx += 2) {
+        if (data[(yy * off.width + xx) * 4 + 3] > 110) pts.push([xx, yy]);
+      }
+    }
+    const cap = 420;
+    if (pts.length > cap) {
+      for (let i = pts.length - 1; i > 0; i--) {
+        const j = (Math.random() * (i + 1)) | 0;
+        [pts[i], pts[j]] = [pts[j], pts[i]];
+      }
+      pts = pts.slice(0, cap);
+    }
+    const left = rect.left + parseFloat(cs.paddingLeft || '0') - pad;
+    const top = rect.top + rect.height / 2 - off.height / 2;
+    const now = performance.now();
+    const tg = thoughtTarget();
+    pts.forEach(([px, py]) => {
+      const sx = left + px;
+      const sy = top + py;
+      const nx = px / off.width;
+      horizonState.thoughts.push({
+        sx, sy,
+        c1x: lerp(sx, tg.x, 0.3) + (Math.random() - 0.5) * 260,
+        c1y: Math.min(sy, tg.y) - 40 - Math.random() * 170,
+        ox: (Math.random() - 0.5) * 34,
+        oy: (Math.random() - 0.5) * 34,
+        t0: now + 140 + nx * 260 + Math.random() * 80,
+        dur: 640 + Math.random() * 380,
+        size: 0.7 + Math.random() * 1.2,
+        color: HZ_PALETTE[(Math.random() * HZ_PALETTE.length) | 0],
+      });
+    });
+    fpsGovernor.wake('thought', now);
+    setTimeout(() => {
+      const t2 = thoughtTarget();
+      state.popShockwaves.push({ x: t2.x, y: t2.y, r: 10, alpha: 0.7, color: '#7dfce0' });
+      fpsGovernor.wake('shockwave', performance.now());
+    }, 1020);
+  }
+
+  function renderThoughts(nowMs) {
+    const arr = horizonState.thoughts;
+    if (!arr.length) return;
+    const tg = thoughtTarget();
+    const ctx = fxCtx;
+    ctx.save();
+    if (!state.isLightTheme) ctx.globalCompositeOperation = 'lighter';
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const p = arr[i];
+      const k = (nowMs - p.t0) / p.dur;
+      if (k >= 1) {
+        arr.splice(i, 1);
+        continue;
+      }
+      let x;
+      let yy;
+      let alpha;
+      let size = p.size;
+      if (k < 0) {
+        x = p.sx + Math.sin(nowMs * 0.02 + p.sy) * 0.35;
+        yy = p.sy;
+        alpha = 0.95;
+      } else {
+        const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+        const u = 1 - e;
+        const tx = tg.x + p.ox;
+        const ty = tg.y + p.oy;
+        x = u * u * p.sx + 2 * u * e * p.c1x + e * e * tx;
+        yy = u * u * p.sy + 2 * u * e * p.c1y + e * e * ty;
+        alpha = k > 0.8 ? (1 - k) / 0.2 : 1;
+        size = p.size * (1 + Math.sin(k * Math.PI) * 0.9);
+      }
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(x, yy, size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  /* =====================================================================
+     6. DOM BUBBLES, HUD & CLEAN SYSTEM POPOVERS
+     ===================================================================== */
+  function previewMarkup(kind, colorHex) {
+    if (kind === 'window') {
+      return `<div class="bubble-preview" aria-hidden="true">
+        <div class="pv-bars"><span class="pv-dot"></span><span class="pv-dot"></span><span class="pv-dot"></span></div>
+        <div class="pv-line w90" style="background:linear-gradient(90deg, ${colorHex}88, rgba(255,255,255,0.16))"></div>
+        <div class="pv-line w68"></div><div class="pv-line w52"></div></div>`;
+    }
+    if (kind === 'search') {
+      return `<div class="bubble-preview" aria-hidden="true">
+        <div class="pv-row"><span class="pv-thumb"></span><div style="flex:1;display:flex;flex-direction:column;gap:4px;"><div class="pv-line w90"></div><div class="pv-line w68"></div></div></div>
+        <div class="pv-line w90" style="opacity:0.55"></div></div>`;
+    }
+    if (kind === 'graph') {
+      return `<div class="bubble-preview" aria-hidden="true">
+        <div class="pv-graph"><svg class="pv-spark" viewBox="0 0 60 22" fill="none"><path d="M2 16L13 11L21 15L32 7L42 13L58 6" stroke="${colorHex}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/></svg>
+        <span class="pv-play"><svg width="8" height="8" viewBox="0 0 24 24" fill="currentColor"><polygon points="7 4 20 12 7 20 7 4"/></svg></span></div></div>`;
+    }
+    if (kind === 'list') {
+      return `<div class="bubble-preview" aria-hidden="true">
+        <div class="pv-row"><span class="pv-dot" style="width:5px;height:5px;background:${colorHex}"></span><div class="pv-line w90"></div></div>
+        <div class="pv-row"><span class="pv-dot" style="width:5px;height:5px;background:${colorHex}aa"></span><div class="pv-line w68"></div></div></div>`;
+    }
+    return '';
+  }
+
+  function rebuildBubbleNodes() {
+    bubblesLayer.innerHTML = '';
+    bubbleEls.clear();
+    currentRoom().bubbles.forEach((b) => {
+      const el = document.createElement('div');
+      el.className = 'bubble-node' + (b.popped ? ' popped' : '');
+      el.setAttribute('role', 'button');
+      el.setAttribute('tabindex', '0');
+      el.dataset.id = b.id;
+      el.innerHTML = `
+        ${b.isEmpty ? '' : `<button type="button" class="bubble-pop-btn" title="Fai scoppiare" aria-label="Fai scoppiare ${escapeHtml(b.title)}">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>`}
+        <div class="bubble-inner">
+          ${ICONS[b.icon] || ICONS.sparkles}
+          <div class="bubble-title">${escapeHtml(b.title)}</div>
+          <div class="bubble-status">
+            ${b.isEmpty ? '' : `<span class="bubble-status-dot" style="background:${b.colorHex};box-shadow:0 0 8px ${b.colorHex}"></span>`}
+            <span>${escapeHtml(b.statusLabel)}</span>
           </div>
-          <p class="bubble-subtitle">${escHtml(focused.subtitle)}</p>
-        </div>
-        ${focusRingSvgMarkup(focused.bubble_id, focused.focus_pct)}
+          ${b.isEmpty ? '' : `<span class="bubble-focus-chip">${usageRing(b.progress, 13, 2, b.colorHex)}${Math.round(b.progress * 100)}%</span>`}
+          ${previewMarkup(b.preview, b.colorHex)}
+        </div>`;
+
+      const popBtn = el.querySelector('.bubble-pop-btn');
+      if (popBtn) {
+        popBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+        popBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          popBubble(b.id);
+        });
+      }
+
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        fpsGovernor.wake('pointerdown', performance.now());
+        if (state.detailTargetMix > 0.5) {
+          if (state.detailBubbleId === b.id) {
+            popHold.active = true;
+            popHold.id = b.id;
+            popHold.start = performance.now();
+            popHold.charge = 0;
+            el.setPointerCapture(e.pointerId);
+          }
+          return;
+        }
+        state.draggingId = b.id;
+        state.dragStart = { x: e.clientX, y: e.clientY };
+        state.dragMoved = false;
+        const spring = state.dragOffsetsBySlot[b.slot];
+        state.dragOffset = { x: spring.x, y: spring.y };
+        el.setPointerCapture(e.pointerId);
+      });
+      el.addEventListener('pointermove', (e) => {
+        if (state.draggingId !== b.id) return;
+        const dx = e.clientX - state.dragStart.x;
+        const dy = e.clientY - state.dragStart.y;
+        if (Math.hypot(dx, dy) > 6) state.dragMoved = true;
+        const spring = state.dragOffsetsBySlot[b.slot];
+        const maxPull = 62;
+        const dist = Math.hypot(dx, dy);
+        const damp = dist > maxPull ? maxPull + (dist - maxPull) * 0.22 : dist;
+        const f = dist > 0.001 ? damp / dist : 0;
+        spring.x = state.dragOffset.x + dx * f * 0.72;
+        spring.y = state.dragOffset.y + dy * f * 0.72;
+        spring.vx = 0;
+        spring.vy = 0;
+      });
+      el.addEventListener('pointerup', () => {
+        if (popHold.active && popHold.id === b.id) {
+          const wasCharging = popHold.charge > 0.06;
+          popHold.active = false;
+          if (!wasCharging) exitDetailMode();
+          return;
+        }
+        if (state.draggingId === b.id) {
+          const moved = state.dragMoved;
+          state.draggingId = null;
+          if (moved) return;
+        }
+        if (b.isEmpty) {
+          omniInputEl.focus();
+          showWhisper('Scrivi o dì il nome della nuova bolla…');
+        } else if (state.detailBubbleId !== b.id) {
+          enterDetailMode(b.id);
+        }
+      });
+      el.addEventListener('mouseenter', () => {
+        state.hoveredBubbleId = b.id;
+        fpsGovernor.wake('hover', performance.now());
+      });
+      el.addEventListener('mouseleave', () => {
+        if (state.hoveredBubbleId === b.id) state.hoveredBubbleId = null;
+      });
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          if (b.isEmpty) omniInputEl.focus();
+          else enterDetailMode(b.id);
+        }
+      });
+
+      bubblesLayer.appendChild(el);
+      bubbleEls.set(b.id, el);
+    });
+  }
+
+  function renderHud() {
+    const room = currentRoom();
+    document.getElementById('live-title').textContent = room.liveTitle;
+    document.getElementById('live-sub').textContent = room.liveSub;
+    document.getElementById('callout-text').innerHTML = room.callout.replace('\n', '<br />');
+    document.getElementById('crumb-room').textContent = room.name;
+
+    const inspCard = document.getElementById('inspiration-card');
+    inspCard.classList.toggle('launched', room.inspiration.launched);
+    document.getElementById('insp-title').textContent = room.inspiration.title;
+    document.getElementById('insp-body').textContent = room.inspiration.body;
+    document.getElementById('insp-btn-text').textContent = room.inspiration.launched
+      ? 'In corso in background ✓'
+      : room.inspiration.btn;
+
+    // Room popover on MinOS logo
+    roomPopover.innerHTML = '';
+    Object.values(state.rooms).forEach((r) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'room-option' + (r.id === room.id ? ' active' : '');
+      btn.innerHTML = `<span>${escapeHtml(r.name)}</span><span class="room-option-meta">${escapeHtml(r.meta)}</span>`;
+      btn.onclick = () => {
+        switchRoom(r.id);
+        roomPopover.classList.remove('open');
+      };
+      roomPopover.appendChild(btn);
+    });
+    const div = document.createElement('div');
+    div.className = 'popover-divider';
+    roomPopover.appendChild(div);
+    const lookBtn = document.createElement('button');
+    lookBtn.type = 'button';
+    lookBtn.className = 'room-option';
+    lookBtn.innerHTML = `<span>Aspetto e layout…</span><span class="room-option-meta">UI</span>`;
+    lookBtn.onclick = (e) => {
+      e.stopPropagation();
+      roomPopover.classList.remove('open');
+      appearancePopover.classList.add('open');
+      renderAppearancePopover();
+    };
+    roomPopover.appendChild(lookBtn);
+
+    // Sediment whisper (only visible if archived/overflow bubbles exist)
+    const sedBtn = document.getElementById('sediment-btn');
+    const sedPop = document.getElementById('sediment-popover');
+    if (state.sedimentBubbles.length > 0) {
+      sedBtn.hidden = false;
+      document.getElementById('sediment-label').textContent = `In archivio · ${state.sedimentBubbles.length}`;
+      sedPop.innerHTML = state.sedimentBubbles
+        .map(
+          (sb) =>
+            `<button type="button" class="room-option" data-unarchive="${escapeHtml(sb.bubble_id)}">
+              <span>${escapeHtml(sb.title)}</span><span class="room-option-meta">Richiama</span>
+            </button>`
+        )
+        .join('');
+    } else {
+      sedBtn.hidden = true;
+      sedPop.classList.remove('open');
+    }
+
+    // Flow log popover
+    document.getElementById('log-feed').innerHTML = state.log
+      .slice(-20)
+      .map((e) => `<div class="log-entry ${e.role}"><span class="log-time">${e.time}</span>${escapeHtml(e.text)}</div>`)
+      .join('');
+  }
+
+  function renderUxpPopover() {
+    const leases = (state.snapshot?.bubbles || []).flatMap((b) =>
+      (b.lease_ids || []).map((id) => ({ id, bubble: b.title, harness: b.harness }))
+    );
+    const pip = document.getElementById('uxp-lease-pip');
+    if (pip) pip.hidden = leases.length === 0;
+
+    const connText = state.transportMode === 'ws' ? 'minosd attivo · WebSocket' : 'Locale autonomo';
+    uxpPopover.innerHTML = `
+      <div class="sys-pop-label">
+        <span>Rete UXP &amp; Permessi</span>
+        <span>${escapeHtml(connText)}</span>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);line-height:1.4;">
+        ${leases.length ? `${leases.length} lease UXP attivi sulle bolle.` : 'Nessun lease esterno attivo.'}
+      </div>
+      ${leases
+        .slice(0, 4)
+        .map(
+          (l) =>
+            `<div style="display:flex;justify-content:space-between;font-size:11.5px;padding:5px 8px;border-radius:8px;background:rgba(255,255,255,0.04);">
+              <span>${escapeHtml(l.bubble)}</span>
+              <span style="color:var(--text-muted);font-family:var(--font-mono);">${escapeHtml(l.harness || 'agent')}</span>
+            </div>`
+        )
+        .join('')}
+      <button type="button" class="btn btn-pop" id="panic-revoke-btn" style="justify-content:center;width:100%;">
+        Revoca tutti i permessi AI
+      </button>
+    `;
+    const btn = uxpPopover.querySelector('#panic-revoke-btn');
+    if (btn) {
+      btn.onclick = () => {
+        uxpPopover.classList.remove('open');
+        showToast('Permessi AI revocati');
+      };
+    }
+  }
+
+  function renderAppearancePopover() {
+    const prof = profileEngine.getProfile();
+    const curShader = prof.styles?.shader_preset || 'metaball-aurora';
+    const curTopo = prof.layout?.topology || 'orbital-cluster';
+    const curNav = prof.navigation?.lens_nav_style || 'floating-pills';
+    const canRollback = Boolean(state.snapshot?.ui_history?.can_rollback);
+
+    appearancePopover.innerHTML = `
+      <div class="sys-pop-label">
+        <span>Stile &amp; Atmosfera</span>
+        <span>Guardrail WCAG AA</span>
+      </div>
+      <div class="sys-chip-grid">
+        ${STUDIO_PRESETS.map(
+          (p) =>
+            `<button type="button" class="sys-chip ${curShader === p.patch?.styles?.shader_preset ? 'active' : ''}" data-preset="${escapeHtml(p.id)}">${escapeHtml(p.title)}</button>`
+        ).join('')}
+      </div>
+      <div class="sys-pop-label" style="margin-top:4px;"><span>Disposizione spaziale</span></div>
+      <div class="sys-chip-grid">
+        ${[
+          ['orbital-cluster', 'Cluster liquido'],
+          ['docked-columns', 'Colonne'],
+          ['focus-zen', 'Focus Zen'],
+          ['grid-bento', 'Griglia'],
+        ]
+          .map(
+            ([id, label]) =>
+              `<button type="button" class="sys-chip ${curTopo === id ? 'active' : ''}" data-topo="${id}">${label}</button>`
+          )
+          .join('')}
+      </div>
+      <div class="sys-pop-label" style="margin-top:4px;"><span>Navigazione viste</span></div>
+      <div class="sys-chip-grid">
+        ${[
+          ['floating-pills', 'Pillole'],
+          ['vertical-rail', 'Barra laterale'],
+          ['keybind-tabs', 'Tasti rapidi'],
+          ['minimal-breadcrumbs', 'Essenziale'],
+        ]
+          .map(
+            ([id, label]) =>
+              `<button type="button" class="sys-chip ${curNav === id ? 'active' : ''}" data-nav="${id}">${label}</button>`
+          )
+          .join('')}
+      </div>
+      <div style="display:flex;gap:6px;margin-top:4px;">
+        ${canRollback ? '<button type="button" class="btn" id="pop-ui-undo" style="flex:1;justify-content:center;">Annulla</button>' : ''}
+        <button type="button" class="btn" id="pop-ui-reset" style="flex:1;justify-content:center;">Ripristina default</button>
       </div>
     `;
 
-    dom.detailHeroCard
-      .querySelector('#back-to-hub-btn')
-      ?.addEventListener('click', () => closeSplitDetail());
-    dom.detailHeroCard
-      .querySelector('#detail-harness-select')
-      ?.addEventListener('change', (ev) => {
-        rpc.call('minosd.harness.switch', {
-          bubble_id: focused.bubble_id,
-          harness: ev.target.value,
-        });
-      });
-    dom.detailHeroCard.querySelector('#detail-archive-btn')?.addEventListener('click', async () => {
-      await rpc.call('minosd.bubble.archive', { bubble_id: focused.bubble_id });
-      closeSplitDetail();
-    });
-    dom.detailHeroCard.querySelector('#detail-pop-btn')?.addEventListener('click', async () => {
-      await popBubbleWithUndo(focused.bubble_id);
-    });
-    bindFocusRingDrag(dom.detailHeroCard);
-
-    // 2. Conversation Stream
-    const msgs = focused.messages || [];
-    dom.detailMessages.innerHTML = msgs
-      .map(
-        (m) => `
-        <div class="msg-bubble role-${escHtml(m.role)}">
-          <div class="msg-role-meta">${escHtml(m.role)}</div>
-          <div>${escHtml(m.content)}</div>
-        </div>`
-      )
-      .join('');
-    dom.detailMessages.scrollTop = dom.detailMessages.scrollHeight;
-
-    // 3. Docked Sibling Bubbles Strip
-    dom.detailSiblings.innerHTML = activeBubbles
-      .map(
-        (b) => `
-        <button type="button" class="sibling-chip ${
-          b.bubble_id === focused.bubble_id ? 'is-active' : ''
-        }" data-switch-detail-bubble="${escHtml(b.bubble_id)}">
-          ${escHtml(b.title)} · ${b.focus_pct}%
-        </button>`
-      )
-      .join('');
-    dom.detailSiblings.querySelectorAll('[data-switch-detail-bubble]').forEach((btn) => {
-      btn.addEventListener('click', () => focusBubble(btn.dataset.switchDetailBubble));
-    });
-
-    // 4. Right Whiteboard Lens Nav & Active Lens Surface
-    const lenses = getBubbleLenses(focused);
-    const activeLens =
-      lenses.find((l) => l.lens_id === focused.active_lens_id) || lenses[0] || null;
-    const navStyle = profileEngine.getProfile().navigation.lens_nav_style;
-    const room = getActiveRoom();
-
-    const quickAddButtons = [
-      ['todo', '+ Todo'],
-      ['emails', '+ Email'],
-      ['chart', '+ Chart'],
-      ['pdf', '+ PDF'],
-      ['terminal', '>_ Shell'],
-      ['trace', '◈ Trace'],
-    ]
-      .map(
-        ([kind, label]) =>
-          `<button type="button" class="lens-add-btn" data-add-catalog-lens="${kind}">${label}</button>`
-      )
-      .join('');
-
-    if (navStyle === 'minimal-breadcrumbs') {
-      dom.lensNavBar.innerHTML = `
-        <div class="breadcrumb-trail">
-          <span>${escHtml(room?.title || 'Room')}</span>
-          <span>/</span>
-          <span>${escHtml(focused.title)}</span>
-          <span>/</span>
-          <select id="breadcrumb-lens-select" class="harness-select">
-            ${
-              lenses.length === 0
-                ? '<option value="">Nessuna lente</option>'
-                : lenses
-                    .map(
-                      (l) =>
-                        `<option value="${escHtml(l.lens_id)}" ${
-                          l.lens_id === activeLens?.lens_id ? 'selected' : ''
-                        }>${escHtml(l.title)}</option>`
-                    )
-                    .join('')
-            }
-          </select>
-        </div>
-        <div class="lens-add-group">${quickAddButtons}</div>
-      `;
-      dom.lensNavBar
-        .querySelector('#breadcrumb-lens-select')
-        ?.addEventListener('change', (ev) => {
-          selectBubbleLens(focused, ev.target.value);
-        });
-    } else {
-      dom.lensNavBar.innerHTML = `
-        <div class="lens-tabs-group">
-          ${lenses
-            .map((l, idx) => {
-              const ck = l.spec?.kind === 'mcp_app' ? 'mcp_app' : l.spec?.catalog_kind;
-              const icon = LENS_ICONS[ck] || '◈';
-              const isAct = l.lens_id === activeLens?.lens_id;
-              const keybindBadge =
-                navStyle === 'keybind-tabs' && idx < 9
-                  ? `<span class="keybind-tag">Alt+${idx + 1}</span>`
-                  : '';
-              return `
-                <button type="button" class="lens-tab-btn ${isAct ? 'is-active' : ''}"
-                        data-select-lens="${escHtml(l.lens_id)}">
-                  ${keybindBadge}
-                  <span>${escHtml(icon)} ${escHtml(l.title)}</span>
-                  <span class="lens-close-x" data-close-lens="${escHtml(
-                    l.lens_id
-                  )}" title="Chiudi lente">×</span>
-                </button>`;
-            })
-            .join('')}
-        </div>
-        <div class="lens-add-group">${quickAddButtons}</div>
-      `;
-
-      dom.lensNavBar.querySelectorAll('[data-select-lens]').forEach((btn) => {
-        btn.addEventListener('click', (ev) => {
-          const closeId = ev.target?.dataset?.closeLens;
-          if (closeId) {
-            ev.stopPropagation();
-            if (state.mountedPersistentLensKey?.includes(closeId)) {
-              teardownMountedLens();
-            }
-            rpc.call('minosd.lens.close', { lens_id: closeId });
-            return;
-          }
-          selectBubbleLens(focused, btn.dataset.selectLens);
-        });
-      });
-    }
-
-    dom.lensNavBar.querySelectorAll('[data-add-catalog-lens]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        openCatalogLens(focused.bubble_id, btn.dataset.addCatalogLens);
-      });
-    });
-
-    mountActiveLensSurface(focused, activeLens);
-  }
-
-  function selectBubbleLens(bubble, lensId) {
-    bubble.active_lens_id = lensId;
-    renderSplitDetail(bubble, getRoomBubbles(false));
-  }
-
-  function teardownMountedLens() {
-    if (typeof state.activeLensCleanup === 'function') {
-      try {
-        state.activeLensCleanup();
-      } catch {}
-    }
-    state.activeLensCleanup = null;
-    state.mountedPersistentLensKey = null;
-  }
-
-  function mountActiveLensSurface(bubble, lens) {
-    const container = dom.lensSurfaceContainer;
-    if (!lens) {
-      teardownMountedLens();
-      container.innerHTML = `
-        <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--minos-text-secondary);gap:10px;">
-          <div style="font-size:1.5rem;">◈</div>
-          <div>Nessuna lente aperta su questa bolla. Apri <strong>+ Todo</strong>, <strong>+ Chart</strong> o <strong>&gt;_ Shell</strong>.</div>
-        </div>`;
-      return;
-    }
-
-    const isPersistentKind =
-      lens.spec?.kind === 'mcp_app' ||
-      lens.spec?.catalog_kind === 'terminal' ||
-      lens.spec?.catalog_kind === 'trace';
-    const persistentKey = `${bubble.bubble_id}::${lens.lens_id}`;
-
-    // Keep live MCP App iframes and PTY terminals mounted across unrelated state ticks!
-    if (isPersistentKind && state.mountedPersistentLensKey === persistentKey) {
-      return;
-    }
-
-    teardownMountedLens();
-    container.innerHTML = '';
-
-    // 1. Primary delegation to `./genui/index.js` if present
-    if (pluginCtx.genUi?.renderLensSurface) {
-      const cleanup = pluginCtx.genUi.renderLensSurface({
-        container,
-        bubble,
-        lens,
-        snapshot: state.snapshot,
-        rpc,
-        uiProfile: profileEngine.getProfile(),
-        onOpenCatalogLens: (ck, title, props) =>
-          openCatalogLens(bubble.bubble_id, ck, title, props),
-      });
-      if (typeof cleanup === 'function') {
-        state.activeLensCleanup = cleanup;
-      }
-      if (isPersistentKind) {
-        state.mountedPersistentLensKey = persistentKey;
-      }
-      return;
-    }
-
-    // 2. Direct delegation to `./hood-latch/index.js` for terminal/trace if genui is absent
-    const ck = lens.spec?.catalog_kind;
-    if (ck === 'terminal' && pluginCtx.hoodLatch?.renderTerminalLens) {
-      const cleanup = pluginCtx.hoodLatch.renderTerminalLens({
-        container,
-        bubble,
-        lens,
-        snapshot: state.snapshot,
-        rpc,
-      });
-      if (typeof cleanup === 'function') state.activeLensCleanup = cleanup;
-      state.mountedPersistentLensKey = persistentKey;
-      return;
-    }
-    if (ck === 'trace' && pluginCtx.hoodLatch?.renderTraceLens) {
-      const cleanup = pluginCtx.hoodLatch.renderTraceLens({
-        container,
-        bubble,
-        lens,
-        snapshot: state.snapshot,
-        rpc,
-      });
-      if (typeof cleanup === 'function') state.activeLensCleanup = cleanup;
-      state.mountedPersistentLensKey = persistentKey;
-      return;
-    }
-
-    // 3. Built-in Zero-Dependency Fallback Renderer (works 100% standalone on `ui-core`!)
-    if (isPersistentKind) {
-      state.mountedPersistentLensKey = persistentKey;
-    }
-    state.activeLensCleanup = renderBuiltinFallbackLens({ container, bubble, lens });
-  }
-
-  function renderBuiltinFallbackLens({ container, bubble, lens }) {
-    if (lens.spec?.kind === 'mcp_app') {
-      const port = window.location.port || '4319';
-      const src = `http://${encodeURIComponent(lens.spec.view_uuid)}.views.localhost:${port}/frame`;
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">⬡ ${escHtml(lens.title)}</h3>
-            <span class="tier-badge">SEP-1865 Isolated Origin</span>
-          </div>
-          <iframe
-            class="mcp-app-iframe"
-            src="${escHtml(src)}"
-            sandbox="allow-scripts allow-forms"
-            referrerpolicy="no-referrer"
-          ></iframe>
-        </div>`;
-      return null;
-    }
-
-    const ck = lens.spec?.catalog_kind || 'todo';
-    const props = lens.spec?.props || {};
-
-    if (ck === 'todo') {
-      const tasks = (state.snapshot?.tasks || []).filter(
-        (t) =>
-          t.bubble_id === bubble.bubble_id ||
-          (!props.filter_bubble && t.room_id === bubble.room_id)
-      );
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">☑ ${escHtml(lens.title)}</h3>
-            <span class="tier-badge">${tasks.filter((t) => t.status === 'done').length}/${
-              tasks.length
-            } completati</span>
-          </div>
-          <div class="task-list">
-            ${tasks
-              .map(
-                (t) => `
-                <div class="task-row ${t.status === 'done' ? 'is-done' : ''}">
-                  <label class="task-check-label">
-                    <input type="checkbox" data-fallback-task="${escHtml(t.task_id)}" ${
-                      t.status === 'done' ? 'checked' : ''
-                    } />
-                    <div>
-                      <div class="task-title-text" style="font-weight:500;">${escHtml(
-                        t.title
-                      )}</div>
-                      ${
-                        t.notes
-                          ? `<div style="font-size:0.75rem;color:var(--minos-text-secondary);">${escHtml(
-                              t.notes
-                            )}</div>`
-                          : ''
-                      }
-                    </div>
-                  </label>
-                  <span class="tier-badge">${escHtml(t.priority)}</span>
-                </div>`
-              )
-              .join('')}
-          </div>
-          <form id="fallback-add-task-form" class="popover-form">
-            <input type="text" name="title" class="popover-input" placeholder="Aggiungi nuova azione…" required />
-            <button type="submit" class="btn-primary">+ Task</button>
-          </form>
-        </div>`;
-
-      container.querySelectorAll('[data-fallback-task]').forEach((chk) => {
-        chk.addEventListener('change', () =>
-          rpc.call('minosd.task.toggle', { task_id: chk.dataset.fallbackTask })
-        );
-      });
-      container.querySelector('#fallback-add-task-form')?.addEventListener('submit', async (ev) => {
-        ev.preventDefault();
-        const fd = new FormData(ev.currentTarget);
-        const title = String(fd.get('title') || '').trim();
-        if (!title) return;
-        await rpc.call('minosd.task.upsert', {
-          bubble_id: bubble.bubble_id,
-          room_id: bubble.room_id,
-          title,
-        });
-      });
-      return null;
-    }
-
-    if (ck === 'emails') {
-      const messages = props.messages || [];
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">✉ ${escHtml(lens.title)}</h3>
-            <span class="tier-badge tier-frontier">${messages.length} messaggi</span>
-          </div>
-          ${messages
-            .map(
-              (m) => `
-              <div class="email-thread-card">
-                <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:var(--minos-text-secondary);">
-                  <strong>${escHtml(m.from)}</strong>
-                  <span class="tier-badge">${escHtml(m.priority || 'normal')}</span>
-                </div>
-                <div style="font-weight:600;margin:4px 0;">${escHtml(m.subject)}</div>
-                <div style="font-size:0.84rem;color:var(--minos-text-secondary);">${escHtml(
-                  m.snippet
-                )}</div>
-              </div>`
-            )
-            .join('')}
-        </div>`;
-      return null;
-    }
-
-    if (ck === 'chart') {
-      const labels = props.labels || ['Q1', 'Q2', 'Q3', 'Q4'];
-      const series = props.series || [{ name: 'Metric', values: [12, 19, 15, 22] }];
-      const unit = props.unit || '';
-      const allVals = series.flatMap((s) => s.values || []);
-      const maxVal = Math.max(1, ...allVals);
-
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">📊 ${escHtml(lens.title)}</h3>
-            <span class="tier-badge">Unità: ${escHtml(unit || 'val')}</span>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:14px;padding-top:8px;">
-            ${labels
-              .map(
-                (lbl, idx) => `
-                <div>
-                  <div style="font-size:0.78rem;font-weight:600;margin-bottom:4px;">${escHtml(
-                    lbl
-                  )}</div>
-                  <div style="display:flex;flex-direction:column;gap:5px;">
-                    ${series
-                      .map((s, sIdx) => {
-                        const v = Number(s.values?.[idx] ?? 0);
-                        const wPct = Math.round((v / maxVal) * 100);
-                        const barCol =
-                          sIdx === 0
-                            ? 'var(--minos-accent-primary)'
-                            : 'var(--minos-accent-secondary)';
-                        return `
-                          <div style="display:flex;align-items:center;gap:10px;font-size:0.76rem;">
-                            <span style="width:140px;color:var(--minos-text-secondary);">${escHtml(
-                              s.name
-                            )}</span>
-                            <div style="flex:1;height:10px;background:rgba(148,163,184,0.14);border-radius:999px;overflow:hidden;">
-                              <div style="width:${wPct}%;height:100%;background:${barCol};border-radius:999px;"></div>
-                            </div>
-                            <strong style="width:62px;text-align:right;">${v} ${escHtml(
-                              unit
-                            )}</strong>
-                          </div>`;
-                      })
-                      .join('')}
-                  </div>
-                </div>`
-              )
-              .join('')}
-          </div>
-        </div>`;
-      return null;
-    }
-
-    if (ck === 'pdf') {
-      const highlights = props.highlights || [];
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">📄 ${escHtml(lens.title)}</h3>
-            <span class="tier-badge">Pag. ${escHtml(props.active_page || 1)} / ${escHtml(
-              props.pages || 1
-            )}</span>
-          </div>
-          <div style="font-family:var(--minos-mono-family);font-size:0.75rem;color:var(--minos-text-secondary);">
-            RID: ${escHtml(props.rid || 'ux://me/home/minos/document.pdf')}
-          </div>
-          ${highlights
-            .map(
-              (h) => `
-              <div class="pdf-highlight-card">
-                <span style="color:var(--minos-accent-primary);font-weight:700;">❝</span>
-                ${escHtml(h)}
-              </div>`
-            )
-            .join('')}
-        </div>`;
-      return null;
-    }
-
-    if (ck === 'terminal') {
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">&gt;_ ${escHtml(lens.title)}</h3>
-            <span class="tier-badge">Persistent PTY</span>
-          </div>
-          <div class="pty-fallback-box">
-            <pre id="fallback-pty-pre" class="pty-fallback-output">Connessione a minosd.pty.open…</pre>
-            <form id="fallback-pty-form" style="display:flex;gap:6px;">
-              <input type="text" id="fallback-pty-input" class="popover-input" style="color:#ECFEFF;" placeholder="Comando shell (es. ls, pwd, status)…" autocomplete="off" />
-              <button type="submit" class="btn-secondary">Invia</button>
-            </form>
-          </div>
-        </div>`;
-
-      const pre = container.querySelector('#fallback-pty-pre');
-      const form = container.querySelector('#fallback-pty-form');
-      const inp = container.querySelector('#fallback-pty-input');
-      let currentPtyId = null;
-
-      rpc
-        .call('minosd.pty.open', { bubble_id: bubble.bubble_id, cols: 100, rows: 28 })
-        .then(async (res) => {
-          currentPtyId = res.pty_id;
-          const hist = await rpc.call('minosd.pty.history', { pty_id: currentPtyId });
-          if (pre && hist?.data_b64) {
-            pre.textContent = atob(hist.data_b64);
-            pre.scrollTop = pre.scrollHeight;
-          }
-        })
-        .catch((err) => {
-          if (pre) pre.textContent = `PTY error: ${err.message}`;
-        });
-
-      const unsub = rpc.onEvent((ev) => {
-        if ((ev.type === 'pty.output' || ev.event === 'pty.output') && ev.pty_id === currentPtyId) {
-          if (pre) {
-            pre.textContent += ev.text || (ev.data_b64 ? atob(ev.data_b64) : '');
-            pre.scrollTop = pre.scrollHeight;
-          }
-        }
-      });
-
-      form?.addEventListener('submit', async (ev) => {
-        ev.preventDefault();
-        if (!currentPtyId || !inp) return;
-        const cmd = inp.value;
-        inp.value = '';
-        await rpc.call('minosd.pty.input', {
-          pty_id: currentPtyId,
-          data_b64: btoa(`${cmd}\n`),
-        });
-      });
-
-      return () => unsub();
-    }
-
-    if (ck === 'trace') {
-      container.innerHTML = `
-        <div class="fallback-lens-card">
-          <div class="fallback-lens-header">
-            <h3 class="fallback-lens-title">◈ ${escHtml(lens.title)}</h3>
-            <span class="tier-badge">trace.jsonl</span>
-          </div>
-          <div id="fallback-trace-list" class="task-list">Caricamento eventi…</div>
-        </div>`;
-      const listEl = container.querySelector('#fallback-trace-list');
-      const load = () => {
-        rpc
-          .call('minosd.trace.list', { bubble_id: bubble.bubble_id, limit: 30 })
-          .then((res) => {
-            if (!listEl) return;
-            const evs = res.events || [];
-            listEl.innerHTML = evs
-              .slice()
-              .reverse()
-              .map(
-                (e) => `
-                <div class="task-row">
-                  <div>
-                    <strong style="font-family:var(--minos-mono-family);font-size:0.76rem;color:var(--minos-accent-primary);">${escHtml(
-                      e.kind
-                    )}</strong>
-                    <div style="font-size:0.82rem;">${escHtml(e.summary || JSON.stringify(e))}</div>
-                  </div>
-                  <span class="tier-badge">#${escHtml(e.seq)}</span>
-                </div>`
-              )
-              .join('');
-          })
-          .catch(() => {});
+    appearancePopover.querySelectorAll('[data-preset]').forEach((el) => {
+      el.onclick = () => {
+        const preset = STUDIO_PRESETS.find((p) => p.id === el.dataset.preset);
+        if (preset) applyUiAdaptation(preset.patch, preset.reason);
       };
-      load();
-      const unsub = rpc.onEvent((ev) => {
-        if (ev.type === 'trace.event') load();
-      });
-      return () => unsub();
+    });
+    appearancePopover.querySelectorAll('[data-topo]').forEach((el) => {
+      el.onclick = () => applyUiAdaptation({ layout: { topology: el.dataset.topo } }, `Layout ${el.dataset.topo}`);
+    });
+    appearancePopover.querySelectorAll('[data-nav]').forEach((el) => {
+      el.onclick = () =>
+        applyUiAdaptation({ navigation: { lens_nav_style: el.dataset.nav } }, `Navigazione ${el.dataset.nav}`);
+    });
+    const undoEl = appearancePopover.querySelector('#pop-ui-undo');
+    if (undoEl) {
+      undoEl.onclick = () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata'));
     }
-
-    container.innerHTML = `
-      <div class="fallback-lens-card">
-        <h3 class="fallback-lens-title">${escHtml(lens.title)}</h3>
-        <pre style="font-family:var(--minos-mono-family);font-size:0.78rem;white-space:pre-wrap;">${escHtml(
-          JSON.stringify(props, null, 2)
-        )}</pre>
-      </div>`;
-    return null;
-  }
-
-  function renderStudio() {
-    dom.studioDrawer.hidden = !state.studioOpen;
-    dom.customizeBtn.setAttribute('aria-expanded', String(state.studioOpen));
-    if (!state.studioOpen || !state.snapshot) return;
-
-    renderPersonalizationStudio({
-      container: dom.studioDrawer,
-      profile: profileEngine.getProfile(),
-      computedContrast: profileEngine.getComputedContrast(),
-      uiHistory: state.snapshot.ui_history,
-      guardrailNotice: state.studioGuardrailNotice,
-      onAdaptPatch: (patch, reason) => adaptUiWithFeedback(patch, reason),
-      onRollback: () => rollbackUi(),
-      onReset: () => resetUi('Safe-Mode Factory Reset (Studio)'),
-      onClose: () => {
-        state.studioOpen = false;
-        renderStudio();
-      },
-    });
-  }
-
-  function renderToastStack() {
-    const now = Date.now();
-    state.systemToasts = state.systemToasts.filter((t) => t.expiresAt > now);
-    const pops = (state.snapshot?.pop_snapshots || []).filter((p) => p.expires_at_ms > now);
-
-    const popMarkup = pops
-      .map((p) => {
-        const remSec = Math.max(0, (p.expires_at_ms - now) / 1000).toFixed(1);
-        return `
-          <div class="toast-card is-pop-undo">
-            <span>Bolla <strong>${escHtml(p.title)}</strong> chiusa (${remSec}s)</span>
-            <button type="button" class="btn-primary" data-restore-pop="${escHtml(
-              p.bubble_id
-            )}">Annulla</button>
-          </div>`;
-      })
-      .join('');
-
-    const sysMarkup = state.systemToasts
-      .slice(-2)
-      .map(
-        (t) => `
-        <div class="toast-card">
-          <span>${escHtml(t.text)}</span>
-        </div>`
-      )
-      .join('');
-
-    dom.toastStack.innerHTML = popMarkup + sysMarkup;
-
-    dom.toastStack.querySelectorAll('[data-restore-pop]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const bid = btn.dataset.restorePop;
-        try {
-          await rpc.call('minosd.bubble.restore', { bubble_id: bid });
-          pushSystemToast('✓ Bolla ripristinata con lenti e focus intatti');
-        } catch (err) {
-          pushSystemToast(`Ripristino scaduto: ${err.message}`);
-        }
-      });
-    });
-  }
-
-  function renderAll() {
-    if (!state.snapshot) return;
-    profileEngine.applyProfile(state.snapshot.ui_profile);
-    renderTopBar();
-    renderPopovers();
-    renderApprovalGates();
-    renderSpatialHubAndStage();
-    renderStudio();
-    renderToastStack();
-  }
-
-  // ==========================================================================
-  // Interactive Gestures: Focus-% Ring Drag & Hold-to-Pop Tension Ring
-  // ==========================================================================
-
-  function bindFocusRingDrag(rootEl) {
-    rootEl.querySelectorAll('[data-focus-ring]').forEach((ringEl) => {
-      ringEl.addEventListener('pointerdown', (ev) => {
-        ev.stopPropagation();
-        ev.preventDefault();
-        const bid = ringEl.dataset.focusRing;
-        const bubble = state.snapshot?.bubbles.find((b) => b.bubble_id === bid);
-        if (!bubble) return;
-
-        const startY = ev.clientY;
-        const startPct = bubble.focus_pct ?? 25;
-        let currentPct = startPct;
-        ringEl.setPointerCapture(ev.pointerId);
-
-        const labelEl = ringEl.querySelector('.focus-ring-label');
-        const arcEl = ringEl.querySelector('.focus-ring-value');
-        const circ = 2 * Math.PI * 17.5;
-
-        const onMove = (moveEv) => {
-          const dy = startY - moveEv.clientY;
-          currentPct = Math.max(0, Math.min(100, Math.round(startPct + dy * 0.65)));
-          if (labelEl) labelEl.textContent = `${currentPct}%`;
-          if (arcEl) arcEl.setAttribute('stroke-dashoffset', (circ * (1 - currentPct / 100)).toFixed(2));
-          stage.wake('focus_drag');
-        };
-
-        const onUp = async (upEv) => {
-          ringEl.removeEventListener('pointermove', onMove);
-          ringEl.removeEventListener('pointerup', onUp);
-          ringEl.removeEventListener('pointercancel', onUp);
-          try {
-            ringEl.releasePointerCapture(upEv.pointerId);
-          } catch {}
-          if (currentPct !== startPct) {
-            await rpc.call('minosd.harness.switch', {
-              bubble_id: bid,
-              focus_pct: currentPct,
-            });
-          }
-        };
-
-        ringEl.addEventListener('pointermove', onMove);
-        ringEl.addEventListener('pointerup', onUp);
-        ringEl.addEventListener('pointercancel', onUp);
-      });
-    });
-  }
-
-  async function popBubbleWithUndo(bubbleId) {
-    stage.triggerPopBurst(bubbleId);
-    if (state.viewMode === 'detail' && state.snapshot?.focused_bubble_id === bubbleId) {
-      closeSplitDetail();
+    const resetEl = appearancePopover.querySelector('#pop-ui-reset');
+    if (resetEl) {
+      resetEl.onclick = () => resetOriginalOrganicUi();
     }
-    await rpc.call('minosd.bubble.pop', { bubble_id: bubbleId });
   }
 
-  function startHoldToPopGesture(ev, bubbleId, immediateWindup = false) {
-    const startX = ev.clientX;
-    const startY = ev.clientY;
-    const startedAt = performance.now();
-    const delayMs = immediateWindup ? 0 : 180;
-    const durationMs = immediateWindup ? 650 : 780;
-    let raf = null;
-    let cancelled = false;
-    let completed = false;
+  async function applyUiAdaptation(patch, reason) {
+    try {
+      await rpc.call('minosd.ui.adapt', { patch, reason });
+      showToast('Aspetto aggiornato', () => rpc.call('minosd.ui.rollback', {}));
+    } catch (err) {
+      showToast(`Bloccato dai Guardrail: ${err.message}`);
+    }
+  }
 
-    const cleanup = () => {
-      cancelled = true;
-      if (raf) cancelAnimationFrame(raf);
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onEnd);
-      window.removeEventListener('pointercancel', onEnd);
-      if (!completed) {
-        stage.setHoldToPopState({ bubbleId: null, progress: 0 });
-      }
+  async function resetOriginalOrganicUi() {
+    await rpc.call('minosd.ui.reset', { reason: 'Ripristino Organic Focus originale' }).catch(() => {});
+    document.documentElement.style.setProperty('--bg-void', '#05060c');
+    state.bgCustomVec = [0.02, 0.024, 0.047];
+    state.shaderPresetIdx = 0;
+    state.isLightTheme = 0;
+    state.topology = 'orbital-cluster';
+    showToast('Aspetto originale ripristinato');
+  }
+
+  function renderGlobalApprovals() {
+    const slot = document.getElementById('global-approval-slot');
+    if (!slot) return;
+    const pending = (state.snapshot?.approvals || []).filter((a) => a.status === 'pending');
+    if (pending.length === 0 || state.detailTargetMix > 0.5) {
+      slot.innerHTML = '';
+      return;
+    }
+    if (pluginCtx.genUi?.renderApprovalBanner) {
+      pluginCtx.genUi.renderApprovalBanner({
+        container: slot,
+        approvals: pending,
+        rpc: rpcCallable,
+      });
+    }
+  }
+
+  /* =====================================================================
+     7. RIGHT-SIDE FLOATING WHITEBOARD (Lenses, Cards, MCP Apps & Hood Latch)
+     ===================================================================== */
+  const TAB_META = {
+    todo: { label: 'Task', eyebrow: 'Task · cose che sto seguendo per te' },
+    emails: { label: 'Email', eyebrow: 'Vista aperta · messaggi unificati' },
+    chart: { label: 'Grafico', eyebrow: 'Vista aperta · grafico generato' },
+    pdf: { label: 'PDF', eyebrow: 'Vista aperta · modifica al volo' },
+    terminal: { label: '>_ Shell', eyebrow: 'Hood Latch · terminale PTY nella bolla' },
+    trace: { label: '◈ Trace', eyebrow: 'Hood Latch · traccia sessione & cambio harness' },
+  };
+  const GHOST_LABEL = {
+    emails: '✉  Ultime email',
+    chart: '↗  Fammi un grafico',
+    pdf: '▤  Apri il PDF allegato',
+  };
+
+  function ensureTabs(b) {
+    if (!b.openTabs) b.openTabs = ['todo'];
+    if (!b.customTabs) b.customTabs = {};
+    if (!b.mcpLenses) b.mcpLenses = {};
+    if (!b.boardOrder) b.boardOrder = {};
+  }
+  function tabAvailable(b, id) {
+    if (id === 'todo' || id === 'terminal' || id === 'trace') return true;
+    if (id.startsWith('custom-')) return Boolean(b.customTabs?.[id]);
+    if (id.startsWith('mcp-')) return Boolean(b.mcpLenses?.[id]);
+    return Boolean(b[id]);
+  }
+  function openTab(b, id) {
+    ensureTabs(b);
+    if (!tabAvailable(b, id)) id = 'todo';
+    if (!b.openTabs.includes(id)) {
+      b.openTabs.push(id);
+      state.freshTab = id;
+    }
+    state.detailViewId = id;
+    state.boardEnter = true;
+    state.bridgePulse = 1;
+  }
+  function closeTab(b, id) {
+    if (id === 'todo') return;
+    teardownInteractiveLens();
+    b.openTabs = b.openTabs.filter((t) => t !== id);
+    if (b.customTabs?.[id]) delete b.customTabs[id];
+    if (b.mcpLenses?.[id]) {
+      const lensId = b.mcpLenses[id].lens_id;
+      delete b.mcpLenses[id];
+      rpc.call('minosd.lens.close', { lens_id: lensId }).catch(() => {});
+    }
+    if (state.detailViewId === id) {
+      state.detailViewId = b.openTabs[b.openTabs.length - 1] || 'todo';
+      state.boardEnter = true;
+    }
+    renderGenerativePanel();
+  }
+  function tabLabel(b, id) {
+    if (id.startsWith('custom-')) return b.customTabs[id]?.short || 'Vista';
+    if (id.startsWith('mcp-')) return b.mcpLenses[id]?.title || 'App';
+    return TAB_META[id]?.label || id;
+  }
+
+  function chartSvg(chart) {
+    const { labels, seriesA, seriesB } = chart;
+    const maxVal = Math.max(...seriesA.data, ...seriesB.data) * 1.15;
+    const W = 560;
+    const H = 190;
+    const padL = 34;
+    const padB = 22;
+    const padT = 10;
+    const padR = 12;
+    const xAt = (i) => padL + (i / (labels.length - 1)) * (W - padL - padR);
+    const yAt = (v) => padT + (1 - v / maxVal) * (H - padT - padB);
+    const pathFor = (arr) => arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+    const areaFor = (arr) => `${pathFor(arr)} L${xAt(arr.length - 1).toFixed(1)},${H - padB} L${xAt(0).toFixed(1)},${H - padB} Z`;
+    return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" style="height:200px">
+      <defs>
+        <linearGradient id="gradA" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${seriesA.color}" stop-opacity="0.34"/>
+          <stop offset="100%" stop-color="${seriesA.color}" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      ${[0, 0.5, 1]
+        .map((f) => {
+          const y = padT + f * (H - padT - padB);
+          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(255,255,255,0.08)" stroke-dasharray="3 4"/>
+                  <text x="0" y="${y + 4}" fill="rgba(180,196,228,0.55)" font-size="10">${Math.round(maxVal * (1 - f))}</text>`;
+        })
+        .join('')}
+      <path d="${areaFor(seriesA.data)}" fill="url(#gradA)"/>
+      <path d="${pathFor(seriesB.data)}" fill="none" stroke="${seriesB.color}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 5" opacity="0.88"/>
+      <path d="${pathFor(seriesA.data)}" fill="none" stroke="${seriesA.color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 0 8px ${seriesA.color})"/>
+      ${seriesA.data.map((v, i) => `<circle cx="${xAt(i)}" cy="${yAt(v)}" r="4.2" fill="#091020" stroke="${seriesA.color}" stroke-width="2.2"/>`).join('')}
+      ${labels.map((lb, i) => `<text x="${xAt(i)}" y="${H - 4}" text-anchor="middle" fill="rgba(200,214,240,0.65)" font-size="10.5">${escapeHtml(lb)}</text>`).join('')}
+    </svg>`;
+  }
+
+  function buildBoard(b, view) {
+    const cards = [];
+    const head = {
+      eyebrow: TAB_META[view]?.eyebrow || 'Vista generata al volo',
+      title: b.title,
+      subtitle: b.summary,
     };
 
-    const onMove = (mEv) => {
-      if (Math.hypot(mEv.clientX - startX, mEv.clientY - startY) > 14) {
-        cleanup();
+    // Pending OS-Trusted Approval Gate cards for this bubble float right at top
+    const daemonBubbleId = b.daemonId || b.id;
+    const pendingApprovals = (state.snapshot?.approvals || []).filter(
+      (a) => a.status === 'pending' && (a.bubble_id === daemonBubbleId || a.bubble_id === b.id)
+    );
+    pendingApprovals.forEach((ap) => {
+      cards.push({
+        id: `ap-${ap.approval_id}`,
+        span: 2,
+        cls: 'card-approval card-interactive',
+        html: `<div class="card-label" style="color:#fbbf24;">Conferma richiesta · ${escapeHtml(ap.tool_name || 'azione')}</div>
+          <div style="font-size:14px;font-weight:560;margin-top:4px;">${escapeHtml(ap.title)}</div>
+          <div style="font-size:12.5px;color:var(--text-secondary);margin-top:4px;">${escapeHtml(ap.summary)}</div>
+          <div class="draft-actions" style="margin-top:10px;">
+            <button type="button" class="btn btn-primary" data-approve="${escapeHtml(ap.approval_id)}" data-token="${escapeHtml(ap.confirm_token || '')}" data-decision="allow_once">Consenti ora</button>
+            <button type="button" class="btn" data-approve="${escapeHtml(ap.approval_id)}" data-token="${escapeHtml(ap.confirm_token || '')}" data-decision="allow_for_lease">Consenti per la sessione</button>
+            <button type="button" class="btn btn-pop" data-approve="${escapeHtml(ap.approval_id)}" data-token="${escapeHtml(ap.confirm_token || '')}" data-decision="deny">Rifiuta</button>
+          </div>`,
+      });
+    });
+
+    if (view === 'emails' && b.emails) {
+      const selected = b.emails.find((e) => e.id === state.selectedMailId) || b.emails[0];
+      head.title = `Ultime email · ${b.title}`;
+      head.subtitle = `${b.emails.length} conversazioni trovate tra Mail e Teams — nessuna app da aprire.`;
+      b.emails.forEach((m) =>
+        cards.push({
+          id: m.id,
+          span: 1,
+          cls: `card-mail ${selected.id === m.id ? 'selected' : ''}`,
+          data: `data-mail="${escapeHtml(m.id)}"`,
+          html: `<div class="mail-top">
+              <div class="mail-sender-row">${m.unread ? '<span class="unread-dot"></span>' : ''}<span>${escapeHtml(m.sender)}</span></div>
+              <span class="source-tag">${escapeHtml(m.source)}</span>
+            </div>
+            <div class="mail-subject">${escapeHtml(m.subject)}</div>
+            <div class="mail-snippet">${escapeHtml(m.snippet)}</div>`,
+        })
+      );
+      cards.push({
+        id: 'draft',
+        span: 2,
+        cls: 'card-draft',
+        html: `<div class="card-label">Bozza pronta per ${escapeHtml(selected.sender)}</div>
+          <div style="font-size:13.5px;line-height:1.5;">${escapeHtml(selected.draft)}</div>
+          <div class="draft-actions">
+            <button type="button" class="btn btn-primary" data-action="send-draft">Invia ora</button>
+            ${b.pdf ? '<button type="button" class="btn" data-open="pdf">Apri PDF allegato</button>' : ''}
+            ${b.chart ? '<button type="button" class="btn" data-open="chart">Mostra grafico</button>' : ''}
+          </div>`,
+      });
+    } else if (view === 'chart' && b.chart) {
+      const { seriesA, seriesB, unit } = b.chart;
+      const diff = Math.abs(seriesA.data[seriesA.data.length - 1] - seriesB.data[seriesB.data.length - 1]);
+      head.title = b.chart.title;
+      head.subtitle = b.chart.subtitle;
+      cards.push({
+        id: 'chart',
+        span: 2,
+        cls: 'card-chart',
+        html: `<div class="chart-head">
+            <div style="display:flex;gap:16px;font-size:12px;">
+              <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:50%;background:${seriesA.color};box-shadow:0 0 8px ${seriesA.color};"></span>${escapeHtml(seriesA.name)}</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:50%;background:${seriesB.color};box-shadow:0 0 8px ${seriesB.color};"></span>${escapeHtml(seriesB.name)}</span>
+            </div>
+            <span class="source-tag">Live · ${escapeHtml(unit)}</span>
+          </div>
+          ${chartSvg(b.chart)}`,
+      });
+      cards.push({
+        id: 'insight',
+        span: 1,
+        cls: '',
+        html: `<div class="card-label">Cosa noto</div>
+          <div style="font-size:13.5px;line-height:1.45;margin-top:6px;">All’ultimo punto c’è una differenza di <strong style="color:${seriesA.color};">${diff} ${escapeHtml(unit)}</strong> tra ${escapeHtml(seriesA.name.toLowerCase())} e ${escapeHtml(seriesB.name.toLowerCase())}.</div>`,
+      });
+      cards.push({
+        id: 'attach',
+        span: 1,
+        cls: 'card-ghost',
+        html: `<div class="ghost-label">Usalo subito</div>
+          <div class="ghost-chips">
+            <button type="button" class="ghost-chip" data-action="attach-chart">Allega alla bozza</button>
+            ${b.emails ? '<button type="button" class="ghost-chip" data-open="emails">Torna alle email</button>' : ''}
+          </div>`,
+      });
+    } else if (view === 'pdf' && b.pdf) {
+      head.title = b.pdf.filename;
+      head.subtitle = state.pdfOpts.compress ? `Pronto per l’invio · ${b.pdf.compressedSize}` : `Originale · ${b.pdf.size}`;
+      cards.push({
+        id: 'paper',
+        span: 1,
+        cls: 'card-paper',
+        html: `<div class="pdf-page">
+            <div class="pdf-page-head"><span>${escapeHtml(b.pdf.filename)}</span><span>${state.pdfOpts.dropPage ? 'Pag. 1/3' : 'Pag. 1/4'}</span></div>
+            <div style="font-size:15px;font-weight:700;letter-spacing:-0.02em;margin:2px 0 4px;">Riepilogo voci</div>
+            ${b.pdf.rows.map((r) => `<div class="pdf-row ${state.pdfOpts.highlight && r.highlight ? 'highlighted' : ''}"><span>${escapeHtml(r.label)}</span><strong>${escapeHtml(r.val)}</strong></div>`).join('')}
+            <div class="pdf-row total"><span>Totale</span><span>${escapeHtml(b.pdf.total)}</span></div>
+            ${state.pdfOpts.sign ? '<div class="pdf-signature">Carlo A. Venditti — Approvato</div>' : ''}
+          </div>`,
+      });
+      cards.push({
+        id: 'controls',
+        span: 1,
+        cls: 'card-controls',
+        html: `<div class="card-label" style="margin-bottom:2px;">Modifiche al volo</div>
+          <button type="button" class="pdf-toggle ${state.pdfOpts.highlight ? 'on' : ''}" data-pdf="highlight"><span>Evidenzia riga critica</span><span class="toggle-dot"></span></button>
+          <button type="button" class="pdf-toggle ${state.pdfOpts.compress ? 'on' : ''}" data-pdf="compress"><span>Comprimi per email (−77%)</span><span class="toggle-dot"></span></button>
+          <button type="button" class="pdf-toggle ${state.pdfOpts.dropPage ? 'on' : ''}" data-pdf="dropPage"><span>Rimuovi pagina vuota</span><span class="toggle-dot"></span></button>
+          <button type="button" class="pdf-toggle ${state.pdfOpts.sign ? 'on' : ''}" data-pdf="sign"><span>Apponi firma rapida</span><span class="toggle-dot"></span></button>
+          <button type="button" class="btn btn-primary" data-action="pdf-save" style="justify-content:center;margin-top:6px;">Salva copia</button>`,
+      });
+    } else if (view.startsWith('custom-') && b.customTabs[view]) {
+      const c = b.customTabs[view];
+      head.eyebrow = 'Vista generata al volo';
+      head.title = c.title;
+      head.subtitle = `Creata dentro ${b.title}, senza aprire nessuna app.`;
+      cards.push({ id: 'answer', span: 2, cls: '', html: c.html });
+    } else {
+      const todos = b.todos || [];
+      const doneCount = todos.filter((t) => t.done).length;
+      const firstOpen = todos.find((t) => !t.done);
+      head.title = b.title;
+      cards.push({
+        id: 'pulse',
+        span: 2,
+        cls: 'card-pulse',
+        html: `<div class="pulse-row">
+            <span class="pulse-ring">${usageRing(b.progress, 30, 3, b.colorHex)}<span class="pulse-stat"><em>${Math.round(b.progress * 100)}%</em>completato</span></span>
+            <span class="pulse-sep"></span>
+            <span class="pulse-stat"><em>${doneCount}/${todos.length}</em>task chiusi</span>
+          </div>`,
+      });
+      todos.forEach((t) => {
+        const st = t.done ? 'done' : t === firstOpen ? 'live' : 'queued';
+        const label = { done: 'Fatto', live: 'In corso', queued: 'In coda' }[st];
+        const tp = t.done ? 1 : t.progress ?? 0.35;
+        cards.push({
+          id: t.id,
+          span: 1,
+          cls: `card-task is-${st}`,
+          html: `<div class="task-state"><span class="state-dot"></span>${label}</div>
+            <div class="task-title">${escapeHtml(t.title)}</div>
+            <div class="task-meta">${escapeHtml(t.meta)}</div>
+            <button type="button" class="task-ring" data-toggle="${escapeHtml(t.id)}" aria-label="Segna come fatto" title="${t.done ? 'Riapri' : 'Segna come fatto'}">
+              ${t.done ? '' : `<span>${Math.round(tp * 100)}%</span>`}
+              <span class="ring-wrap">${usageRing(tp, 26, 2.8)}${t.done ? '<span class="ring-tick">✓</span>' : ''}</span>
+            </button>`,
+        });
+      });
+      if (!todos.length) {
+        cards.push({
+          id: 'empty',
+          span: 2,
+          cls: 'card-ghost',
+          html: '<div class="ghost-label">Niente da seguire qui</div><div style="font-size:13px;color:var(--text-secondary);">Dimmi cosa vuoi che tenga d’occhio.</div>',
+        });
       }
-    };
-
-    const onEnd = () => cleanup();
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onEnd);
-    window.addEventListener('pointercancel', onEnd);
-
-    const tick = (now) => {
-      if (cancelled) return;
-      const elapsed = now - startedAt;
-      if (elapsed > delayMs) {
-        const progress = Math.min(1, (elapsed - delayMs) / durationMs);
-        stage.setHoldToPopState({ bubbleId, progress });
-        if (progress >= 1) {
-          completed = true;
-          cleanup();
-          popBubbleWithUndo(bubbleId);
-          return;
-        }
+      ensureTabs(b);
+      const ghosts = ['emails', 'chart', 'pdf'].filter((id) => b[id] && !b.openTabs.includes(id));
+      if (ghosts.length) {
+        cards.push({
+          id: 'ghost',
+          span: 2,
+          cls: 'card-ghost',
+          html: `<div class="ghost-label">Posso aprirti anche…</div>
+            <div class="ghost-chips">${ghosts.map((id) => `<button type="button" class="ghost-chip" data-open="${id}">${GHOST_LABEL[id]}</button>`).join('')}</div>`,
+        });
       }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
+    }
+    return { head, cards };
   }
 
-  function bindBubbleCardInteractions(layerEl) {
-    bindFocusRingDrag(layerEl);
-
-    layerEl.querySelectorAll('[data-open-detail]').forEach((btn) => {
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        openSplitDetail(btn.dataset.openDetail);
-      });
-    });
-
-    layerEl.querySelectorAll('[data-archive-bubble]').forEach((btn) => {
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        rpc.call('minosd.bubble.archive', { bubble_id: btn.dataset.archiveBubble });
-      });
-    });
-
-    layerEl.querySelectorAll('[data-hold-pop-btn]').forEach((btn) => {
-      btn.addEventListener('pointerdown', (ev) => {
-        ev.stopPropagation();
-        startHoldToPopGesture(ev, btn.dataset.holdPopBtn, true);
-      });
-    });
-
-    layerEl.querySelectorAll('[data-bubble-card]').forEach((cardEl) => {
-      const bid = cardEl.dataset.bubbleCard;
-
-      cardEl.addEventListener('pointerdown', (ev) => {
-        if (
-          ev.button !== 0 ||
-          ev.target.closest('button') ||
-          ev.target.closest('[data-focus-ring]')
-        ) {
-          return;
-        }
-        startHoldToPopGesture(ev, bid, false);
-      });
-
-      cardEl.addEventListener('click', (ev) => {
-        if (ev.target.closest('button') || ev.target.closest('[data-focus-ring]')) return;
-        if (state.snapshot?.focused_bubble_id === bid) {
-          openSplitDetail(bid);
-        } else {
-          focusBubble(bid);
-        }
-      });
-
-      cardEl.addEventListener('dblclick', () => {
-        openSplitDetail(bid);
-      });
-    });
-  }
-
-  // ==========================================================================
-  // Orizzonte Push-to-Talk Voice (`Space` Hold + WebAudio / Simulated Fallback)
-  // ==========================================================================
-
-  async function startVoiceCapture() {
-    if (state.voice.active) return;
-    state.voice.active = true;
-    state.voice.transcript = '';
-    dom.omniVoiceBtn.classList.add('is-active');
-    dom.topbarMicBtn.classList.add('is-recording');
-    dom.omniInput.placeholder = '🎙 Orizzonte in ascolto… Rilascia per inviare';
-
-    // Optional Web Speech API recognition if browser supports it offline/locally
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRec) {
-      try {
-        const rec = new SpeechRec();
-        rec.lang = 'it-IT';
-        rec.interimResults = true;
-        rec.onresult = (ev) => {
-          let txt = '';
-          for (let i = 0; i < ev.results.length; i++) {
-            txt += ev.results[i][0].transcript;
-          }
-          state.voice.transcript = txt;
-          dom.omniInput.value = txt;
-        };
-        rec.start();
-        state.voice.recognition = rec;
-      } catch {}
-    }
-
-    // Try WebAudio microphone level analyser, falling back cleanly to simulated cadence
-    let useSimulated = true;
-    if (navigator.mediaDevices?.getUserMedia && typeof AudioContext !== 'undefined') {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (!state.voice.active) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        const audioCtx = new AudioContext();
-        const source = audioCtx.createMediaStreamSource(stream);
-        const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
-        source.connect(analyser);
-        state.voice.stream = stream;
-        state.voice.audioCtx = audioCtx;
-        state.voice.analyser = analyser;
-        useSimulated = false;
-      } catch {
-        useSimulated = true;
-      }
-    }
-
-    const buf = state.voice.analyser ? new Uint8Array(state.voice.analyser.fftSize) : null;
-    const pumpAudioLevel = (now) => {
-      if (!state.voice.active) return;
-      let level = 0.45;
-      if (!useSimulated && state.voice.analyser && buf) {
-        state.voice.analyser.getByteTimeDomainData(buf);
-        let sumSq = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sumSq += v * v;
-        }
-        level = Math.min(1, Math.sqrt(sumSq / buf.length) * 4.2 + 0.15);
+  function layoutBoard(b, view) {
+    const canvas = document.getElementById('board-canvas');
+    if (!canvas) return;
+    const bw = canvas.clientWidth;
+    const gap = 18;
+    const cols = bw >= 560 ? 2 : 1;
+    const colW = cols === 2 ? (bw - gap) / 2 : bw;
+    const colH = cols === 2 ? [0, 0] : [0];
+    ensureTabs(b);
+    const order = b.boardOrder[view] || [];
+    const els = [...canvas.querySelectorAll('.board-card')];
+    const rank = (el) => {
+      const k = order.indexOf(el.dataset.card);
+      return k < 0 ? 1000 + els.indexOf(el) : k;
+    };
+    els.sort((a, c) => rank(a) - rank(c));
+    let maxBottom = 0;
+    els.forEach((el) => {
+      const span = cols === 1 ? 1 : Number(el.dataset.span || 1);
+      const w = span === 2 ? bw : colW;
+      el.style.width = `${Math.round(w)}px`;
+      const h = el.offsetHeight;
+      let x;
+      let y;
+      if (span === 2) {
+        y = Math.max(...colH);
+        x = 0;
+        colH.fill(y + h + gap);
       } else {
-        level =
-          0.35 +
-          0.3 * Math.sin(now * 0.011) +
-          0.2 * Math.cos(now * 0.027);
+        const c = cols === 2 && colH[1] < colH[0] ? 1 : 0;
+        x = c * (colW + gap);
+        y = colH[c];
+        colH[c] += h + gap;
       }
-      stage.setVoiceState({ active: true, level });
-      state.voice.rafId = requestAnimationFrame(pumpAudioLevel);
-    };
-    state.voice.rafId = requestAnimationFrame(pumpAudioLevel);
+      el.style.left = `${Math.round(x)}px`;
+      el.style.top = `${Math.round(y)}px`;
+      maxBottom = Math.max(maxBottom, y + h);
+    });
+    canvas.style.height = `${Math.round(maxBottom + 30)}px`;
   }
 
-  async function stopVoiceCapture() {
-    if (!state.voice.active) return;
-    state.voice.active = false;
-    dom.omniVoiceBtn.classList.remove('is-active');
-    dom.topbarMicBtn.classList.remove('is-recording');
-    dom.omniInput.placeholder = "Scrivi un intento, +Nuova bolla, o 'personalizza ui'…";
-    stage.setVoiceState({ active: false, level: 0 });
-
-    if (state.voice.rafId) {
-      cancelAnimationFrame(state.voice.rafId);
-      state.voice.rafId = null;
-    }
-    if (state.voice.recognition) {
+  function teardownInteractiveLens() {
+    if (typeof state.activeInteractiveCleanup === 'function') {
       try {
-        state.voice.recognition.stop();
-      } catch {}
-      state.voice.recognition = null;
+        state.activeInteractiveCleanup();
+      } catch {
+        // ignore cleanup error
+      }
     }
-    if (state.voice.stream) {
-      state.voice.stream.getTracks().forEach((t) => t.stop());
-      state.voice.stream = null;
-    }
-    if (state.voice.audioCtx) {
-      state.voice.audioCtx.close().catch(() => {});
-      state.voice.audioCtx = null;
-    }
-
-    const captured = dom.omniInput.value.trim();
-    if (captured) {
-      await handleOmniSubmit(captured);
-      dom.omniInput.value = '';
-    }
+    state.activeInteractiveCleanup = null;
+    state.mountedInteractiveKey = null;
   }
 
-  // ==========================================================================
-  // Omni Command / Thought Submission & Event Bindings
-  // ==========================================================================
+  function renderGenerativePanel() {
+    const b = getBubble(state.detailBubbleId);
+    if (!b) return;
+    ensureTabs(b);
+    if (!tabAvailable(b, state.detailViewId) || !b.openTabs.includes(state.detailViewId)) {
+      state.detailViewId = 'todo';
+    }
+    const view = state.detailViewId;
 
-  async function handleOmniSubmit(rawInput) {
-    const text = String(rawInput || '').trim();
-    if (!text) return;
+    genPanel.style.setProperty('--gen-accent', b.colorHex);
+    genPanel.style.setProperty('--gen-border', `${b.colorHex}5a`);
+    genPanel.style.setProperty('--gen-glow', `${b.colorHex}2e`);
+    document.getElementById('crumb-bubble').textContent = b.title;
 
-    const rect = dom.omniInput.getBoundingClientRect();
-    stage.spawnThoughtMotes({
-      sourceX: rect.left + Math.min(rect.width * 0.45, 160),
-      sourceY: rect.top + rect.height * 0.5,
-      count: 8,
+    const showKeys = state.lensNavStyle === 'keybind-tabs';
+    genTabs.innerHTML =
+      state.lensNavStyle === 'minimal-breadcrumbs'
+        ? ''
+        : b.openTabs
+            .map(
+              (id, idx) => `
+          <button type="button" class="lens ${id === view ? 'active' : ''} ${id === state.freshTab ? 'fresh' : ''}" data-tab="${escapeHtml(id)}">
+            <span class="lens-dot"></span>${showKeys ? `<span class="lens-keybadge">⌥${idx + 1}</span>` : ''}${escapeHtml(tabLabel(b, id))}${id !== 'todo' ? `<span class="lens-x" data-close="${escapeHtml(id)}" title="Chiudi vista">×</span>` : ''}
+          </button>`
+            )
+            .join('') +
+          (b.openTabs.length === 1 ? '<span class="lens-hint">chiedi qualcosa e si apre una nuova vista</span>' : '');
+    state.freshTab = null;
+
+    // Persistent Interactive Views: SEP-1865 MCP App (`mcp-*`) or Hood Latch (`terminal` / `trace`)
+    const isInteractive = view === 'terminal' || view === 'trace' || view.startsWith('mcp-');
+    const interactiveKey = `${b.id}::${view}`;
+    if (isInteractive) {
+      if (state.mountedInteractiveKey === interactiveKey) return;
+      teardownInteractiveLens();
+
+      const mcpLens = view.startsWith('mcp-') ? b.mcpLenses[view] : null;
+      document.getElementById('gen-eyebrow-text').textContent =
+        mcpLens ? 'MCP App · superficie isolata SEP-1865' : TAB_META[view]?.eyebrow || 'Hood Latch';
+      document.getElementById('gen-title').textContent =
+        mcpLens ? mcpLens.title : `${TAB_META[view]?.label} · ${b.title}`;
+      document.getElementById('gen-subtitle').textContent =
+        mcpLens
+          ? `Eseguita in sandbox isolata (${mcpLens.spec?.mcp_server || 'minos-genui'}).`
+          : view === 'terminal'
+            ? 'Sessione PTY persistente nella directory di lavoro della bolla.'
+            : 'Eventi live trace.jsonl e selettore rapido harness.';
+
+      genBody.innerHTML = `<div class="board-canvas" id="board-canvas">
+        <div class="board-card card-interactive enter" data-card="${escapeHtml(view)}" data-span="2" style="position:relative;width:100%;min-height:360px;"></div>
+      </div>`;
+      const mountCard = genBody.querySelector('.board-card');
+      const daemonBubbleObj = {
+        bubble_id: b.daemonId || b.id,
+        room_id: currentRoom().id,
+        title: b.title,
+        focus_pct: b.focus,
+        harness: b.harness || 'claude-code',
+      };
+
+      if (mcpLens && pluginCtx.genUi?.renderLensSurface) {
+        state.activeInteractiveCleanup = pluginCtx.genUi.renderLensSurface({
+          container: mountCard,
+          bubble: daemonBubbleObj,
+          lens: mcpLens,
+          snapshot: state.snapshot,
+          rpc: rpcCallable,
+          uiProfile: profileEngine.getProfile(),
+          bubbleAccentHex: b.colorHex,
+        });
+      } else if (view === 'terminal' && pluginCtx.hoodLatch?.renderTerminalLens) {
+        state.activeInteractiveCleanup = pluginCtx.hoodLatch.renderTerminalLens({
+          container: mountCard,
+          bubble: daemonBubbleObj,
+          snapshot: state.snapshot,
+          rpc: rpcCallable,
+        });
+      } else if (view === 'trace' && pluginCtx.hoodLatch?.renderTraceLens) {
+        state.activeInteractiveCleanup = pluginCtx.hoodLatch.renderTraceLens({
+          container: mountCard,
+          bubble: daemonBubbleObj,
+          snapshot: state.snapshot,
+          rpc: rpcCallable,
+        });
+      }
+      state.mountedInteractiveKey = interactiveKey;
+      return;
+    }
+
+    teardownInteractiveLens();
+
+    const { head, cards } = buildBoard(b, view);
+    document.getElementById('gen-eyebrow-text').textContent = head.eyebrow;
+    document.getElementById('gen-title').textContent = head.title;
+    document.getElementById('gen-subtitle').textContent = head.subtitle;
+
+    const enter = state.boardEnter;
+    state.boardEnter = false;
+    genBody.innerHTML = `<div class="board-canvas" id="board-canvas">${cards
+      .map(
+        (c, i) => `
+      <div class="board-card no-move ${c.cls || ''} ${enter ? 'enter' : ''}" data-card="${escapeHtml(c.id)}" data-span="${c.span || 1}" ${c.data || ''}
+           style="--rot:0deg;--d:${i * 85}ms;--fd:${(6.4 + (i % 3) * 1.4).toFixed(1)}s">${c.html}</div>`
+      )
+      .join('')}
+    </div>`;
+    if (enter) genBody.scrollTop = 0;
+    layoutBoard(b, view);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        genBody.querySelectorAll('.board-card.no-move').forEach((el) => el.classList.remove('no-move'));
+      })
+    );
+  }
+
+  function syncDomPositions() {
+    const { hub, bubbles, heroAnchor, w } = state.layout;
+    const hubSize = Math.round(hub.r * 1.9);
+    hubBtn.style.width = `${hubSize}px`;
+    hubBtn.style.height = `${hubSize}px`;
+    hubBtn.style.transform = `translate3d(${(hub.x - hubSize / 2).toFixed(1)}px, ${(hub.y - hubSize / 2).toFixed(1)}px, 0)`;
+
+    bubbles.forEach((b) => {
+      const el = bubbleEls.get(b.id);
+      if (!el) return;
+      el.classList.toggle('receded', Boolean(b.receded));
+      el.classList.toggle('hero-detail', state.detailMix > 0.35 && Boolean(b.isHero));
+
+      const size = Math.max(36, Math.round(b.rawR * 1.88));
+      el.style.width = `${size}px`;
+      el.style.height = `${size}px`;
+      el.style.transform = `translate3d(${(b.x - size / 2).toFixed(1)}px, ${(b.y - size / 2).toFixed(1)}px, 0) scale(${Math.max(0.01, b.popScale).toFixed(3)})`;
+      el.style.opacity = b.popScale < 0.05 || b.receded ? '0' : '1';
+      el.style.pointerEvents = b.receded ? 'none' : '';
+
+      if (b.slot === 0 && state.detailMix < 0.3) {
+        bubbleCallout.style.left = `${Math.round(b.x + b.r * 0.96)}px`;
+        bubbleCallout.style.top = `${Math.round(b.y - b.r * 0.82)}px`;
+        bubbleCallout.style.opacity = b.popScale > 0.7 ? '' : '0';
+      }
     });
 
-    // 1. Check natural-language UI Studio / Personalization intents first
+    if (w >= 820) {
+      heroDetailActions.style.left = `${Math.round(heroAnchor.x)}px`;
+      heroDetailActions.style.top = `${Math.round(heroAnchor.y + heroAnchor.r + 40)}px`;
+      const hb = bubbles.find((x) => x.isHero);
+      if (hb) {
+        const ringSize = Math.round((hb.r + 32) * 2);
+        focusRingHitEl.style.width = `${ringSize}px`;
+        focusRingHitEl.style.height = `${ringSize}px`;
+        focusRingHitEl.style.transform = `translate3d(${(hb.x - ringSize / 2).toFixed(1)}px, ${(hb.y - ringSize / 2).toFixed(1)}px, 0)`;
+      }
+    }
+  }
+
+  /* =====================================================================
+     8. ACTIONS: Split Detail, Pop + 8s Undo, Rooms, Natural Commands
+     ===================================================================== */
+  function enterDetailMode(bubbleId, viewId = null) {
+    const b = getBubble(bubbleId);
+    if (!b || b.isEmpty || b.popped) return;
+    state.detailBubbleId = b.id;
+    openTab(b, viewId || 'todo');
+    state.detailTargetMix = 1;
+    state.bridgePulse = 1.0;
+    document.body.classList.add('mode-detail');
+    document.getElementById('stream-popover').classList.remove('open');
+    fpsGovernor.wake('enterDetail', performance.now());
+    renderGlobalApprovals();
+    renderGenerativePanel();
+    rpc.call('minosd.bubble.focus', { bubble_id: b.daemonId || b.id }).catch(() => {});
+  }
+
+  function exitDetailMode() {
+    teardownInteractiveLens();
+    state.detailTargetMix = 0;
+    document.body.classList.remove('mode-detail');
+    fpsGovernor.wake('exitDetail', performance.now());
+    setTimeout(() => {
+      if (state.detailTargetMix === 0) {
+        state.detailBubbleId = null;
+        renderGlobalApprovals();
+      }
+    }, 380);
+  }
+
+  function switchRoom(roomId) {
+    if (!state.rooms[roomId]) return;
+    exitDetailMode();
+    state.currentRoomId = roomId;
+    state.dragOffsetsBySlot.forEach((s) => {
+      s.x = 0;
+      s.y = 0;
+      s.vx = 0;
+      s.vy = 0;
+    });
+    rebuildBubbleNodes();
+    renderHud();
+    spawnPopBurst(state.layout.w * 0.5, state.layout.h * 0.45, '#22d3ee');
+    showWhisper(`Stanza: ${currentRoom().name}`);
+    rpc.call('minosd.room.switch', { room_id: roomId }).catch(() => {});
+  }
+
+  function popBubble(id) {
+    const room = currentRoom();
+    const b = getBubble(id);
+    if (!b || b.popped || b.isEmpty) return;
+
+    const geom = state.layout.bubbles.find((g) => g.id === b.id);
+    if (geom) spawnPopBurst(geom.x, geom.y, b.colorHex);
+
+    const snapshot = room.bubbles.map((it) => ({
+      id: it.id,
+      popped: Boolean(it.popped),
+      focus: it.focus,
+      prevFocus: it.prevFocus,
+      status: it.status,
+      statusLabel: it.statusLabel,
+    }));
+    state.lastPopped = { roomId: room.id, bubbleId: b.id, daemonId: b.daemonId || b.id, snapshot, liveSub: room.liveSub };
+
+    b.popped = true;
+    b.prevFocus = b.focus;
+    b.focus = 0;
+    const next = room.bubbles.find((x) => !x.popped && !x.isEmpty);
+    if (next) {
+      next.focus = Math.min(80, next.focus + (b.prevFocus || 15));
+      room.bubbles.forEach((x) => {
+        if (!x.isEmpty && !x.popped && x.id !== next.id && x.status === 'active') {
+          x.status = 'background';
+          x.statusLabel = 'In background';
+        }
+      });
+      next.status = 'active';
+      next.statusLabel = 'Attivo';
+      room.liveSub = `Passato a ${next.title}`;
+    } else {
+      room.liveSub = 'Tutto chiuso — respiro libero';
+    }
+    if (state.detailBubbleId === b.id) exitDetailMode();
+    rebuildBubbleNodes();
+    renderHud();
+    addLog('system', `Bolla “${b.title}” scoppiata. Focus riassegnato.`);
+    rpc.call('minosd.bubble.pop', { bubble_id: b.daemonId || b.id }).catch(() => {});
+    showToast(`“${b.title}” chiusa`, () => restoreBubble(b.id, true));
+  }
+
+  function restoreBubble(id, useSnap = false) {
+    const room = currentRoom();
+    const b = getBubble(id);
+    if (!b) return;
+    const daemonId = state.lastPopped?.daemonId || b.daemonId || b.id;
+    if (useSnap && state.lastPopped && state.lastPopped.roomId === room.id && state.lastPopped.bubbleId === b.id) {
+      state.lastPopped.snapshot.forEach((s) => {
+        const t = room.bubbles.find((x) => x.id === s.id);
+        if (!t) return;
+        Object.assign(t, {
+          popped: s.popped,
+          focus: s.focus,
+          prevFocus: s.prevFocus,
+          status: s.status,
+          statusLabel: s.statusLabel,
+        });
+      });
+      room.liveSub = state.lastPopped.liveSub;
+      state.lastPopped = null;
+    } else {
+      b.popped = false;
+      b.focus = b.prevFocus || 20;
+    }
+    rebuildBubbleNodes();
+    renderHud();
+    fpsGovernor.wake('restore', performance.now());
+    rpc.call('minosd.bubble.restore', { bubble_id: daemonId }).catch(() => {});
+    showToast(`“${b.title}” riaperta`);
+  }
+
+  function handleNaturalCommand(raw) {
+    const text = raw.trim();
+    if (!text) return;
+    const lower = text.toLowerCase();
+    addLog('user', `“${text}”`);
+    const room = currentRoom();
+
+    // Natural-language UI personalization ("tema chiaro carta", "layout colonne", "ripristina ui")
+    if (lower === 'ripristina ui' || lower === 'reset ui') {
+      resetOriginalOrganicUi();
+      return;
+    }
     const uiIntent = parseNaturalUiIntent(text);
     if (uiIntent) {
-      if (uiIntent.kind === 'open_studio') {
-        state.studioOpen = true;
-        renderStudio();
-        return;
-      }
-      if (uiIntent.kind === 'reset') {
-        await resetUi(uiIntent.reason);
-        return;
-      }
-      if (uiIntent.kind === 'rollback') {
-        await rollbackUi();
-        return;
-      }
-      if (uiIntent.kind === 'adapt') {
-        await adaptUiWithFeedback(uiIntent.patch, uiIntent.reason);
-        return;
-      }
-    }
-
-    // 2. Explicit `+Bubble Title` or `/new Title` or Create-Bubble mode
-    const createPrefix = text.match(/^(?:\+|\/new\s+)(.+)$/i);
-    const focused = getFocusedBubble();
-    if (createPrefix || state.createBubbleMode || !focused) {
-      const titleRaw = (createPrefix ? createPrefix[1] : text).trim();
-      const [titlePart, ...promptParts] = titleRaw.split(':');
-      state.createBubbleMode = false;
-      await rpc.call('minosd.bubble.create', {
-        room_id: state.snapshot?.active_room_id,
-        title: titlePart.trim() || 'Nuova Bolla',
-        prompt: promptParts.join(':').trim() || undefined,
-        focus_pct: 25,
-      });
+      applyUiAdaptation(uiIntent.patch, uiIntent.reason);
+      showWhisper('Aspetto adattato secondo le tue preferenze.');
       return;
     }
 
-    // 3. Send prompt to focused bubble
-    await rpc.call('minosd.bubble.send', {
-      bubble_id: focused.bubble_id,
-      prompt: text,
-    });
+    if (lower.includes('indietro') || lower.includes('home') || lower.includes('chiudi dettaglio') || lower.includes('torna')) {
+      exitDetailMode();
+      showWhisper('Tornato alla panoramica.');
+      return;
+    }
+
+    if (lower.includes('lavoro') && room.id !== 'lavoro') { switchRoom('lavoro'); return; }
+    if (lower.includes('personale') && room.id !== 'personale') { switchRoom('personale'); return; }
+    if (lower.includes('laif') && room.id !== 'laif') { switchRoom('laif'); return; }
+
+    if (lower.includes('scoppi') || lower.includes('chiudi')) {
+      const match =
+        room.bubbles.find((b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || (b.title.includes('Davide') && lower.includes('davide')))) ||
+        getBubble(state.detailBubbleId) ||
+        room.bubbles.find((b) => b.status === 'active' && !b.popped);
+      if (match) {
+        popBubble(match.id);
+        return;
+      }
+    }
+
+    if (lower.includes('email') || lower.includes('mail') || lower.includes('messagg')) {
+      const cur = getBubble(state.detailBubbleId);
+      const target = (cur && cur.emails ? cur : null) || room.bubbles.find((b) => !b.popped && b.emails) || room.bubbles[0];
+      enterDetailMode(target.id, 'emails');
+      showWhisper('Aperto il flusso unificato di email e messaggi.');
+      rpc.call('minosd.bubble.send', { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {});
+      return;
+    }
+
+    if (lower.includes('pdf') || lower.includes('documento') || lower.includes('fattura') || lower.includes('comprimi')) {
+      const curP = getBubble(state.detailBubbleId);
+      const target =
+        room.bubbles.find((b) => !b.popped && b.pdf && lower.includes(b.title.toLowerCase())) ||
+        (curP && curP.pdf ? curP : null) ||
+        room.bubbles.find((b) => !b.popped && b.pdf);
+      if (target) {
+        if (lower.includes('comprimi')) state.pdfOpts.compress = true;
+        if (lower.includes('firma')) state.pdfOpts.sign = true;
+        enterDetailMode(target.id, 'pdf');
+        showWhisper(`Aperto ${target.pdf.filename} pronto per modifiche al volo.`);
+        rpc.call('minosd.bubble.send', { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {});
+        return;
+      }
+    }
+
+    if (lower.includes('grafico') || lower.includes('budget') || lower.includes('dati') || lower.includes('latenza')) {
+      const curC = getBubble(state.detailBubbleId);
+      const target =
+        room.bubbles.find((b) => !b.popped && b.chart && (lower.includes(b.title.toLowerCase()) || (lower.includes('latenza') && b.id === 'searchbridge'))) ||
+        (curC && curC.chart ? curC : null) ||
+        room.bubbles.find((b) => !b.popped && b.chart);
+      if (target) {
+        enterDetailMode(target.id, 'chart');
+        showWhisper(`Grafico generato dai dati di ${target.title}.`);
+        rpc.call('minosd.bubble.send', { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {});
+        return;
+      }
+    }
+
+    const matched = room.bubbles.find(
+      (b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || (b.title.includes('Davide') && lower.includes('davide')))
+    );
+    if (matched) {
+      enterDetailMode(matched.id, 'todo');
+      showWhisper(`Ecco cosa sta succedendo dentro ${matched.title}.`);
+      rpc.call('minosd.bubble.send', { bubble_id: matched.daemonId || matched.id, prompt: text }).catch(() => {});
+      return;
+    }
+
+    if (lower.includes('nuova bolla') || lower.includes('crea') || text.startsWith('+')) {
+      const clean = text.replace(/^\+/, '').replace(/.*?(nuova bolla|crea)[:\s]*/i, '').trim() || 'Nuovo incarico';
+      const slot = room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
+      rpc.call('minosd.bubble.create', { room_id: room.id, title: clean.slice(0, 24), prompt: clean }).catch(() => {});
+      if (slot) {
+        Object.assign(slot, {
+          isEmpty: false, popped: false, title: clean.slice(0, 22), status: 'background', statusLabel: 'In background',
+          icon: 'sparkles', focus: 20, progress: 0.15, preview: 'list', color: [0.68, 0.48, 1.0],
+          colorHex: '#ae7aff', glowHex: '#22d3ee', summary: 'Creata dal tuo flusso di coscienza.',
+          defaultView: 'todo',
+          todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su “${clean}”`, meta: 'Appena creata', done: false, progress: 0.15 }],
+        });
+        rebuildBubbleNodes();
+        renderHud();
+        enterDetailMode(slot.id, 'todo');
+        showWhisper(`Creata bolla “${slot.title}”.`);
+        return;
+      }
+    }
+
+    // Dispatch to active bubble on minosd + open live response lens
+    const host = getBubble(state.detailBubbleId) || room.bubbles.find((b) => !b.popped && !b.isEmpty);
+    if (host) {
+      ensureTabs(host);
+      const tabId = `custom-${Date.now()}`;
+      host.customTabs[tabId] = {
+        title: text.charAt(0).toUpperCase() + text.slice(1),
+        short: text.length > 18 ? `${text.slice(0, 18)}…` : text,
+        html: `<div class="card-label">Risposta</div>
+          <div class="custom-reply-body" style="font-size:14px;line-height:1.55;margin-top:8px;">Elaboro <strong style="color:${host.colorHex};">“${escapeHtml(text)}”</strong> nel contesto di <strong>${escapeHtml(host.title)}</strong>…</div>
+          <div class="ghost-chips" style="margin-top:12px;"><button type="button" class="ghost-chip" data-goto="todo">Torna ai task</button></div>`,
+      };
+      if (state.detailBubbleId !== host.id || state.detailTargetMix < 0.5) enterDetailMode(host.id, tabId);
+      else {
+        openTab(host, tabId);
+        renderGenerativePanel();
+      }
+      showWhisper('Fatto — vista generata.');
+
+      rpc
+        .call('minosd.bubble.send', { bubble_id: host.daemonId || host.id, prompt: text })
+        .then((res) => {
+          const replyText = res?.assistant_message?.content || res?.reply;
+          if (replyText && host.customTabs[tabId]) {
+            host.customTabs[tabId].html = `<div class="card-label">Risposta · ${escapeHtml(host.harness || 'MinOS')}</div>
+              <div style="font-size:14px;line-height:1.55;margin-top:8px;">${escapeHtml(replyText)}</div>
+              <div class="ghost-chips" style="margin-top:12px;"><button type="button" class="ghost-chip" data-goto="todo">Torna ai task</button></div>`;
+            if (state.detailBubbleId === host.id && state.detailViewId === tabId) {
+              renderGenerativePanel();
+            }
+          }
+        })
+        .catch(() => {});
+    }
   }
 
-  // Bind Top-bar & Bottom Chrome Controls
-  dom.roomBtn.addEventListener('click', () => {
-    state.openPopover = state.openPopover === 'room' ? null : 'room';
-    renderPopovers();
-  });
+  function updatePopHold(nowMs) {
+    if (popHold.active) {
+      popHold.charge = Math.max(0, Math.min(1, (nowMs - popHold.start - 200) / 950));
+      if (popHold.charge >= 1) {
+        const id = popHold.id;
+        popHold.active = false;
+        popHold.charge = 0;
+        popBubble(id);
+      }
+    } else {
+      popHold.charge *= 0.8;
+      if (popHold.charge < 0.005) popHold.charge = 0;
+    }
+    const charging = popHold.charge > 0.06;
+    heroDetailActions.classList.toggle(
+      'show',
+      Boolean(
+        charging ||
+          focusRing.hover ||
+          focusRing.dragging ||
+          (state.detailBubbleId && state.hoveredBubbleId === state.detailBubbleId)
+      )
+    );
+    if (charging !== popHold.lastCharging) {
+      popHold.lastCharging = charging;
+      heroDetailActions.classList.toggle('charging', charging);
+      heroDetailActions.innerHTML = charging
+        ? 'continua a tenere… la bolla sta per scoppiare'
+        : 'tocca per tornare &nbsp;·&nbsp; tieni premuto per scoppiare';
+    }
+  }
 
-  dom.leaseBtn.addEventListener('click', (ev) => {
-    if (ev.shiftKey) {
-      triggerPanicRevoke();
+  /* =====================================================================
+     9. VOICE ENGINE (WebAudio Mic + Smooth Simulated Fallback)
+     ===================================================================== */
+  function setMicUi(active) {
+    state.audio.listening = active;
+    horizonCoreEl.classList.toggle('listening', active);
+    document.getElementById('mic-top-btn').classList.toggle('active', active);
+    omniFormEl.classList.toggle('listening', active);
+    hubBtn.classList.toggle('listening', active);
+    omniInputEl.placeholder = active ? 'Ti ascolto… parla pure' : 'Scrivi o parla con MinOS…';
+    fpsGovernor.wake('voice', performance.now());
+  }
+
+  async function startVoice(simPhrase = null) {
+    setMicUi(true);
+    if (simPhrase) {
+      state.audio.simulated = true;
+      omniInputEl.value = '';
+      let idx = 0;
+      clearTimeout(state.simPhraseTimeout);
+      const step = () => {
+        idx += 1;
+        omniInputEl.value = simPhrase.slice(0, idx);
+        updateHasTextClass();
+        state.omniPulse = Math.min(1, state.omniPulse + 0.25);
+        if (idx < simPhrase.length) state.simPhraseTimeout = setTimeout(step, 30 + Math.random() * 24);
+        else {
+          state.simPhraseTimeout = setTimeout(() => {
+            stopVoice();
+            submitThought(simPhrase);
+          }, 340);
+        }
+      };
+      step();
       return;
     }
-    state.openPopover = state.openPopover === 'lease' ? null : 'lease';
-    renderPopovers();
-  });
 
-  // Middle-click instant Panic Revoke (matching `cosmic-applet-uxp`)
-  dom.leaseBtn.addEventListener('auxclick', (ev) => {
-    if (ev.button === 1) {
-      ev.preventDefault();
-      triggerPanicRevoke();
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('No mic');
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.72;
+      src.connect(analyser);
+      Object.assign(state.audio, {
+        stream,
+        ctx,
+        analyser,
+        freqData: new Uint8Array(analyser.frequencyBinCount),
+        simulated: false,
+      });
+      showWhisper('Microfono attivo — le onde rispondono alla tua voce.');
+    } catch {
+      state.audio.simulated = true;
+      showWhisper('Microfono in ascolto.');
     }
-  });
+  }
 
-  dom.sedimentBtn.addEventListener('click', () => {
-    state.openPopover = state.openPopover === 'sediment' ? null : 'sediment';
-    renderPopovers();
-  });
-
-  dom.uiUndoBtn.addEventListener('click', () => rollbackUi());
-  dom.uiResetBtn.addEventListener('click', () => resetUi('Safe-Mode Factory Reset (Top Bar)'));
-
-  dom.customizeBtn.addEventListener('click', () => {
-    state.studioOpen = !state.studioOpen;
-    renderStudio();
-  });
-
-  dom.hoodLatchBtn.addEventListener('click', async () => {
-    if (pluginCtx.hoodLatch?.toggleSupervisorOverlay) {
-      pluginCtx.hoodLatch.toggleSupervisorOverlay();
-      return;
+  function stopVoice() {
+    setMicUi(false);
+    state.audio.simulated = false;
+    clearTimeout(state.simPhraseTimeout);
+    if (state.audio.stream) {
+      state.audio.stream.getTracks().forEach((t) => t.stop());
+      state.audio.stream = null;
     }
-    const focused = getFocusedBubble();
-    if (focused) {
-      const res = await openCatalogLens(focused.bubble_id, 'terminal', `>_ Shell · ${focused.title}`);
-      await openSplitDetail(focused.bubble_id, res?.lens_id);
+    if (state.audio.ctx) {
+      state.audio.ctx.close().catch(() => {});
+      state.audio.ctx = null;
     }
-  });
+    state.audio.analyser = null;
+  }
 
-  dom.topbarMicBtn.addEventListener('click', () => {
-    if (state.voice.active) stopVoiceCapture();
-    else startVoiceCapture();
-  });
-
-  dom.omniVoiceBtn.addEventListener('pointerdown', (ev) => {
-    ev.preventDefault();
-    startVoiceCapture();
-    const stopOnUp = () => {
-      window.removeEventListener('pointerup', stopOnUp);
-      window.removeEventListener('pointercancel', stopOnUp);
-      stopVoiceCapture();
-    };
-    window.addEventListener('pointerup', stopOnUp);
-    window.addEventListener('pointercancel', stopOnUp);
-  });
-
-  dom.omniModeBtn.addEventListener('click', () => {
-    state.createBubbleMode = !state.createBubbleMode;
-    renderTopBar();
-    dom.omniInput.focus();
-  });
-
-  dom.omniInput.addEventListener('input', () => {
-    const rect = dom.omniInput.getBoundingClientRect();
-    stage.spawnThoughtMotes({
-      sourceX: rect.left + Math.min(rect.width * 0.5, 40 + dom.omniInput.value.length * 6),
-      sourceY: rect.top + rect.height * 0.5,
-      count: 2,
-    });
-  });
-
-  dom.omniForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const val = dom.omniInput.value;
-    dom.omniInput.value = '';
-    await handleOmniSubmit(val);
-  });
-
-  // Close popovers when clicking outside
-  document.addEventListener('pointerdown', (ev) => {
-    if (state.openPopover && !ev.target.closest('.popover-anchor')) {
-      state.openPopover = null;
-      renderPopovers();
+  function updateAudio(dt) {
+    let target = 0;
+    if (state.audio.listening) {
+      if (state.audio.analyser && state.audio.freqData) {
+        state.audio.analyser.getByteFrequencyData(state.audio.freqData);
+        let sum = 0;
+        for (let i = 0; i < state.audio.freqData.length; i++) sum += state.audio.freqData[i];
+        target = Math.min(1, (sum / (state.audio.freqData.length * 145)) * 1.65);
+        for (let b = 0; b < 5; b++) {
+          const s = b * 4;
+          const v = (state.audio.freqData[s] + state.audio.freqData[s + 1] + state.audio.freqData[s + 2]) / (3 * 220);
+          state.audio.bands[b] += (Math.min(1, v) - state.audio.bands[b]) * 0.25;
+        }
+      } else if (state.audio.simulated) {
+        state.audio.phase += dt * 7.2;
+        const env = 0.5 + 0.36 * Math.sin(state.audio.phase * 0.57) + 0.2 * Math.sin(state.audio.phase * 1.9);
+        target = Math.max(0.08, Math.min(0.95, env));
+        for (let b = 0; b < 5; b++) {
+          const bv = Math.max(0.06, 0.45 + 0.45 * Math.sin(state.audio.phase * (1.1 + b * 0.27) + b * 1.3));
+          state.audio.bands[b] += (bv * target - state.audio.bands[b]) * 0.24;
+        }
+      }
+    } else {
+      for (let b = 0; b < 5; b++) state.audio.bands[b] *= 0.88;
     }
-  });
+    state.audio.level = target;
+    state.audio.smoothLevel += (target - state.audio.smoothLevel) * 0.22;
+  }
 
-  // Pointer wake for WebGL2 stage
+  /* =====================================================================
+     10. HELPERS & INTERACTION BINDINGS
+     ===================================================================== */
+  const nowStr = () => {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  const addLog = (role, text) => {
+    state.log.push({ time: nowStr(), role, text });
+    renderHud();
+  };
+
+  function showToast(text, undoFn = null) {
+    const toast = document.getElementById('toast');
+    const undoBtn = document.getElementById('toast-undo');
+    document.getElementById('toast-text').textContent = text;
+    if (undoFn) {
+      undoBtn.hidden = false;
+      undoBtn.onclick = () => {
+        undoFn();
+        toast.classList.remove('show');
+      };
+    } else {
+      undoBtn.hidden = true;
+      undoBtn.onclick = null;
+    }
+    toast.classList.add('show');
+    clearTimeout(state.toastTimeout);
+    state.toastTimeout = setTimeout(() => toast.classList.remove('show'), 8000);
+  }
+
+  function showWhisper(text) {
+    const el = document.getElementById('omni-whisper');
+    el.textContent = text;
+    el.hidden = false;
+    clearTimeout(state.whisperTimeout);
+    state.whisperTimeout = setTimeout(() => {
+      el.hidden = true;
+    }, 4400);
+  }
+
+  function updateHasTextClass() {
+    omniFormEl.classList.toggle('has-text', omniInputEl.value.trim().length > 0);
+  }
+
+  function submitThought(text) {
+    const val = text.trim();
+    if (!val) return;
+    releaseThought(val);
+    omniInputEl.value = '';
+    updateHasTextClass();
+    setTimeout(() => handleNaturalCommand(val), 640);
+  }
+
   window.addEventListener(
     'pointermove',
-    (ev) => {
-      stage.setPointer(ev.clientX, ev.clientY);
+    (e) => {
+      state.mouse.tx = e.clientX / Math.max(1, window.innerWidth);
+      state.mouse.ty = e.clientY / Math.max(1, window.innerHeight);
+      fpsGovernor.wake('pointermove', performance.now());
     },
     { passive: true }
   );
 
-  window.addEventListener('resize', () => {
-    stage.resize();
-    renderSpatialHubAndStage();
+  const closeAllPopovers = () => {
+    roomPopover.classList.remove('open');
+    uxpPopover.classList.remove('open');
+    appearancePopover.classList.remove('open');
+    document.getElementById('stream-popover').classList.remove('open');
+    document.getElementById('sediment-popover').classList.remove('open');
+  };
+
+  document.getElementById('brand-btn').onclick = (e) => {
+    e.stopPropagation();
+    const wasOpen = roomPopover.classList.contains('open');
+    closeAllPopovers();
+    if (!wasOpen) roomPopover.classList.add('open');
+  };
+  document.getElementById('uxp-top-btn').onclick = (e) => {
+    e.stopPropagation();
+    const wasOpen = uxpPopover.classList.contains('open');
+    closeAllPopovers();
+    if (!wasOpen) {
+      renderUxpPopover();
+      uxpPopover.classList.add('open');
+    }
+  };
+  document.getElementById('screen-top-btn').onclick = (e) => {
+    e.stopPropagation();
+    const wasOpen = appearancePopover.classList.contains('open');
+    closeAllPopovers();
+    if (!wasOpen) {
+      renderAppearancePopover();
+      appearancePopover.classList.add('open');
+    }
+  };
+  document.getElementById('sediment-btn').onclick = (e) => {
+    e.stopPropagation();
+    document.getElementById('sediment-popover').classList.toggle('open');
+  };
+  document.getElementById('sediment-popover').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-unarchive]');
+    if (!btn) return;
+    rpc.call('minosd.bubble.unarchive', { bubble_id: btn.dataset.unarchive }).catch(() => {});
+    document.getElementById('sediment-popover').classList.remove('open');
   });
 
-  // Global Protected & Spatial Keyboard Shortcuts
-  let spaceHoldTimer = null;
-  window.addEventListener('keydown', (ev) => {
-    // 1. Protected Safe-Mode Factory Reset: `Ctrl+Alt+R`
-    if (ev.ctrlKey && ev.altKey && (ev.code === 'KeyR' || ev.key.toLowerCase() === 'r')) {
-      ev.preventDefault();
-      resetUi('Safe-Mode Factory Reset (Ctrl+Alt+R)');
+  document.addEventListener('click', (e) => {
+    if (!roomPopover.contains(e.target) && !document.getElementById('brand-btn').contains(e.target)) {
+      roomPopover.classList.remove('open');
+    }
+    if (!uxpPopover.contains(e.target) && !document.getElementById('uxp-top-btn').contains(e.target)) {
+      uxpPopover.classList.remove('open');
+    }
+    if (!appearancePopover.contains(e.target) && !document.getElementById('screen-top-btn').contains(e.target)) {
+      appearancePopover.classList.remove('open');
+    }
+    const streamPop = document.getElementById('stream-popover');
+    if (!streamPop.contains(e.target) && !document.getElementById('live-pill').contains(e.target)) {
+      streamPop.classList.remove('open');
+    }
+  });
+
+  genTabs.addEventListener('click', (e) => {
+    const b = getBubble(state.detailBubbleId);
+    if (!b) return;
+    const close = e.target.closest('[data-close]');
+    if (close) {
+      e.stopPropagation();
+      closeTab(b, close.dataset.close);
+      return;
+    }
+    const lens = e.target.closest('.lens');
+    if (!lens || lens.dataset.tab === state.detailViewId) return;
+    state.detailViewId = lens.dataset.tab;
+    state.boardEnter = true;
+    state.bridgePulse = 1;
+    renderGenerativePanel();
+  });
+
+  const boardDrag = { el: null, sx: 0, sy: 0, ox: 0, oy: 0, moved: false, justDragged: false };
+  genBody.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const card = e.target.closest('.board-card');
+    if (!card || card.classList.contains('card-interactive') || e.target.closest('button, input, select, textarea, a, iframe')) {
+      return;
+    }
+    Object.assign(boardDrag, {
+      el: card,
+      sx: e.clientX,
+      sy: e.clientY,
+      ox: parseFloat(card.style.left) || 0,
+      oy: parseFloat(card.style.top) || 0,
+      moved: false,
+    });
+    card.setPointerCapture(e.pointerId);
+  });
+  genBody.addEventListener('pointermove', (e) => {
+    const d = boardDrag;
+    if (!d.el) return;
+    const dx = e.clientX - d.sx;
+    const dy = e.clientY - d.sy;
+    if (!d.moved && Math.hypot(dx, dy) < 5) return;
+    if (!d.moved) {
+      d.moved = true;
+      d.el.classList.remove('enter');
+      d.el.classList.add('dragging');
+    }
+    const canvas = d.el.parentElement;
+    const maxX = canvas.clientWidth - d.el.offsetWidth;
+    d.el.style.left = `${Math.max(-12, Math.min(maxX + 12, d.ox + dx))}px`;
+    d.el.style.top = `${Math.max(0, d.oy + dy)}px`;
+  });
+  const endBoardDrag = () => {
+    const d = boardDrag;
+    if (!d.el) return;
+    if (d.moved) {
+      const b = getBubble(state.detailBubbleId);
+      const canvas = d.el.parentElement;
+      d.el.classList.remove('dragging');
+      if (b) {
+        const cards = [...canvas.querySelectorAll('.board-card')];
+        const key = (el) => {
+          const cy = (parseFloat(el.style.top) || 0) + el.offsetHeight / 2;
+          const cx = (parseFloat(el.style.left) || 0) + el.offsetWidth / 2;
+          return Math.round(cy / 60) * 100000 + cx;
+        };
+        cards.sort((a, c) => key(a) - key(c));
+        if (!b.boardOrder) b.boardOrder = {};
+        b.boardOrder[state.detailViewId] = cards.map((el) => el.dataset.card);
+        layoutBoard(b, state.detailViewId);
+      }
+      d.justDragged = true;
+      setTimeout(() => {
+        d.justDragged = false;
+      }, 0);
+    }
+    d.el = null;
+  };
+  genBody.addEventListener('pointerup', endBoardDrag);
+  genBody.addEventListener('pointercancel', endBoardDrag);
+
+  genBody.addEventListener('click', (e) => {
+    if (boardDrag.justDragged) return;
+    const b = getBubble(state.detailBubbleId);
+    if (!b) return;
+
+    const apBtn = e.target.closest('[data-approve]');
+    if (apBtn) {
+      rpc
+        .call('minosd.approval.resolve', {
+          approval_id: apBtn.dataset.approve,
+          confirm_token: apBtn.dataset.token,
+          decision: apBtn.dataset.decision,
+        })
+        .then(() => showToast('Decisione registrata'))
+        .catch((err) => showToast(err.message));
       return;
     }
 
-    // 2. Fallback `Ctrl+Backquote` when `hood-latch` module is not mounted on isolated branch
-    if (ev.ctrlKey && !ev.shiftKey && ev.code === 'Backquote' && !pluginCtx.hoodLatch) {
-      ev.preventDefault();
-      const focused = getFocusedBubble();
-      if (focused) {
-        Promise.all([
-          openCatalogLens(focused.bubble_id, 'terminal', `>_ Shell · ${focused.title}`),
-          openCatalogLens(focused.bubble_id, 'trace', `◈ Trace · ${focused.title}`),
-        ]).then(([termRes]) => openSplitDetail(focused.bubble_id, termRes?.lens_id));
+    const open = e.target.closest('[data-open]');
+    if (open) {
+      openTab(b, open.dataset.open);
+      renderGenerativePanel();
+      showWhisper(`Nuova vista: ${tabLabel(b, state.detailViewId)}.`);
+      return;
+    }
+    const go = e.target.closest('[data-goto]');
+    if (go) {
+      state.detailViewId = go.dataset.goto;
+      state.boardEnter = true;
+      renderGenerativePanel();
+      return;
+    }
+    const tog = e.target.closest('[data-toggle]');
+    if (tog) {
+      const todos = b.todos || [];
+      const t = todos.find((x) => x.id === tog.dataset.toggle);
+      if (t) {
+        t.done = !t.done;
+        b.progress = Math.max(0.08, todos.filter((x) => x.done).length / Math.max(1, todos.length));
+        state.bridgePulse = 0.7;
+        if (t.daemonTaskId) {
+          rpc.call('minosd.task.toggle', { task_id: t.daemonTaskId }).catch(() => {});
+        }
+        renderGenerativePanel();
+        rebuildBubbleNodes();
       }
       return;
     }
+    const pdfKey = e.target.closest('[data-pdf]');
+    if (pdfKey) {
+      state.pdfOpts[pdfKey.dataset.pdf] = !state.pdfOpts[pdfKey.dataset.pdf];
+      state.bridgePulse = 0.8;
+      renderGenerativePanel();
+      return;
+    }
+    const act = e.target.closest('[data-action]');
+    if (act) {
+      const a = act.dataset.action;
+      if (a === 'send-draft' && b.emails) {
+        const sel = b.emails.find((m) => m.id === state.selectedMailId) || b.emails[0];
+        sel.unread = false;
+        b.progress = Math.min(1, b.progress + 0.14);
+        addLog('user', `Risposta inviata a ${sel.sender} (${b.title}).`);
+        showToast(`Risposta inviata a ${sel.sender}`);
+        renderGenerativePanel();
+      } else if (a === 'attach-chart' && b.chart) {
+        showToast('Grafico allegato alla risposta');
+        addLog('system', `Grafico “${b.chart.title}” allegato a ${b.title}.`);
+      } else if (a === 'pdf-save' && b.pdf) {
+        showToast(`Salvato ${b.pdf.filename.replace('.pdf', '_modificato.pdf')}`);
+        addLog('system', `PDF modificato e pronto in ${b.title}.`);
+      }
+      return;
+    }
+    const mail = e.target.closest('[data-mail]');
+    if (mail) {
+      state.selectedMailId = mail.dataset.mail;
+      renderGenerativePanel();
+    }
+  });
 
-    // 3. `Alt+1..9` Keybind Lens Navigation
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && /^Digit[1-9]$/.test(ev.code)) {
-      const idx = parseInt(ev.code.slice(5), 10) - 1;
-      const focused = getFocusedBubble();
-      const lenses = focused ? getBubbleLenses(focused) : [];
-      if (focused && lenses[idx]) {
-        ev.preventDefault();
-        if (state.viewMode !== 'detail') {
-          openSplitDetail(focused.bubble_id, lenses[idx].lens_id);
-        } else {
-          selectBubbleLens(focused, lenses[idx].lens_id);
+  let boardResizeT = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(boardResizeT);
+    boardResizeT = setTimeout(() => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    }, 140);
+  });
+
+  document.getElementById('crumb-back').onclick = exitDetailMode;
+
+  function focusFromPointer(e) {
+    const hb = state.layout.bubbles.find((x) => x.isHero);
+    if (!hb) return null;
+    let a = Math.atan2(e.clientY - hb.y, e.clientX - hb.x) + Math.PI / 2;
+    if (a < 0) a += Math.PI * 2;
+    let pct = (a / (Math.PI * 2)) * 100;
+    pct = pct > 90 ? 0 : Math.min(80, pct);
+    return Math.round(pct / 5) * 5;
+  }
+  function applyRingFocus(e) {
+    const b = getBubble(state.detailBubbleId);
+    const v = focusFromPointer(e);
+    if (!b || v === null || v === b.focus) return;
+    b.focus = v;
+    fpsGovernor.wake('focusRing', performance.now());
+  }
+  focusRingHitEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || state.detailTargetMix < 0.5) return;
+    focusRing.dragging = true;
+    focusRingHitEl.classList.add('dragging');
+    focusRingHitEl.setPointerCapture(e.pointerId);
+    applyRingFocus(e);
+  });
+  focusRingHitEl.addEventListener('pointermove', (e) => {
+    if (focusRing.dragging) applyRingFocus(e);
+  });
+  const endRingDrag = () => {
+    if (!focusRing.dragging) return;
+    focusRing.dragging = false;
+    focusRingHitEl.classList.remove('dragging');
+    const hero = getBubble(state.detailBubbleId);
+    if (hero) {
+      const others = currentRoom().bubbles.filter((x) => x.id !== hero.id && !x.popped && !x.isEmpty);
+      const othersTotal = others.reduce((s, x) => s + x.focus, 0);
+      const budget = Math.max(0, 100 - hero.focus);
+      if (othersTotal > budget && othersTotal > 0) {
+        others.forEach((x) => {
+          x.focus = Math.round(((x.focus * budget) / othersTotal) / 5) * 5;
+        });
+      }
+      rpc.call('minosd.bubble.focus', { bubble_id: hero.daemonId || hero.id, focus_pct: hero.focus }).catch(() => {});
+    }
+    rebuildBubbleNodes();
+    renderHud();
+  };
+  focusRingHitEl.addEventListener('pointerup', endRingDrag);
+  focusRingHitEl.addEventListener('pointercancel', endRingDrag);
+  focusRingHitEl.addEventListener('mouseenter', () => { focusRing.hover = true; });
+  focusRingHitEl.addEventListener('mouseleave', () => { focusRing.hover = false; });
+  document.getElementById('live-pill').onclick = (e) => {
+    e.stopPropagation();
+    document.getElementById('stream-popover').classList.toggle('open');
+  };
+  document.getElementById('restore-all-btn').onclick = () => {
+    currentRoom().bubbles.forEach((b) => {
+      if (b.popped) {
+        b.popped = false;
+        b.focus = b.prevFocus || 20;
+      }
+    });
+    rebuildBubbleNodes();
+    renderHud();
+    showToast('Tutte le bolle ripristinate');
+  };
+
+  const toggleMic = () => (state.audio.listening ? stopVoice() : startVoice());
+  hubBtn.onclick = toggleMic;
+  horizonCoreEl.onclick = () => {
+    toggleMic();
+    omniInputEl.focus();
+  };
+  document.getElementById('mic-top-btn').onclick = toggleMic;
+
+  omniInputEl.addEventListener('input', () => {
+    updateHasTextClass();
+    state.omniPulse = Math.min(1, state.omniPulse + 0.3);
+    fpsGovernor.wake('typing', performance.now());
+  });
+  omniInputEl.addEventListener('focus', () => { state.omniFocused = true; });
+  omniInputEl.addEventListener('blur', () => { state.omniFocused = false; });
+  omniFormEl.addEventListener('mouseenter', () => { state.omniHovered = true; });
+  omniFormEl.addEventListener('mouseleave', () => { state.omniHovered = false; });
+  omniFormEl.onsubmit = (e) => {
+    e.preventDefault();
+    if (state.audio.listening) stopVoice();
+    submitThought(omniInputEl.value);
+  };
+
+  document.querySelectorAll('.hint-chip').forEach((chip) => {
+    chip.onclick = () => {
+      if (state.audio.listening) stopVoice();
+      startVoice(chip.dataset.phrase);
+    };
+  });
+
+  document.getElementById('insp-btn').onclick = () => {
+    const room = currentRoom();
+    room.inspiration.launched = true;
+    const t = getBubble(room.inspiration.targetId);
+    if (t) {
+      t.popped = false;
+      t.status = 'background';
+      t.statusLabel = 'In background';
+      t.focus = Math.max(t.focus, 15);
+      rebuildBubbleNodes();
+    }
+    renderHud();
+    showToast('Avviato in background');
+  };
+
+  let spaceHeld = false;
+  window.addEventListener('keydown', (e) => {
+    // Protected Safe-Mode Factory Reset: Ctrl+Alt+R
+    if (e.ctrlKey && e.altKey && (e.code === 'KeyR' || e.key.toLowerCase() === 'r')) {
+      e.preventDefault();
+      resetOriginalOrganicUi();
+      return;
+    }
+
+    // Alt+1..9 lens quick switch
+    if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
+      const b = getBubble(state.detailBubbleId);
+      if (b && b.openTabs) {
+        const target = b.openTabs[Number(e.code.slice(5)) - 1];
+        if (target) {
+          e.preventDefault();
+          state.detailViewId = target;
+          state.boardEnter = true;
+          renderGenerativePanel();
         }
       }
       return;
     }
 
-    // 4. `Escape`: close popover -> close Studio -> exit Split Detail
-    if (ev.key === 'Escape') {
-      if (state.voice.active) {
-        stopVoiceCapture();
-        return;
-      }
-      if (state.openPopover) {
-        state.openPopover = null;
-        renderPopovers();
-        return;
-      }
-      if (state.studioOpen) {
-        state.studioOpen = false;
-        renderStudio();
-        return;
-      }
-      if (state.viewMode === 'detail') {
-        closeSplitDetail();
-      }
+    const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+    if ((e.metaKey || e.ctrlKey) && e.code === 'Space') {
+      e.preventDefault();
+      omniInputEl.focus();
       return;
     }
-
-    // 5. `Space` Hold Push-to-Talk (only when not typing in an interactive field)
-    const tag = document.activeElement?.tagName;
-    const isEditable =
-      tag === 'INPUT' ||
-      tag === 'TEXTAREA' ||
-      tag === 'SELECT' ||
-      document.activeElement?.isContentEditable ||
-      document.activeElement?.closest?.('.xterm');
-    if (ev.code === 'Space' && !ev.repeat && !isEditable && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-      if (!spaceHoldTimer && !state.voice.active) {
-        spaceHoldTimer = setTimeout(() => {
-          spaceHoldTimer = null;
-          startVoiceCapture();
-        }, 210);
-      }
+    if (e.key === 'Escape') {
+      if (state.detailTargetMix > 0) exitDetailMode();
+      if (state.audio.listening) stopVoice();
+      closeAllPopovers();
+      return;
+    }
+    const emptyInput = document.activeElement === omniInputEl && !omniInputEl.value;
+    if ((!inInput || emptyInput) && e.code === 'Space' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      spaceHeld = true;
+      startVoice();
+      return;
+    }
+    if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && /\p{L}/u.test(e.key)) {
+      omniInputEl.focus();
+      return;
+    }
+    if (!inInput && /^[1-5]$/.test(e.key)) {
+      const b = currentRoom().bubbles.find((x) => x.slot === Number(e.key) - 1);
+      if (b && !b.isEmpty && !b.popped) enterDetailMode(b.id);
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space' && spaceHeld) {
+      spaceHeld = false;
+      if (state.audio.listening && !state.audio.simulated) stopVoice();
     }
   });
 
-  window.addEventListener('keyup', (ev) => {
-    if (ev.code === 'Space') {
-      if (spaceHoldTimer) {
-        clearTimeout(spaceHoldTimer);
-        spaceHoldTimer = null;
-      }
-      if (state.voice.active) {
-        stopVoiceCapture();
-      }
-    }
-  });
-
-  // Live Clock & 8s Hold-to-Pop Undo Countdown Ticker
-  const updateClock = () => {
-    const d = new Date();
-    dom.clock.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  };
-  updateClock();
-  setInterval(updateClock, 15000);
-
+  document.getElementById('clock').textContent = nowStr();
   setInterval(() => {
-    const hasActivePops = (state.snapshot?.pop_snapshots || []).length > 0;
-    const hasSysToasts = state.systemToasts.length > 0;
-    if (hasActivePops || hasSysToasts) {
-      if (state.mode === 'offline') {
-        state.snapshot = rpc.simulator.getSnapshot();
+    document.getElementById('clock').textContent = nowStr();
+  }, 15000);
+
+  /* =====================================================================
+     11. MAIN RENDER LOOP
+     ===================================================================== */
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!fpsGovernor.shouldRenderFrame(now)) return;
+
+    const dt = Math.min(0.05, (now - state.lastFrameTime) / 1000);
+    state.lastFrameTime = now;
+    const t = (now - state.startTime) / 1000;
+
+    state.mouse.x += (state.mouse.tx - state.mouse.x) * 0.08;
+    state.mouse.y += (state.mouse.ty - state.mouse.y) * 0.08;
+    state.omniPulse *= 0.9;
+    const targetE = Math.min(
+      1.2,
+      (state.omniHovered ? 0.3 : 0) + (state.omniFocused ? 0.22 : 0) + (state.audio.listening ? 0.8 : 0) + state.omniPulse
+    );
+    state.omniEnergy += (targetE - state.omniEnergy) * 0.12;
+
+    updateAudio(dt);
+    computeLayout(t);
+
+    if (gl && !useFallback2D && glProgram) {
+      const dprX = glCanvas.width / Math.max(1, state.layout.w);
+      const dprY = glCanvas.height / Math.max(1, state.layout.h);
+      const H = glCanvas.height;
+
+      gl.useProgram(glProgram);
+      gl.uniform2f(glUniforms.u_res, glCanvas.width, glCanvas.height);
+      gl.uniform1f(glUniforms.u_dpr, dprX);
+      gl.uniform1f(glUniforms.u_time, t);
+      gl.uniform2f(glUniforms.u_mouse, state.mouse.x, state.mouse.y);
+      gl.uniform1f(glUniforms.u_audio, state.audio.smoothLevel);
+      gl.uniform1f(glUniforms.u_detail, state.detailMix);
+
+      const heroBubble = getBubble(state.detailBubbleId);
+      const dc = heroBubble ? heroBubble.color : [0.16, 0.96, 0.72];
+      gl.uniform3f(glUniforms.u_detailCol, dc[0], dc[1], dc[2]);
+      gl.uniform2f(glUniforms.u_heroPos, state.layout.heroAnchor.x * dprX, H - state.layout.heroAnchor.y * dprY);
+      gl.uniform1f(glUniforms.u_heroR, state.layout.heroAnchor.r * dprX);
+      gl.uniform1f(glUniforms.u_panelX, state.layout.panelLeftX * dprX);
+
+      const hub = state.layout.hub;
+      gl.uniform3f(glUniforms.u_hub, hub.x * dprX, H - hub.y * dprY, hub.r * dprX);
+
+      const ring = state.popShockwaves[0];
+      if (ring) gl.uniform4f(glUniforms.u_ring, ring.x * dprX, H - ring.y * dprY, ring.r * dprX, ring.alpha);
+      else gl.uniform4f(glUniforms.u_ring, 0, 0, 0, 0);
+
+      gl.uniform4f(glUniforms.u_omniRect, 0, 0, 0, 0);
+      gl.uniform1f(glUniforms.u_omniEnergy, state.omniEnergy);
+      gl.uniform1i(glUniforms.u_preset, state.shaderPresetIdx);
+      gl.uniform1f(glUniforms.u_isLight, state.isLightTheme);
+      gl.uniform3f(glUniforms.u_bgCustom, state.bgCustomVec[0], state.bgCustomVec[1], state.bgCustomVec[2]);
+
+      for (let i = 0; i < 5; i++) {
+        const b = state.layout.bubbles[i];
+        if (!b) continue;
+        gl.uniform4f(glUniforms.bubbles[i], b.x * dprX, H - b.y * dprY, b.r * dprX, b.active);
+        gl.uniform3f(glUniforms.colors[i], b.color[0], b.color[1], b.color[2]);
+        gl.uniform1f(glUniforms.focus[i], b.focus);
+        gl.uniform1f(glUniforms.hover[i], b.hovered);
+        gl.uniform1f(glUniforms.bands[i], state.audio.bands[i] || 0);
       }
-      renderToastStack();
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      renderFx(t);
+    } else {
+      renderFallback2D();
     }
-  }, 200);
 
-  // Subscribe to RPC store updates & start render loop
+    updatePopHold(now);
+    renderBoardThreads(now);
+    renderFocusRing();
+    renderThoughts(now);
+    syncDomPositions();
+  }
+
+  rebuildBubbleNodes();
+  renderHud();
+  computeLayout(0);
+  syncDomPositions();
+  requestAnimationFrame(frame);
+
   rpc.subscribe((snapshot, mode) => {
-    state.snapshot = snapshot;
-    state.mode = mode;
-    renderAll();
+    state.transportMode = mode;
+    syncFromDaemonSnapshot(snapshot);
   });
-
-  stage.start();
   await rpc.connect();
 }
 
