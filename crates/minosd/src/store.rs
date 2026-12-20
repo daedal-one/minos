@@ -8,9 +8,9 @@ use crate::protocol::{
     BubbleMessage, BubbleResidency, BubbleStatus, CatalogLensKind, DaemonEvent,
     DaemonStateSnapshot, ERR_APPROVAL_TOKEN_INVALID, ERR_CROSS_BUBBLE_FORBIDDEN, ERR_NOT_FOUND,
     ERR_POP_EXPIRED, ERR_PRIVILEGED_UI_ONLY, FocusGovernorState, INVALID_PARAMS, LensId,
-    LensInstance, LensSpec, McpAppResource, MessageRole, POP_UNDO_WINDOW_MS, PROTOCOL_VERSION,
-    PeerRole, PopSnapshotSummary, PtySize, RpcError, Room, RoomId, SedimentReason,
-    TaskItem, TaskPriority, TaskStatus,
+    LensInstance, LensSpec, McpAppResource, MessageRole, NativeAppDescriptor, NativeAppSession,
+    NativeStageSlot, POP_UNDO_WINDOW_MS, PROTOCOL_VERSION, PeerRole, PopSnapshotSummary, PtySize,
+    RpcError, Room, RoomId, SedimentReason, TaskItem, TaskPriority, TaskStatus, UsbVolumeSummary,
 };
 use crate::pty::{PtyHistorySlice, PtyManager, PtySession, PtySpawnSpec};
 use crate::ui_guardrails::{
@@ -19,9 +19,9 @@ use crate::ui_guardrails::{
 };
 use base64::Engine;
 use minos_harness::{
-    FocusGovernor, HarnessKind, HarnessRegistry, HarnessRequest, HarnessTurnResult,
-    HarnessUiDirective, ModelTier, TraceEvent, TraceEventKind, TraceEventPatch, TraceStore,
-    mint_bubble_lease, synthesize_mcp_config, unix_now_ms,
+    AutoEffortRouter, FocusGovernor, HarnessKind, HarnessRegistry, HarnessRequest,
+    HarnessTurnResult, HarnessUiDirective, ModelTier, TraceEvent, TraceEventKind, TraceEventPatch,
+    TraceStore, mint_bubble_lease, synthesize_mcp_config, unix_now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +46,8 @@ struct PersistedState {
     pub bubbles: Vec<Bubble>,
     pub tasks: Vec<TaskItem>,
     pub lenses: Vec<LensInstance>,
+    #[serde(default)]
+    pub native_apps: Vec<NativeAppSession>,
     pub mcp_resources: HashMap<String, McpAppResource>,
     /// Persisted approval gates NEVER carry `confirm_token` (`confirm_token` is `None`).
     pub approvals: Vec<ApprovalGate>,
@@ -323,6 +325,14 @@ impl MinosStateStore {
             .cloned()
             .collect();
 
+        let native_apps: Vec<NativeAppSession> = guard
+            .state
+            .native_apps
+            .iter()
+            .filter(|a| room_filter.is_none_or(|rid| a.room_id == rid))
+            .cloned()
+            .collect();
+
         let approvals: Vec<ApprovalGate> = guard
             .state
             .approvals
@@ -357,6 +367,7 @@ impl MinosStateStore {
             pop_undo_buffer,
             tasks,
             lenses,
+            native_apps,
             approvals,
             ptys: self.pty_manager.list_summaries(),
             focus_governor: FocusGovernorState {
@@ -2186,8 +2197,21 @@ impl MinosStateStore {
                 rebalance_room_focus(&mut guard.state, &room_id, bubble_id, 25);
             }
 
+            let is_foreground =
+                guard.state.focused_bubble_id.as_deref() == Some(bubble_id);
+            let bound_apps: Vec<NativeAppSession> = guard
+                .state
+                .native_apps
+                .iter()
+                .filter(|a| a.bubble_id == bubble_id)
+                .cloned()
+                .collect();
+            let auto_tier =
+                AutoEffortRouter::select_tier(&prompt, is_foreground, !bound_apps.is_empty());
+
             let b = &mut guard.state.bubbles[b_idx];
             b.status = BubbleStatus::Running;
+            b.model_tier = auto_tier;
             b.last_active_at_ms = now;
             b.messages.push(BubbleMessage {
                 message_id: mint_prefixed_id("msg"),
@@ -2198,10 +2222,21 @@ impl MinosStateStore {
                 attached_lens_id: None,
             });
 
-            let effective_prompt = if let Some(ref ctx) = b.ui_model_context {
-                format!("{prompt}\n\n[MCP App Context: {ctx}]")
-            } else {
+            let mut context_blocks = Vec::new();
+            if let Some(ref ctx) = b.ui_model_context {
+                context_blocks.push(format!("[MCP App Context: {ctx}]"));
+            }
+            for app in &bound_apps {
+                let target_str = app.target.as_deref().unwrap_or(&app.workspace_dir);
+                context_blocks.push(format!(
+                    "[Bound Native App: {} ({}) target={} mcp={} cwd={}]",
+                    app.app_name, app.app_id, target_str, app.supports_mcp, app.workspace_dir
+                ));
+            }
+            let effective_prompt = if context_blocks.is_empty() {
                 prompt.clone()
+            } else {
+                format!("{prompt}\n\n{}", context_blocks.join("\n"))
             };
 
             let bdir = bubble_base_dir(&self.data_dir, &b.room_id, &b.bubble_id);
@@ -2453,6 +2488,406 @@ impl MinosStateStore {
             revision,
             json!({ "revision": revision }),
         );
+    }
+
+    // ========================================================================
+    // Native Wayland Application Docking & Removable USB / Filesystem Bridge
+    // ========================================================================
+
+    pub fn list_native_apps(&self) -> Vec<NativeAppDescriptor> {
+        vec![
+            NativeAppDescriptor {
+                app_id: "wordcraft".to_string(),
+                name: "WordCraft".to_string(),
+                summary: "Documenti e scrittura assistita (ArtCraft)".to_string(),
+                category: "craft".to_string(),
+                exec_program: "wordcraft".to_string(),
+                supports_mcp: true,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "pdfcraft".to_string(),
+                name: "PdfCraft".to_string(),
+                summary: "Lettura, firma e annotazione PDF (ArtCraft)".to_string(),
+                category: "craft".to_string(),
+                exec_program: "pdfcraft".to_string(),
+                supports_mcp: true,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "photocraft".to_string(),
+                name: "PhotoCraft".to_string(),
+                summary: "Fotoritocco ed esportazione immagini (ArtCraft)".to_string(),
+                category: "craft".to_string(),
+                exec_program: "photocraft".to_string(),
+                supports_mcp: true,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "vectorcraft".to_string(),
+                name: "VectorCraft".to_string(),
+                summary: "Grafica vettoriale e diagrammi SVG (ArtCraft)".to_string(),
+                category: "craft".to_string(),
+                exec_program: "vectorcraft".to_string(),
+                supports_mcp: true,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "cosmic-files".to_string(),
+                name: "File (COSMIC Files)".to_string(),
+                summary: "Gestore file nativo e unità USB".to_string(),
+                category: "files".to_string(),
+                exec_program: "cosmic-files".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "chromium".to_string(),
+                name: "Browser Web".to_string(),
+                summary: "Browser Wayland nativo per siti web e video".to_string(),
+                category: "browser".to_string(),
+                exec_program: "chromium".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "mpv".to_string(),
+                name: "Player Video (mpv)".to_string(),
+                summary: "Riproduzione video hardware con Picture-in-Picture".to_string(),
+                category: "media".to_string(),
+                exec_program: "mpv".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::CornerPip,
+            },
+        ]
+    }
+
+    pub fn launch_native_app(
+        &self,
+        role: &PeerRole,
+        bubble_id: Option<&str>,
+        app_id: &str,
+        target: Option<String>,
+        slot: Option<NativeStageSlot>,
+        spawn_os_process: bool,
+    ) -> Result<NativeAppSession, RpcError> {
+        let catalog = self.list_native_apps();
+        let desc = catalog
+            .iter()
+            .find(|a| a.app_id == app_id)
+            .cloned()
+            .unwrap_or(NativeAppDescriptor {
+                app_id: app_id.to_string(),
+                name: app_id.to_string(),
+                summary: "Applicazione desktop Wayland".to_string(),
+                category: "system".to_string(),
+                exec_program: app_id.to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            });
+
+        let mut guard = self.inner.lock().expect("store mutex poisoned");
+        let resolved_bubble_id = if let Some(bid) = bubble_id {
+            drop(guard);
+            self.check_bubble_scope(role, bid)?;
+            guard = self.inner.lock().expect("store mutex poisoned");
+            bid.to_string()
+        } else if let Some(ref focused) = guard.state.focused_bubble_id {
+            focused.clone()
+        } else {
+            let active_room = guard.state.active_room_id.clone();
+            guard
+                .state
+                .bubbles
+                .iter()
+                .find(|b| b.room_id == active_room && !b.archived)
+                .map(|b| b.bubble_id.clone())
+                .ok_or_else(|| RpcError::new(ERR_NOT_FOUND, "no active activity found"))?
+        };
+
+        let Some(bubble) = guard
+            .state
+            .bubbles
+            .iter()
+            .find(|b| b.bubble_id == resolved_bubble_id)
+            .cloned()
+        else {
+            return Err(RpcError::new(
+                ERR_NOT_FOUND,
+                format!("activity '{resolved_bubble_id}' not found"),
+            ));
+        };
+
+        let stage_slot = slot.unwrap_or(desc.default_slot);
+        let mut exec_args = Vec::new();
+        if let Some(ref t) = target
+            && !t.trim().is_empty()
+        {
+            if desc.app_id == "chromium" && (t.starts_with("http://") || t.starts_with("https://")) {
+                exec_args.push(format!("--app={t}"));
+            } else {
+                exec_args.push(t.clone());
+            }
+        }
+
+        let wayland_active = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let (pid, spawn_mode) = if spawn_os_process && wayland_active {
+            match std::process::Command::new(&desc.exec_program)
+                .args(&exec_args)
+                .current_dir(&bubble.workspace_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => (Some(child.id()), "wayland_spawned".to_string()),
+                Err(_) => (None, "wayland_staged".to_string()),
+            }
+        } else {
+            (None, "wayland_staged".to_string())
+        };
+
+        let session = NativeAppSession {
+            session_id: mint_prefixed_id("app"),
+            bubble_id: bubble.bubble_id.clone(),
+            room_id: bubble.room_id.clone(),
+            app_id: desc.app_id,
+            app_name: desc.name,
+            exec_program: desc.exec_program,
+            exec_args,
+            target,
+            stage_slot,
+            pid,
+            spawn_mode,
+            supports_mcp: desc.supports_mcp,
+            workspace_dir: bubble.workspace_dir.clone(),
+            started_at_ms: unix_now_ms(),
+        };
+
+        // Replace existing session of the same app_id on the same activity so windows don't pile up
+        guard
+            .state
+            .native_apps
+            .retain(|a| !(a.bubble_id == session.bubble_id && a.app_id == session.app_id));
+        guard.state.native_apps.push(session.clone());
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+
+        self.emit("app", "app.launched", rev, json!({ "app": session }));
+        self.emit_state_updated(rev);
+        Ok(session)
+    }
+
+    pub fn set_native_app_slot(
+        &self,
+        session_id: &str,
+        stage_slot: NativeStageSlot,
+    ) -> Result<NativeAppSession, RpcError> {
+        let mut guard = self.inner.lock().expect("store mutex poisoned");
+        let Some(sess) = guard
+            .state
+            .native_apps
+            .iter_mut()
+            .find(|a| a.session_id == session_id)
+        else {
+            return Err(RpcError::new(
+                ERR_NOT_FOUND,
+                format!("native app session '{session_id}' not found"),
+            ));
+        };
+        sess.stage_slot = stage_slot;
+        let updated = sess.clone();
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+
+        self.emit("app", "app.slot_changed", rev, json!({ "app": updated }));
+        self.emit_state_updated(rev);
+        Ok(updated)
+    }
+
+    pub fn close_native_app(&self, session_id: &str) -> Result<bool, RpcError> {
+        let mut guard = self.inner.lock().expect("store mutex poisoned");
+        let Some(idx) = guard
+            .state
+            .native_apps
+            .iter()
+            .position(|a| a.session_id == session_id)
+        else {
+            return Ok(false);
+        };
+        let removed = guard.state.native_apps.remove(idx);
+        #[cfg(unix)]
+        if let Some(pid) = removed.pid {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+
+        self.emit(
+            "app",
+            "app.closed",
+            rev,
+            json!({ "session_id": session_id }),
+        );
+        self.emit_state_updated(rev);
+        Ok(true)
+    }
+
+    /// Discover real removable volumes (`/proc/mounts` `/run/media/*`, `/media/*`, plus any hotplug
+    /// directory mounted under `<data_dir>/removable-media/*`).
+    pub fn list_usb_volumes(&self) -> Vec<UsbVolumeSummary> {
+        let mut out = Vec::new();
+
+        // 1. Check `<data_dir>/removable-media/*` (real directories on disk used by hotplug tests & staging)
+        let local_media_root = self.data_dir.join("removable-media");
+        if let Ok(rd) = fs::read_dir(&local_media_root) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let label = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("USB")
+                    .to_string();
+                let slug: String = label
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .collect();
+                let (total_bytes, free_bytes) = statvfs_bytes(&path).unwrap_or((32_000_000_000, 24_800_000_000));
+                let file_names = list_dir_filenames(&path);
+                out.push(UsbVolumeSummary {
+                    volume_id: format!("usb-{}", slug.trim_matches('-')),
+                    label,
+                    device: "removable".to_string(),
+                    mount_point: path.display().to_string(),
+                    fs_type: "exfat".to_string(),
+                    total_bytes,
+                    free_bytes,
+                    file_names,
+                });
+            }
+        }
+
+        // 2. Check Linux `/proc/mounts` for `/run/media/*` and `/media/*`
+        if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+            for line in mounts.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 3 {
+                    continue;
+                }
+                let dev = parts[0].replace("\\040", " ");
+                let mp = parts[1].replace("\\040", " ");
+                if !(mp.starts_with("/run/media/") || mp.starts_with("/media/")) {
+                    continue;
+                }
+                let path = PathBuf::from(&mp);
+                let label = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("USB")
+                    .to_string();
+                let slug: String = label
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .collect();
+                let (total_bytes, free_bytes) = statvfs_bytes(&path).unwrap_or((0, 0));
+                let file_names = list_dir_filenames(&path);
+                out.push(UsbVolumeSummary {
+                    volume_id: format!("usb-{}", slug.trim_matches('-')),
+                    label,
+                    device: dev,
+                    mount_point: mp,
+                    fs_type: parts[2].to_string(),
+                    total_bytes,
+                    free_bytes,
+                    file_names,
+                });
+            }
+        }
+
+        out
+    }
+
+    /// Perform a real POSIX atomic file copy (`temp + sync_all() + rename`) onto a mounted USB volume.
+    pub fn copy_file_to_usb(
+        &self,
+        source_path: &Path,
+        volume_id: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        if !source_path.is_file() {
+            return Err(RpcError::new(
+                ERR_NOT_FOUND,
+                format!("source file '{}' does not exist", source_path.display()),
+            ));
+        }
+        let volumes = self.list_usb_volumes();
+        let vol = if let Some(vid) = volume_id {
+            volumes.into_iter().find(|v| v.volume_id == vid)
+        } else {
+            volumes.into_iter().next()
+        }
+        .ok_or_else(|| RpcError::new(ERR_NOT_FOUND, "no mounted USB volume found"))?;
+
+        let file_name = source_path
+            .file_name()
+            .ok_or_else(|| RpcError::new(INVALID_PARAMS, "source path has no filename"))?;
+        let mount_dir = PathBuf::from(&vol.mount_point);
+        let dst_path = mount_dir.join(file_name);
+        let tmp_path = mount_dir.join(format!(".minos-{}.part", file_name.to_string_lossy()));
+
+        let mut src = fs::File::open(source_path).map_err(io_to_rpc)?;
+        let mut dst = fs::File::create(&tmp_path).map_err(io_to_rpc)?;
+        let copied_bytes = std::io::copy(&mut src, &mut dst).map_err(io_to_rpc)?;
+        dst.sync_all().map_err(io_to_rpc)?;
+        drop(dst);
+        fs::rename(&tmp_path, &dst_path).map_err(io_to_rpc)?;
+
+        let rev = self.current_revision();
+        self.emit(
+            "usb",
+            "usb.copied",
+            rev,
+            json!({
+                "volume_id": vol.volume_id,
+                "dest_path": dst_path.display().to_string(),
+                "copied_bytes": copied_bytes,
+            }),
+        );
+        Ok(json!({
+            "volume_id": vol.volume_id,
+            "dest_path": dst_path.display().to_string(),
+            "copied_bytes": copied_bytes,
+        }))
+    }
+
+    pub fn eject_usb_volume(&self, volume_id: &str) -> Result<Value, RpcError> {
+        let volumes = self.list_usb_volumes();
+        let Some(vol) = volumes.into_iter().find(|v| v.volume_id == volume_id) else {
+            return Err(RpcError::new(
+                ERR_NOT_FOUND,
+                format!("USB volume '{volume_id}' not found"),
+            ));
+        };
+
+        if vol.device.starts_with("/dev/") {
+            let _ = std::process::Command::new("udisksctl")
+                .args(["unmount", "--no-user-interaction", "-b", &vol.device])
+                .status();
+        } else {
+            let local_root = self.data_dir.join("removable-media");
+            let mp = PathBuf::from(&vol.mount_point);
+            if mp.starts_with(&local_root) {
+                let _ = fs::remove_dir_all(&mp);
+            }
+        }
+
+        let rev = self.current_revision();
+        self.emit("usb", "usb.ejected", rev, json!({ "volume_id": volume_id }));
+        Ok(json!({ "ejected": true, "volume_id": volume_id }))
     }
 }
 
@@ -2766,6 +3201,41 @@ fn infer_tool_domain(tool_name: &str) -> ToolDomain {
 
 fn io_to_rpc(err: io::Error) -> RpcError {
     RpcError::new(-32000, format!("I/O error: {err}"))
+}
+
+fn list_dir_filenames(dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+}
+
+fn statvfs_bytes(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut st) == 0 {
+                let fr = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+                return Some(((st.f_blocks as u64) * fr, (st.f_bavail as u64) * fr));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn guardrail_to_rpc(err: GuardrailError) -> RpcError {
@@ -3156,6 +3626,7 @@ fn seed_default_state(data_dir: &Path) -> PersistedState {
         bubbles,
         tasks,
         lenses,
+        native_apps: Vec::new(),
         mcp_resources: HashMap::new(),
         approvals: Vec::new(),
         ui_history: UiProfileHistory::default(),
@@ -3296,5 +3767,49 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.status, ApprovalStatus::Approved);
         assert!(resolved.confirm_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn native_app_binding_slot_switching_and_usb_atomic_copy_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MinosStateStore::open(tmp.path()).unwrap();
+
+        let sess = store
+            .launch_native_app(
+                &PeerRole::TrustedUi,
+                Some("email-davide"),
+                "wordcraft",
+                Some("Proposta_Q4.md".to_string()),
+                None,
+                false,
+            )
+            .expect("launch_native_app");
+        assert_eq!(sess.app_id, "wordcraft");
+        assert_eq!(sess.stage_slot, NativeStageSlot::SplitDetail);
+        assert!(sess.supports_mcp);
+
+        let full = store
+            .set_native_app_slot(&sess.session_id, NativeStageSlot::FullStage)
+            .expect("set_native_app_slot");
+        assert_eq!(full.stage_slot, NativeStageSlot::FullStage);
+        assert!(store.close_native_app(&sess.session_id).unwrap());
+
+        // Real filesystem USB hotplug directory + atomic copy + eject
+        let usb_dir = tmp.path().join("removable-media/Kingston 32GB");
+        fs::create_dir_all(&usb_dir).unwrap();
+        let vols = store.list_usb_volumes();
+        assert_eq!(vols.len(), 1);
+        assert_eq!(vols[0].label, "Kingston 32GB");
+
+        let src_file = tmp.path().join("Budget_Q4_v3.pdf");
+        fs::write(&src_file, b"SIGNED-PDF").unwrap();
+        let copy_res = store
+            .copy_file_to_usb(&src_file, Some(&vols[0].volume_id))
+            .expect("copy_file_to_usb");
+        assert_eq!(copy_res["copied_bytes"], 10);
+        assert!(usb_dir.join("Budget_Q4_v3.pdf").is_file());
+
+        store.eject_usb_volume(&vols[0].volume_id).expect("eject");
+        assert!(store.list_usb_volumes().is_empty());
     }
 }

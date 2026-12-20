@@ -14,9 +14,10 @@ pub use mcp_servers::{BuiltinMcpKind, BuiltinMcpServer};
 pub use protocol::{
     ApprovalDecision, ApprovalGate, ApprovalSeverity, ApprovalStatus, Bubble, BubbleMessage,
     BubbleResidency, BubbleStatus, CatalogLensKind, DaemonEvent, DaemonStateSnapshot,
-    FocusGovernorState, LensInstance, LensSpec, McpAppResource, MessageRole, POP_UNDO_WINDOW_MS,
-    PROTOCOL_VERSION, PeerRole, PopSnapshotSummary, PtySessionSummary, PtySize, Room, RpcError,
-    RpcRequest, RpcResponse, SedimentReason, TaskItem, TaskPriority, TaskStatus,
+    FocusGovernorState, LensInstance, LensSpec, McpAppResource, MessageRole, NativeAppDescriptor,
+    NativeAppSession, NativeStageSlot, POP_UNDO_WINDOW_MS, PROTOCOL_VERSION, PeerRole,
+    PopSnapshotSummary, PtySessionSummary, PtySize, Room, RpcError, RpcRequest, RpcResponse,
+    SedimentReason, TaskItem, TaskPriority, TaskStatus, UsbVolumeSummary,
 };
 pub use pty::{PTY_RING_CAPACITY_BYTES, PtyHistorySlice, PtyManager, PtyOutputChunk, PtySession, PtySpawnSpec};
 pub use server::{

@@ -21,7 +21,7 @@ pub use adapters::{
     HarnessRequest, HarnessTurnResult, HarnessUiDirective, MockAdapter, parse_claude_stream_json,
     parse_codex_json, parse_dsh_event, parse_gemini_json, parse_opencode_json, parse_stream_line,
 };
-pub use governor::{FocusAllocation, FocusGovernor, ModelTier};
+pub use governor::{AutoEffortRouter, FocusAllocation, FocusGovernor, ModelTier};
 pub use mcp_config::{
     McpConfigOptions, McpServerEntry, SynthesizedMcpConfig, mint_bubble_lease,
     synthesize_mcp_config, synthesize_mcp_config_with_options,
