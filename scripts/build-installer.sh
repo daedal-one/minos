@@ -80,14 +80,27 @@ else
   ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' && chmod 0700 '$REMOTE_BASE'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
-  LOCAL_REPO_SIG="$(cat "$REPO_ABS/channels/x86_64-linux/stable.json" "$REPO_ABS/releases/gen-1.json" 2>/dev/null || true)"
-  REMOTE_REPO_SIG="$(ssh "$REMOTE_HOST" "cat '$REMOTE_REPO/channels/x86_64-linux/stable.json' '$REMOTE_REPO/releases/gen-1.json' 2>/dev/null || true")"
-  if [ -z "$LOCAL_REPO_SIG" ] || [ "$LOCAL_REPO_SIG" != "$REMOTE_REPO_SIG" ]; then
-    echo "Syncing local $REPO_ABS -> remote cache ($REMOTE_REPO)..."
-    rsync -a "${RSYNC_PROGRESS[@]}" "$REPO_ABS/" "$REMOTE_HOST:$REMOTE_REPO/"
+  LOCAL_GEN="$(sed -n 's/.*"latest_generation"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$REPO_ABS/channels/x86_64-linux/stable.json" 2>/dev/null | head -n1)"
+  REMOTE_GEN="$(ssh "$REMOTE_HOST" "sed -n 's/.*\"latest_generation\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' '$REMOTE_REPO/channels/x86_64-linux/stable.json' 2>/dev/null | head -n1")"
+  LOCAL_GEN="${LOCAL_GEN:-0}"
+  REMOTE_GEN="${REMOTE_GEN:-0}"
+  LOCAL_REPO_SIG="$(cat "$REPO_ABS/channels/x86_64-linux/stable.json" "$REPO_ABS/releases/gen-${LOCAL_GEN}.json" 2>/dev/null || true)"
+  REMOTE_REPO_SIG="$(ssh "$REMOTE_HOST" "cat '$REMOTE_REPO/channels/x86_64-linux/stable.json' '$REMOTE_REPO/releases/gen-${REMOTE_GEN}.json' 2>/dev/null || true")"
+  if [ "$REMOTE_GEN" -gt "$LOCAL_GEN" ]; then
+    echo "Remote cache ($REMOTE_REPO) has newer Generation $REMOTE_GEN (local has Generation $LOCAL_GEN) — syncing remote -> local $REPO_ABS first..."
+    chmod -f u+w "$REPO_ABS/ukis/"*.efi 2>/dev/null || true
+    rsync -a --chmod=Du+rwx,Fu+rw "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_ABS/"
+    ACTIVE_GEN="$REMOTE_GEN"
+  elif [ -z "$LOCAL_REPO_SIG" ] || [ "$LOCAL_REPO_SIG" != "$REMOTE_REPO_SIG" ]; then
+    echo "Syncing local $REPO_ABS (Generation $LOCAL_GEN) -> remote cache ($REMOTE_REPO)..."
+    ssh "$REMOTE_HOST" "chmod -f u+w '$REMOTE_REPO/ukis/'*.efi 2>/dev/null || true"
+    rsync -a --chmod=Du+rwx,Fu+rw "${RSYNC_PROGRESS[@]}" "$REPO_ABS/" "$REMOTE_HOST:$REMOTE_REPO/"
+    ACTIVE_GEN="$LOCAL_GEN"
   else
-    echo "Remote repo cache ($REMOTE_REPO) already matches local signed OS channel — skipping upload!"
+    ACTIVE_GEN="$LOCAL_GEN"
+    echo "Remote repo cache ($REMOTE_REPO) already matches local signed OS channel (Generation $ACTIVE_GEN) — skipping upload!"
   fi
+  echo "Embedding signed MinOS Generation $ACTIVE_GEN into USB installer ISO..."
 
   REMOTE_ISO="$(ssh "$REMOTE_HOST" "bash -s -- $(printf '%q' "$REMOTE_BASE") $(printf '%q' "$REMOTE_REPO")" <<'REMOTE_EOF'
 set -euo pipefail

@@ -238,7 +238,8 @@ let
     else
       echo "  Secure Boot   : On-Device Keygen + Staged (/boot/loader/keys/auto)"
     fi
-    echo "  OS Updates    : Personal UXP Fabric (OS Publisher ML-DSA-65 verified)"
+    BUNDLED_GEN="$(jq -r '.latest_generation // 1' "$REPO_DIR/channels/${system}/stable.json" 2>/dev/null || echo 1)"
+    echo "  OS Release    : Generation $BUNDLED_GEN (OS Publisher ML-DSA-65 verified)"
     echo "======================================================================"
     echo ""
 
@@ -368,8 +369,8 @@ let
     fi
     uxp-boot init-device-sb "''${SB_ARGS[@]}"
 
-    # 4. Verify OS Release Publisher ML-DSA-65 signature & seed Gen 1 (locally PE-signing UKIs with device db.key)
-    echo "[4/5] Verifying OS Publisher ML-DSA-65 release & locally signing Generation 1 UKIs..."
+    # 4. Verify OS Release Publisher ML-DSA-65 signature & seed bundled generation (locally PE-signing UKIs with device db.key)
+    echo "[4/5] Verifying OS Publisher ML-DSA-65 release & locally signing Generation $BUNDLED_GEN UKIs..."
     uxp-boot seed-install \
       --repo "$REPO_DIR" \
       --state /mnt/minos-install/state \
@@ -389,7 +390,7 @@ let
     sync
     echo ""
     echo "======================================================================"
-    echo "  MinOS Generation 1 deployed to $DISK!"
+    echo "  MinOS Generation $BUNDLED_GEN deployed to $DISK!"
     echo "======================================================================"
     if [ -n "$RECOVERY_KEY_GENERATED" ]; then
       echo ""
