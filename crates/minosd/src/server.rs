@@ -244,7 +244,27 @@ pub async fn spawn_server(
         }));
     }
 
-    // 2. Loopback HTTP/1.1 + RFC 6455 WebSocket + SEP-1865 MCP App server
+    // 3. Background mtime watcher syncing external `cosmic-settings` RON edits into `minosd` + `AgentShell`
+    let cosmic_store = Arc::clone(&store);
+    let mut cosmic_shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(850));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cosmic_shutdown.changed() => {
+                    if *cosmic_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    cosmic_store.poll_external_cosmic_theme_changes();
+                }
+            }
+        }
+    }));
+
+    // 4. Loopback HTTP/1.1 + RFC 6455 WebSocket + SEP-1865 MCP App server
     let http_store = Arc::clone(&store);
     let static_dir = config.static_dir.clone();
     let mut http_shutdown = shutdown_rx;
@@ -1173,6 +1193,22 @@ pub async fn dispatch_rpc(
         "minosd.usb.eject" => {
             let volume_id = req_str(params, "volume_id")?;
             store.eject_usb_volume(volume_id)
+        }
+
+        "minosd.cosmic.get" => Ok(store.get_cosmic_theme()),
+
+        "minosd.cosmic.update" => {
+            let reason = params.get("reason").and_then(Value::as_str);
+            let patch_val = params.get("patch").unwrap_or(params);
+            let patch: crate::cosmic_theme::CosmicThemePatch =
+                serde_json::from_value(patch_val.clone()).map_err(|e| {
+                    RpcError::new(INVALID_PARAMS, format!("invalid cosmic theme patch: {e}"))
+                })?;
+            let updated = store.update_cosmic_theme(role, &patch, reason)?;
+            Ok(json!({
+                "revision": store.current_revision(),
+                "cosmic_theme": updated,
+            }))
         }
 
         other => Err(RpcError::new(

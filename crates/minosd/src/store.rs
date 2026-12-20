@@ -3,6 +3,10 @@
 //! SEP-1865 MCP App resources, persistent PTYs, per-bubble workspaces & `TraceStore`s,
 //! and multi-harness turn execution via `minos-harness`.
 
+use crate::cosmic_theme::{
+    CosmicThemePatch, CosmicThemeState, cosmic_config_mtime_fingerprint, cosmic_swatches_json,
+    read_cosmic_theme_from_dir, write_cosmic_theme_to_dir,
+};
 use crate::protocol::{
     ApprovalDecision, ApprovalGate, ApprovalId, ApprovalSeverity, ApprovalStatus, Bubble, BubbleId,
     BubbleMessage, BubbleResidency, BubbleStatus, CatalogLensKind, DaemonEvent,
@@ -52,6 +56,8 @@ struct PersistedState {
     /// Persisted approval gates NEVER carry `confirm_token` (`confirm_token` is `None`).
     pub approvals: Vec<ApprovalGate>,
     pub ui_history: UiProfileHistory,
+    #[serde(default)]
+    pub cosmic_theme: CosmicThemeState,
 }
 
 #[derive(Debug, Clone)]
@@ -81,10 +87,12 @@ struct StoreMutable {
     private_confirm_tokens: HashMap<ApprovalId, String>,
     pop_snapshots: Vec<PopSnapshot>,
     trace_stores: HashMap<BubbleId, TraceStore>,
+    cosmic_mtime_fingerprint: u128,
 }
 
 pub struct MinosStateStore {
     data_dir: PathBuf,
+    cosmic_config_dir: PathBuf,
     minosd_socket_hint: PathBuf,
     pop_undo_window_ms: u64,
     inner: Mutex<StoreMutable>,
@@ -128,6 +136,22 @@ impl MinosStateStore {
         socket_hint: Option<PathBuf>,
         pop_undo_window_ms: u64,
         prefer_external_harnesses: bool,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::open_with_cosmic_dir(
+            data_dir,
+            socket_hint,
+            pop_undo_window_ms,
+            prefer_external_harnesses,
+            None,
+        )
+    }
+
+    pub fn open_with_cosmic_dir(
+        data_dir: impl Into<PathBuf>,
+        socket_hint: Option<PathBuf>,
+        pop_undo_window_ms: u64,
+        prefer_external_harnesses: bool,
+        explicit_cosmic_dir: Option<PathBuf>,
     ) -> std::io::Result<Arc<Self>> {
         let data_dir = data_dir.into();
         ensure_dir_0700(&data_dir)?;
@@ -200,11 +224,29 @@ impl MinosStateStore {
             }
         }
 
+        let cosmic_config_dir = explicit_cosmic_dir.unwrap_or_else(|| {
+            std::env::var("MINOSD_COSMIC_CONFIG_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_dir.join("cosmic"))
+        });
+        let initial_fp = cosmic_config_mtime_fingerprint(&cosmic_config_dir);
+        if initial_fp > 0 {
+            persisted.cosmic_theme = read_cosmic_theme_from_dir(&cosmic_config_dir);
+            let _ = persisted.ui_history.adapt_json(
+                &persisted.cosmic_theme.to_ui_profile_patch_json(),
+                "cosmic-theme".to_string(),
+                "Initial sync from COSMIC desktop config",
+            );
+        }
+
         let (events_tx, _) = broadcast::channel(1024);
         let pty_manager = Arc::new(PtyManager::new());
 
         let store = Arc::new(Self {
             data_dir,
+            cosmic_config_dir,
             minosd_socket_hint,
             pop_undo_window_ms: pop_undo_window_ms.max(50),
             inner: Mutex::new(StoreMutable {
@@ -212,6 +254,7 @@ impl MinosStateStore {
                 private_confirm_tokens: HashMap::new(),
                 pop_snapshots: Vec::new(),
                 trace_stores,
+                cosmic_mtime_fingerprint: initial_fp,
             }),
             pty_manager: Arc::clone(&pty_manager),
             policy_engine,
@@ -378,6 +421,7 @@ impl MinosStateStore {
             active_leases: self.policy_engine.active_leases(),
             ui_profile: guard.state.ui_history.current.clone(),
             ui_revision: guard.state.ui_history.ui_revision,
+            cosmic_theme: guard.state.cosmic_theme.clone(),
         }
     }
 
@@ -1850,6 +1894,24 @@ impl MinosStateStore {
             );
         }
 
+        // Mirror theme mode, frosted blur, and accent back to COSMIC RON config so open `libcosmic` apps match!
+        let (is_dark_now, is_frosted_now, accent_now) = {
+            let cur_styles = &guard.state.ui_history.current.styles;
+            (
+                cur_styles.theme_mode == crate::ui_guardrails::ThemeMode::Dark,
+                cur_styles.glass_blur_px > 0,
+                cur_styles.palette.accent_primary.clone(),
+            )
+        };
+        let _ = guard.state.cosmic_theme.apply_patch(&CosmicThemePatch {
+            is_dark: Some(is_dark_now),
+            is_frosted: Some(is_frosted_now),
+            accent_hex: Some(accent_now),
+            ..Default::default()
+        });
+        let _ = write_cosmic_theme_to_dir(&self.cosmic_config_dir, &guard.state.cosmic_theme);
+        guard.cosmic_mtime_fingerprint = cosmic_config_mtime_fingerprint(&self.cosmic_config_dir);
+
         let rev = bump_and_persist(&self.data_dir, &mut guard.state);
         drop(guard);
 
@@ -1925,6 +1987,9 @@ impl MinosStateStore {
             .state
             .ui_history
             .reset_to_defaults(role.actor_label(), reason_str);
+        guard.state.cosmic_theme = CosmicThemeState::default_dark();
+        let _ = write_cosmic_theme_to_dir(&self.cosmic_config_dir, &guard.state.cosmic_theme);
+        guard.cosmic_mtime_fingerprint = cosmic_config_mtime_fingerprint(&self.cosmic_config_dir);
         let ui_rev = guard.state.ui_history.ui_revision;
         let rev = bump_and_persist(&self.data_dir, &mut guard.state);
         drop(guard);
@@ -2889,6 +2954,91 @@ impl MinosStateStore {
         self.emit("usb", "usb.ejected", rev, json!({ "volume_id": volume_id }));
         Ok(json!({ "ejected": true, "volume_id": volume_id }))
     }
+
+    // ========================================================================
+    // Bidirectional `libcosmic` / `cosmic-theme` Synchronization
+    // ========================================================================
+
+    pub fn get_cosmic_theme(&self) -> Value {
+        let guard = self.inner.lock().expect("store mutex poisoned");
+        json!({
+            "cosmic_theme": guard.state.cosmic_theme,
+            "swatches": cosmic_swatches_json(),
+            "config_dir": self.cosmic_config_dir.display().to_string(),
+        })
+    }
+
+    pub fn update_cosmic_theme(
+        &self,
+        role: &PeerRole,
+        patch: &CosmicThemePatch,
+        reason: Option<&str>,
+    ) -> Result<CosmicThemeState, RpcError> {
+        let mut guard = self.inner.lock().expect("store mutex poisoned");
+        guard
+            .state
+            .cosmic_theme
+            .apply_patch(patch)
+            .map_err(|msg| RpcError::new(INVALID_PARAMS, msg))?;
+
+        let updated = guard.state.cosmic_theme.clone();
+        let ui_patch = updated.to_ui_profile_patch_json();
+        let _ = guard.state.ui_history.adapt_json(
+            &ui_patch,
+            role.actor_label(),
+            reason.unwrap_or("Sync COSMIC desktop theme"),
+        );
+
+        let _ = write_cosmic_theme_to_dir(&self.cosmic_config_dir, &updated);
+        guard.cosmic_mtime_fingerprint = cosmic_config_mtime_fingerprint(&self.cosmic_config_dir);
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+
+        self.emit(
+            "ui",
+            "cosmic.theme_updated",
+            rev,
+            json!({ "cosmic_theme": updated }),
+        );
+        self.emit_state_updated(rev);
+        Ok(updated)
+    }
+
+    /// Check if an external `libcosmic` application (e.g. `cosmic-settings`) modified any RON file
+    /// under `cosmic_config_dir`, and if so reload & broadcast it to all `AgentShell` peers.
+    pub fn poll_external_cosmic_theme_changes(&self) -> bool {
+        let fp = cosmic_config_mtime_fingerprint(&self.cosmic_config_dir);
+        if fp == 0 {
+            return false;
+        }
+        let mut guard = self.inner.lock().expect("store mutex poisoned");
+        if fp == guard.cosmic_mtime_fingerprint {
+            return false;
+        }
+        guard.cosmic_mtime_fingerprint = fp;
+        let reloaded = read_cosmic_theme_from_dir(&self.cosmic_config_dir);
+        if reloaded == guard.state.cosmic_theme {
+            return false;
+        }
+        let ui_patch = reloaded.to_ui_profile_patch_json();
+        let _ = guard.state.ui_history.adapt_json(
+            &ui_patch,
+            "cosmic-settings".to_string(),
+            "External COSMIC desktop RON change",
+        );
+        guard.state.cosmic_theme = reloaded.clone();
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+
+        self.emit(
+            "ui",
+            "cosmic.theme_updated",
+            rev,
+            json!({ "cosmic_theme": reloaded }),
+        );
+        self.emit_state_updated(rev);
+        true
+    }
 }
 
 use std::io;
@@ -3630,6 +3780,7 @@ fn seed_default_state(data_dir: &Path) -> PersistedState {
         mcp_resources: HashMap::new(),
         approvals: Vec::new(),
         ui_history: UiProfileHistory::default(),
+        cosmic_theme: CosmicThemeState::default(),
     }
 }
 
@@ -3811,5 +3962,70 @@ mod tests {
 
         store.eject_usb_volume(&vols[0].volume_id).expect("eject");
         assert!(store.list_usb_volumes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bidirectional_cosmic_theme_sync_writes_ron_and_polls_external_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cosmic_dir = tmp.path().join("cosmic");
+        let store = MinosStateStore::open_with_cosmic_dir(
+            tmp.path(),
+            None,
+            POP_UNDO_WINDOW_MS,
+            false,
+            Some(cosmic_dir.clone()),
+        )
+        .unwrap();
+
+        // 1. AgentShell -> COSMIC RON files (`minosd.cosmic.update`)
+        let updated = store
+            .update_cosmic_theme(
+                &PeerRole::TrustedUi,
+                &CosmicThemePatch {
+                    is_dark: Some(true),
+                    is_frosted: Some(true),
+                    accent_hex: Some("#22C55E".to_string()),
+                    roundness: Some(crate::cosmic_theme::CosmicRoundness::SlightlyRound),
+                    ..Default::default()
+                },
+                Some("Match green COSMIC accent and slightly round corners"),
+            )
+            .expect("update_cosmic_theme");
+        assert_eq!(updated.accent_hex, "#22C55E");
+        assert!(cosmic_dir
+            .join("com.system76.CosmicTheme.Dark.Builder/v1/accent")
+            .is_file());
+        assert_eq!(
+            fs::read_to_string(
+                cosmic_dir.join("com.system76.CosmicTheme.Dark.Builder/v1/roundness")
+            )
+            .unwrap()
+            .trim(),
+            "SlightlyRound"
+        );
+
+        let snap = store.snapshot(&PeerRole::TrustedUi, Some("laif"));
+        assert_eq!(snap.cosmic_theme.accent_hex, "#22C55E");
+        assert_eq!(snap.ui_profile.styles.palette.accent_primary, "#22C55E");
+
+        // 2. External `cosmic-settings` RON edit -> polled & hot-reloaded into `minosd`
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(
+            cosmic_dir.join("com.system76.CosmicTheme.Dark.Builder/v1/is_frosted"),
+            "false\n",
+        )
+        .unwrap();
+        fs::write(
+            cosmic_dir.join("com.system76.CosmicTheme.Dark.Builder/v1/accent"),
+            "Some((red: 0.976, green: 0.451, blue: 0.086))\n",
+        )
+        .unwrap();
+
+        assert!(store.poll_external_cosmic_theme_changes());
+        let snap2 = store.snapshot(&PeerRole::TrustedUi, Some("laif"));
+        assert!(!snap2.cosmic_theme.is_frosted);
+        assert_eq!(snap2.cosmic_theme.glass_blur_px, 0);
+        assert_eq!(snap2.cosmic_theme.accent_hex, "#F97316");
+        assert_eq!(snap2.ui_profile.styles.glass_blur_px, 0);
     }
 }

@@ -2,6 +2,7 @@
 //! persistent POSIX PTY, multi-harness, and guarded UI-adaptation daemon (`minosd`).
 
 pub mod client;
+pub mod cosmic_theme;
 pub mod mcp_servers;
 pub mod protocol;
 pub mod pty;
@@ -10,6 +11,11 @@ pub mod store;
 pub mod ui_guardrails;
 
 pub use client::{ClientError, MinosdClient, UnixEventSubscription, default_minosd_socket_path};
+pub use cosmic_theme::{
+    COSMIC_ACCENT_SWATCHES, CosmicDensity, CosmicRoundness, CosmicThemePatch, CosmicThemeState,
+    cosmic_swatches_json, read_cosmic_theme_from_dir, resolve_cosmic_config_root,
+    write_cosmic_theme_to_dir,
+};
 pub use mcp_servers::{BuiltinMcpKind, BuiltinMcpServer};
 pub use protocol::{
     ApprovalDecision, ApprovalGate, ApprovalSeverity, ApprovalStatus, Bubble, BubbleMessage,
