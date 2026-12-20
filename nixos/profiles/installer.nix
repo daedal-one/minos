@@ -249,6 +249,20 @@ let
       printf "  %s[OK]%s %s\n" "$C_GREEN" "$C_RESET" "$1"
     }
 
+    # Exact-width box helpers (74 inner chars, 76 total — fits 80-col consoles cleanly)
+    BOX_H="──────────────────────────────────────────────────────────────────────────"
+    box_top() { printf "%s┌%s┐%s\n" "$1" "$BOX_H" "$C_RESET"; }
+    box_mid() { printf "%s├%s┤%s\n" "$1" "$BOX_H" "$C_RESET"; }
+    box_bot() { printf "%s└%s┘%s\n" "$1" "$BOX_H" "$C_RESET"; }
+    box_kv() {
+      local bc="$1" label="$2" val="$3"
+      printf "%s│%s  %s%-13s%s : %-54.54s  %s│%s\n" "$bc" "$C_RESET" "$C_DIM" "$label" "$C_RESET" "$val" "$bc" "$C_RESET"
+    }
+    box_plain() {
+      local bc="$1" tc="$2" text="$3"
+      printf "%s│%s %s%-72.72s%s %s│%s\n" "$bc" "$C_RESET" "$tc" "$text" "$C_RESET" "$bc" "$C_RESET"
+    }
+
     if [ -t 1 ] && [ "$ASSUME_YES" -ne 1 ]; then
       clear || true
     fi
@@ -266,15 +280,15 @@ let
     fi
 
     echo ""
-    printf "%s┌──────────────────────────────────────────────────────────────────────┐%s\n" "$C_INDIGO" "$C_RESET"
-    printf "%s│%s  %sMinOS%s %s·%s %sDaedal Zero-Setup Appliance Installer%s                         %s│%s\n" \
-      "$C_INDIGO" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_WHITE" "$C_RESET" "$C_INDIGO" "$C_RESET"
-    printf "%s├──────────────────────────────────────────────────────────────────────┤%s\n" "$C_INDIGO" "$C_RESET"
-    printf "%s│%s  %sTarget Disk%s   : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "$DISK ($DISK_DESC)" "$C_INDIGO" "$C_RESET"
-    printf "%s│%s  %sDisk Security%s : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "$SEC_SUMMARY" "$C_INDIGO" "$C_RESET"
-    printf "%s│%s  %sSecure Boot%s   : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "$SB_SUMMARY" "$C_INDIGO" "$C_RESET"
-    printf "%s│%s  %sOS Release%s    : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "Generation $BUNDLED_GEN (OS Publisher ML-DSA-65 verified)" "$C_INDIGO" "$C_RESET"
-    printf "%s└──────────────────────────────────────────────────────────────────────┘%s\n" "$C_INDIGO" "$C_RESET"
+    box_top "$C_INDIGO"
+    printf "%s│%s  %sMinOS%s %s·%s %s%-62.62s%s  %s│%s\n" \
+      "$C_INDIGO" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_WHITE" "Daedal Zero-Setup Appliance Installer" "$C_RESET" "$C_INDIGO" "$C_RESET"
+    box_mid "$C_INDIGO"
+    box_kv "$C_INDIGO" "Target Disk" "$DISK ($DISK_DESC)"
+    box_kv "$C_INDIGO" "Disk Security" "$SEC_SUMMARY"
+    box_kv "$C_INDIGO" "Secure Boot" "$SB_SUMMARY"
+    box_kv "$C_INDIGO" "OS Release" "Generation $BUNDLED_GEN (OS Publisher ML-DSA-65 verified)"
+    box_bot "$C_INDIGO"
     echo ""
 
     if [ "$ASSUME_YES" -ne 1 ]; then
@@ -413,7 +427,7 @@ let
       SB_ARGS+=(--tpm2-sealed --recovery-key-file "$TMP_PASS")
     fi
     SB_OUT="$(uxp-boot init-device-sb "''${SB_ARGS[@]}" 2>&1 | tee -a "$INSTALL_LOG")"
-    SB_POSTURE="$(printf '%s\n' "$SB_OUT" | grep '^secure_boot_posture=' | tail -n1 || true)"
+    SB_POSTURE="$(printf '%s\n' "$SB_OUT" | sed -n 's/^secure_boot_posture=\([^ ]*\).*/\1/p' | tail -n1 || true)"
     step_done "Device PK/KEK/db generated ''${SB_POSTURE:+($SB_POSTURE)}"
 
     # 4. Verify OS Release Publisher ML-DSA-65 signature & seed bundled generation (locally PE-signing UKIs with device db.key)
@@ -439,19 +453,17 @@ let
     step_done "Secure Boot staged & filesystems synced"
 
     echo ""
-    printf "%s┌──────────────────────────────────────────────────────────────────────┐%s\n" "$C_GREEN" "$C_RESET"
-    printf "%s│%s  %s[OK]%s %sMinOS Generation %-2s deployed to %-29s%s %s│%s\n" \
-      "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_WHITE" "$BUNDLED_GEN" "$DISK!" "$C_RESET" "$C_GREEN" "$C_RESET"
-    printf "%s└──────────────────────────────────────────────────────────────────────┘%s\n" "$C_GREEN" "$C_RESET"
+    box_top "$C_GREEN"
+    printf "%s│%s  %s[OK]%s %s%-65.65s%s  %s│%s\n" \
+      "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_WHITE" "MinOS Generation $BUNDLED_GEN deployed to $DISK!" "$C_RESET" "$C_GREEN" "$C_RESET"
+    box_bot "$C_GREEN"
     if [ -n "$RECOVERY_KEY_GENERATED" ]; then
       echo ""
-      printf "%s┌──────────────────────────────────────────────────────────────────────┐%s\n" "$C_CYAN" "$C_RESET"
-      printf "%s│%s  %sLUKS2 Recovery Key%s %s(snap a photo as an offline backup)%s              %s│%s\n" \
-        "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
-      printf "%s│%s  %s%-66s%s  %s│%s\n" "$C_CYAN" "$C_RESET" "$C_AMBER" "$RECOVERY_KEY_GENERATED" "$C_RESET" "$C_CYAN" "$C_RESET"
-      printf "%s│%s  %sAutomatically escrowed to your UXP Fabric on first-boot pairing.%s    %s│%s\n" \
-        "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
-      printf "%s└──────────────────────────────────────────────────────────────────────┘%s\n" "$C_CYAN" "$C_RESET"
+      box_top "$C_CYAN"
+      box_plain "$C_CYAN" "$C_BOLD" "LUKS2 Recovery Key (snap a photo as an offline backup)"
+      box_plain "$C_CYAN" "$C_AMBER" "$RECOVERY_KEY_GENERATED"
+      box_plain "$C_CYAN" "$C_DIM" "Automatically escrowed to your UXP Fabric on first-boot pairing."
+      box_bot "$C_CYAN"
     fi
     echo ""
     printf "  %sOn first boot, MinOS will open COSMIC onboarding to create your%s\n" "$C_DIM" "$C_RESET"
