@@ -482,14 +482,14 @@ in
   networking.wireless.enable = lib.mkForce false;
 
   # Brand the USB stick bootloader & ISO metadata with MinOS / Daedal theming
-  system.nixos.distroName = "MinOS";
-  system.nixos.distroId = "minos";
-  isoImage.isoBaseName = "minos-installer";
+  system.nixos.distroName = lib.mkForce "MinOS";
+  system.nixos.distroId = lib.mkForce "minos";
+  isoImage.isoBaseName = lib.mkForce "minos-installer";
   isoImage.volumeID = lib.mkForce "MINOS_INSTALLER";
-  isoImage.appendToMenuLabel = " (Zero-Setup Appliance Installer)";
-  isoImage.grubTheme = daedalBootTheme.grubTheme;
-  isoImage.efiSplashImage = daedalBootTheme.efiSplashImage;
-  isoImage.splashImage = daedalBootTheme.biosSplashImage;
+  isoImage.appendToMenuLabel = lib.mkForce " (Zero-Setup Appliance Installer)";
+  isoImage.grubTheme = lib.mkForce daedalBootTheme.grubTheme;
+  isoImage.efiSplashImage = lib.mkForce daedalBootTheme.efiSplashImage;
+  isoImage.splashImage = lib.mkForce daedalBootTheme.biosSplashImage;
 
   # Daedal dark palette on the Linux framebuffer console (tty1)
   console.colors = [
