@@ -599,6 +599,70 @@ pub struct FocusGovernorState {
     pub default_harness: HarnessKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeStageSlot {
+    #[default]
+    SplitDetail,
+    FullStage,
+    CornerPip,
+}
+
+impl NativeStageSlot {
+    pub fn parse_flexible(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full_stage" | "full" | "fullscreen" => Self::FullStage,
+            "corner_pip" | "pip" => Self::CornerPip,
+            _ => Self::SplitDetail,
+        }
+    }
+}
+
+/// Real native Wayland / desktop application bound to an Activity (`Bubble`) and docked by the compositor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeAppSession {
+    pub session_id: String,
+    pub bubble_id: BubbleId,
+    pub room_id: RoomId,
+    pub app_id: String,
+    pub app_name: String,
+    pub exec_program: String,
+    #[serde(default)]
+    pub exec_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub stage_slot: NativeStageSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub spawn_mode: String,
+    pub supports_mcp: bool,
+    pub workspace_dir: String,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeAppDescriptor {
+    pub app_id: String,
+    pub name: String,
+    pub summary: String,
+    pub category: String,
+    pub exec_program: String,
+    pub supports_mcp: bool,
+    pub default_slot: NativeStageSlot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbVolumeSummary {
+    pub volume_id: String,
+    pub label: String,
+    pub device: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub file_names: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStateSnapshot {
     pub protocol_version: String,
@@ -611,6 +675,8 @@ pub struct DaemonStateSnapshot {
     pub pop_undo_buffer: Vec<PopSnapshotSummary>,
     pub tasks: Vec<TaskItem>,
     pub lenses: Vec<LensInstance>,
+    #[serde(default)]
+    pub native_apps: Vec<NativeAppSession>,
     pub approvals: Vec<ApprovalGate>,
     pub ptys: Vec<PtySessionSummary>,
     pub focus_governor: FocusGovernorState,
