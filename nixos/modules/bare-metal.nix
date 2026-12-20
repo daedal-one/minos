@@ -17,27 +17,68 @@ let
   pubkeyArgs = lib.concatMapStringsSep " " (p: "--pubkey ${p}") cfg.publisherPublicKeys;
 
   minosLauncherPkg = self.packages.${system}.minos-launcher;
+  uxpAgentPkg =
+    if (config.minos.uxp.fabric.enable or false) && (config.minos.uxp.fabric.agentPackage or null) != null then
+      config.minos.uxp.fabric.agentPackage
+    else
+      self.packages.${system}.uxp-agent or null;
+  uxpListenPort = toString (config.minos.uxp.fabric.listenPort or 7443);
 
   minosFirstbootGui = pkgs.writeShellScriptBin "minos-firstboot-gui" ''
     export XDG_SESSION_TYPE=wayland
     export XCURSOR_THEME="''${XCURSOR_THEME:-Pop}"
     export MINOS_FIRST_BOOT=1
-    exec ${minosLauncherPkg}/bin/minos-launcher --first-boot
+    ${minosLauncherPkg}/bin/minos-launcher --first-boot
+    rc=$?
+    # Terminate the ephemeral cosmic-comp compositor so greetd transitions straight to cosmic-greeter.
+    kill -TERM "$PPID" 2>/dev/null || true
+    exit "$rc"
   '';
 
   minosFirstbootSession = pkgs.writeShellScript "minos-firstboot-session" ''
     export XDG_SESSION_TYPE=wayland
     export XCURSOR_THEME="''${XCURSOR_THEME:-Pop}"
     export PATH="${
-      lib.makeBinPath [
-        pkgs.cosmic-comp
-        minosFirstbootGui
-        minosLauncherPkg
-        pkgs.networkmanager
-        pkgs.coreutils
-      ]
+      lib.makeBinPath (
+        [
+          pkgs.cosmic-comp
+          minosFirstbootGui
+          minosLauncherPkg
+          pkgs.networkmanager
+          pkgs.coreutils
+        ]
+        ++ lib.optional (uxpAgentPkg != null) uxpAgentPkg
+      )
     }:$PATH"
-    exec ${pkgs.dbus}/bin/dbus-run-session ${pkgs.cosmic-comp}/bin/cosmic-comp ${minosFirstbootGui}/bin/minos-firstboot-gui
+
+    UXP_DIR="/run/minos-setup/home/uxp"
+    SHARE_DIR="/run/minos-setup/home/share"
+    mkdir -p "$UXP_DIR" "$SHARE_DIR" /run/minos-setup/home/.config/minos
+    chmod 0700 "$UXP_DIR" "$SHARE_DIR" /run/minos-setup/home/.config/minos
+    export UXP_CONFIG_DIR="$UXP_DIR"
+    export UXP_SHARE_DIR="$SHARE_DIR"
+    export UXP_AGENT_SOCKET="$UXP_DIR/uxp-agent.sock"
+    export UXP_PAIRING_PEERS_FILE="/run/minos/uxp-pairing-peers"
+
+    AGENT_PID=""
+    cleanup() {
+      if [ -n "$AGENT_PID" ]; then
+        kill -TERM "$AGENT_PID" 2>/dev/null || true
+        wait "$AGENT_PID" 2>/dev/null || true
+      fi
+    }
+    trap cleanup EXIT INT TERM
+
+    ${lib.optionalString (uxpAgentPkg != null) ''
+      ${uxpAgentPkg}/bin/uxp-agent run \
+        --config-dir "$UXP_DIR" \
+        --share-dir "$SHARE_DIR" \
+        --socket "$UXP_AGENT_SOCKET" \
+        --listen "0.0.0.0:${uxpListenPort}" >/run/minos-setup/home/uxp-agent.log 2>&1 &
+      AGENT_PID="$!"
+    ''}
+
+    ${pkgs.dbus}/bin/dbus-run-session ${pkgs.cosmic-comp}/bin/cosmic-comp ${minosFirstbootGui}/bin/minos-firstboot-gui
   '';
 
   resealTpm2Bin = pkgs.writeShellScriptBin "minos-reseal-tpm2" ''
@@ -227,7 +268,6 @@ in
       ];
       wants = [
         "systemd-modules-load.service"
-        "tpm2.target"
       ];
       before = [
         "cryptsetup-pre.target"
@@ -371,6 +411,7 @@ in
       unitConfig = {
         DefaultDependencies = false;
         IgnoreOnIsolate = true;
+        ConditionPathIsMountPoint = "!/sysroot/nix/store";
       };
       path = [
         pkgs.util-linux
@@ -378,8 +419,8 @@ in
       ];
       serviceConfig = {
         Type = "oneshot";
-        RemainAfterExit = true;
-        KillMode = "none";
+        RemainAfterExit = false;
+        KillMode = "process";
         ExecStart = lib.concatStringsSep " " (
           [
             bootBin
@@ -500,6 +541,7 @@ in
         "audio"
         "input"
         "networkmanager"
+        "lp"
       ];
     };
 
@@ -532,9 +574,12 @@ in
       ];
       serviceConfig = {
         Type = "simple";
+        Group = "minos-setup";
         ExecStart = "${bootBin} firstboot-setupd --socket /run/minos-setup/setup.sock --state /mnt/state";
       };
     };
+
+    hardware.bluetooth.powerOnBoot = lib.mkDefault true;
 
     # On Boot #1 (when no homed user exists yet), greetd runs `[initial_session]` launching
     # `cosmic-comp` + `minos-launcher --first-boot`, then automatically drops to `cosmic-greeter`.
@@ -543,7 +588,7 @@ in
         "minos-tpm2-firstboot-seal.service"
         "minos-setupd.service"
         "systemd-homed.service"
-      ];
+      ] ++ lib.optional config.hardware.bluetooth.enable "bluetooth.service";
       serviceConfig = {
         ExecStartPre = [ "+${selectGreetdConfig}" ];
         ExecStart = lib.mkForce "${config.services.greetd.package}/bin/greetd --config /run/minos-greetd.toml";

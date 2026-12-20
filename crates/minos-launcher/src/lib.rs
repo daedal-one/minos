@@ -1,7 +1,9 @@
 pub mod agent;
+pub mod ble_quickstart;
 pub mod chat;
 #[cfg(feature = "cosmic-ui")]
 pub mod cosmic_app;
+pub mod firstboot_net;
 pub mod hud;
 pub mod intent;
 pub mod llm;

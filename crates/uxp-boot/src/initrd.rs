@@ -495,6 +495,7 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
 
     #[cfg(target_os = "linux")]
     {
+        detach_root_storage_daemon();
         let abs_mount_dir = fs::canonicalize(&mount_dir).unwrap_or(mount_dir);
         std::env::set_current_dir(&blobs_dir).map_err(|e| BootError::io(&blobs_dir, e))?;
         let live_store = CasStore::new(".");
@@ -510,6 +511,19 @@ pub fn run_casd(args: &[String]) -> Result<(), BootError> {
                 .into(),
         ))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn detach_root_storage_daemon() {
+    // Detach `@uxp-casd` into its own session and migrate it out of `uxp-boot.service`'s cgroup
+    // into the root cgroup (`/sys/fs/cgroup/cgroup.procs`) before mounting `/run/uxp/cas`.
+    // Combined with `argv[0] = "@uxp-casd"` (exempting it from systemd's `switch-root` killall),
+    // this prevents Stage 2 systemd from killing `@uxp-casd` when cleaning up initrd units.
+    unsafe {
+        let _ = libc::setsid();
+    }
+    let pid_line = format!("{}\n", std::process::id());
+    let _ = fs::write("/sys/fs/cgroup/cgroup.procs", pid_line);
 }
 
 #[cfg(target_os = "linux")]

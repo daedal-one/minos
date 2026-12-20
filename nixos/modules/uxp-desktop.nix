@@ -232,9 +232,40 @@ in
         '';
       };
 
+      systemd.user.services.minos-firstboot-seed-import = {
+        description = "Import paired first-boot UXP fabric identity into encrypted systemd-homed profile";
+        wantedBy = [ "default.target" "graphical-session-pre.target" ];
+        before = [ "uxp-agent.service" "uxp-fsd.service" "uxp-mcp-bridge.service" "graphical-session.target" ];
+        unitConfig.ConditionUser = "!@system";
+        path = [ pkgs.coreutils ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          SEED_DIR="/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed/$USER"
+          if [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; then
+            install -d -m 0700 "$HOME/.config/uxp" "$HOME/.config/minos"
+            for pair in \
+              "agent-state.json:$HOME/.config/uxp/agent-state.json" \
+              "uxp-identity.json:$HOME/.config/minos/uxp-identity.json" \
+              "agent.json:$HOME/.config/minos/agent.json"; do
+              src_name="''${pair%%:*}"
+              dst_path="''${pair#*:}"
+              src_path="$SEED_DIR/$src_name"
+              if [ -f "$src_path" ] && [ ! -L "$src_path" ] && [ ! -e "$dst_path" ]; then
+                install -m 0600 "$src_path" "$dst_path"
+              fi
+            done
+            rm -rf "$SEED_DIR"
+          fi
+        '';
+      };
+
       systemd.user.services.uxp-agent = lib.mkIf (cfg.fabric.agentPackage != null) {
         description = "UXP fabric node daemon";
         wantedBy = [ "default.target" ];
+        after = [ "minos-firstboot-seed-import.service" ];
         before = [ "uxp-fsd.service" "uxp-mcp-bridge.service" ];
         unitConfig = {
           ConditionUser = "!@system";
