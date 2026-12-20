@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="it" data-theme="dark" data-topology="orbital-cluster" data-density="comfortable" data-lens-nav="floating-pills" data-font-preset="system">
+<html lang="it" data-theme="dark" data-frosted="true" data-roundness="round" data-topology="orbital-cluster" data-density="comfortable" data-lens-nav="floating-pills" data-font-preset="system">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MinOS — Spazi &amp; Superfici Generative</title>
+  <title>MinOS</title>
   <link rel="stylesheet" href="./styles/core.css" />
   <link rel="stylesheet" href="./styles/genui.css" />
   <link rel="stylesheet" href="./styles/hood-latch.css" />
@@ -11,10 +11,9 @@
 </head>
 <body>
   <canvas id="gl-canvas" aria-hidden="true"></canvas>
-  <div class="grain-layer" aria-hidden="true"></div>
   <canvas id="fx-canvas" aria-hidden="true"></canvas>
 
-  <main class="stage" id="app-shell" aria-label="MinOS Organic Focus Hub">
+  <main class="stage" id="app-shell" aria-label="MinOS Desktop">
     <!-- Minimal Top Bar -->
     <header class="topbar">
       <div class="topbar-left">
@@ -126,21 +125,12 @@
       <span id="callout-text">Torni esattamente<br />dove avevi lasciato.</span>
     </div>
 
-    <!-- Hub-Only Right Side: Saved Inspiration + Generative Tryout Chips -->
+    <!-- Hub-Only Right Side: Parked Queue Item + Quick Prompts -->
     <aside class="hud-right hub-only" id="hud-right">
-      <div class="inspiration-card" id="inspiration-card">
-        <div class="insp-spark" aria-hidden="true">
-          <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 2c.35 5.2 2.8 7.65 8 8-5.2.35-7.65 2.8-8 8-.35-5.2-2.8-7.65-8-8 5.2-.35 7.65-2.8 8-8Z" />
-            <circle cx="19" cy="19" r="1.6" />
-          </svg>
-        </div>
-        <div class="insp-title" id="insp-title">Ispirazione salvata</div>
-        <p class="insp-body" id="insp-body">Nuova idea parcheggiata: “analizza report vocali”.</p>
-        <button type="button" class="insp-btn" id="insp-btn">
-          <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor">
-            <polygon points="6 4 20 12 6 20 6 4" />
-          </svg>
+      <div class="inspiration-card glass" id="inspiration-card">
+        <div class="insp-title" id="insp-title">In coda</div>
+        <p class="insp-body" id="insp-body">Promemoria salvato: “analizza report vocali”.</p>
+        <button type="button" class="btn btn-primary insp-btn" id="insp-btn">
           <span id="insp-btn-text">Avvia in background</span>
         </button>
       </div>
@@ -163,22 +153,18 @@
     <!-- Detail Mode: Faint Gesture Whisper under Left Hero Activity -->
     <div class="hero-detail-actions" id="hero-detail-actions">tocca per tornare &nbsp;·&nbsp; tieni premuto per chiudere</div>
 
-    <!-- RIGHT-SIDE GENERATIVE & DOCKED APP SURFACE (Split Detail & Full Stage) -->
+    <!-- RIGHT-SIDE GENERATIVE & COSMIC STAGE SURFACE (Split Detail & Full Stage) -->
     <section class="gen-panel" id="gen-panel" aria-live="polite" aria-label="Superficie attiva">
       <div class="gen-header">
-        <div>
-          <div class="gen-eyebrow">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M12 2c.4 5 2.7 7.5 8 8-5.3.5-7.6 3-8 8-.4-5-2.7-7.5-8-8 5.3-.5 7.6-3 8-8Z" />
-            </svg>
-            <span id="gen-eyebrow-text">Superficie generata al volo</span>
+        <div class="gen-header-top">
+          <div>
+            <h2 class="gen-title" id="gen-title">—</h2>
+            <p class="gen-subtitle" id="gen-subtitle">—</p>
           </div>
-          <h2 class="gen-title" id="gen-title">—</h2>
-          <p class="gen-subtitle" id="gen-subtitle">—</p>
+          <button type="button" class="stage-expand-btn" id="stage-expand-btn" title="Espandi o riduci superficie">Espandi</button>
         </div>
         <div class="gen-header-actions">
           <div class="gen-tabs" id="gen-tabs"></div>
-          <button type="button" class="stage-expand-btn" id="stage-expand-btn" title="Espandi o riduci superficie">⤢ Tutto schermo</button>
         </div>
       </div>
 

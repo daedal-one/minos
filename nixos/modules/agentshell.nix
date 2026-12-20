@@ -12,11 +12,9 @@ let
 
   sessionLauncher = pkgs.writeShellScriptBin "minos-agentshell-launch" ''
     exec ${lib.escapeShellArg "${cfg.sessionPackage}/bin/minos-agentshell-session"} \
-      --compositor ${lib.escapeShellArg cfg.compositor} \
+      --cosmic-comp-bin ${lib.escapeShellArg "${pkgs.cosmic-comp}/bin/cosmic-comp"} \
       --http-port ${toString cfg.httpPort} \
       --browser ${lib.escapeShellArg browserBin} \
-      --cage-bin ${lib.escapeShellArg "${pkgs.cage}/bin/cage"} \
-      --labwc-bin ${lib.escapeShellArg "${pkgs.labwc}/bin/labwc"} \
       --minosd-bin ${lib.escapeShellArg "${config.minos.daemon.package}/bin/minosd"} \
       --web-dir ${lib.escapeShellArg (toString cfg.webPackage)} \
       "$@"
@@ -25,10 +23,10 @@ let
   desktopEntryText = ''
     [Desktop Entry]
     Name=MinOS AgentShell
-    Comment=MinOS AI-native Organic Focus Wayland session alongside COSMIC
+    Comment=MinOS spatial Wayland session powered by cosmic-comp
     Exec=${sessionLauncher}/bin/minos-agentshell-launch
     Type=Application
-    DesktopNames=MinOS-AgentShell
+    DesktopNames=COSMIC;MinOS-AgentShell
   '';
 
   waylandSessionPkg =
@@ -45,22 +43,7 @@ let
 in
 {
   options.minos.agentShell = {
-    enable = lib.mkEnableOption "MinOS AgentShell Wayland session alongside COSMIC";
-
-    compositor = lib.mkOption {
-      type = lib.types.enum [
-        "cage"
-        "labwc"
-      ];
-      default = "labwc";
-      description = ''
-        Wayland compositor hosting AgentShell:
-        - `"labwc"` (default): multi-window stacking/tiling escape-hatch compositor so native
-          ArtCraft, COSMIC (`cosmic-term`, `cosmic-files`), and `xdg-open` windows can float or
-          tile alongside AgentShell out of the box.
-        - `"cage"`: pure single-surface zero-overhead Wayland kiosk compositor.
-      '';
-    };
+    enable = lib.mkEnableOption "MinOS AgentShell Wayland session powered by cosmic-comp";
 
     browserPackage = lib.mkOption {
       type = lib.types.package;
@@ -91,7 +74,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # Share the exact same per-user `minosd` daemon across COSMIC and AgentShell.
+    # Share the exact same per-user `minosd` daemon and `cosmic-comp` compositor as COSMIC.
     minos.daemon.enable = lib.mkDefault true;
     minos.daemon.httpListen = lib.mkDefault "127.0.0.1:${toString cfg.httpPort}";
     minos.daemon.staticDir = lib.mkDefault cfg.webPackage;
@@ -99,10 +82,13 @@ in
     # Enable UDisks2 for unprivileged USB/SD hotplug discovery and safe unmount (`udisksctl`).
     services.udisks2.enable = lib.mkDefault true;
 
+    # Reuse `cosmic-comp` and `xdg-desktop-portal-cosmic` already in the COSMIC closure —
+    # zero extra Wayland compositors (`labwc` / `cage` / `wlrctl` eliminated).
+    xdg.portal.enable = lib.mkDefault true;
+    xdg.portal.extraPortals = [ pkgs.xdg-desktop-portal-cosmic ];
+
     environment.systemPackages = [
-      pkgs.cage
-      pkgs.labwc
-      pkgs.wlrctl
+      pkgs.cosmic-comp
       pkgs.udisks2
       pkgs.mpv
       cfg.browserPackage
@@ -112,7 +98,7 @@ in
     ];
 
     # Register `minos-agentshell.desktop` so `cosmic-greeter` offers both `COSMIC` and
-    # `MinOS AgentShell` side-by-side at login without altering or patching `minos.cosmic`.
+    # `MinOS AgentShell` side-by-side at login while sharing `cosmic-comp` and `~/.config/cosmic`.
     services.displayManager.sessionPackages = [
       waylandSessionPkg
     ];

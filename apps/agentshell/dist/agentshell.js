@@ -8899,6 +8899,17 @@ ${cmdOut}minos$ `;
   };
 
   // minos/apps/agentshell/src/desktop/desktop-store.js
+  var COSMIC_ACCENT_SWATCHES = [
+    { id: "cyan", label: "Ciano COSMIC", darkHex: "#63D0DF", lightHex: "#006B77" },
+    { id: "blue", label: "Blu", darkHex: "#3B82F6", lightHex: "#1D4ED8" },
+    { id: "indigo", label: "Indaco", darkHex: "#6366F1", lightHex: "#4338CA" },
+    { id: "purple", label: "Viola", darkHex: "#A855F7", lightHex: "#7E22CE" },
+    { id: "pink", label: "Rosa", darkHex: "#EC4899", lightHex: "#BE185D" },
+    { id: "red", label: "Rosso", darkHex: "#EF4444", lightHex: "#B91C1C" },
+    { id: "orange", label: "Arancio", darkHex: "#F97316", lightHex: "#C2410C" },
+    { id: "yellow", label: "Ambra", darkHex: "#EAB308", lightHex: "#A16207" },
+    { id: "green", label: "Verde", darkHex: "#22C55E", lightHex: "#15803D" }
+  ];
   var NATIVE_APP_CATALOG = [
     {
       id: "wordcraft",
@@ -9051,7 +9062,27 @@ ${cmdOut}minos$ `;
   function createDesktopStore() {
     return {
       appearanceMode: "organic",
-      // 'organic' | 'ordered' (zero-GPU blocky & ordered mode)
+      // 'organic' | 'ordered' (zero-GPU COSMIC desktop mode)
+      cosmicTheme: {
+        is_dark: true,
+        is_frosted: true,
+        accent_hex: "#63D0DF",
+        on_accent_hex: "#111317",
+        bg_color_hex: "#1B1B1F",
+        primary_container_hex: "#242429",
+        secondary_container_hex: "#2E2E34",
+        bg_component_hex: "#33333B",
+        text_tint_hex: "#F2F2F5",
+        neutral_tint_hex: "#A8A8B3",
+        roundness: "round",
+        // 'round' | 'slightly_round' | 'square'
+        radii_px: [0, 4, 8, 16, 32, 160],
+        glass_blur_px: 20,
+        surface_alpha: 0.8,
+        density: "standard",
+        interface_font: "Fira Sans",
+        monospace_font: "Fira Mono"
+      },
       fullStage: false,
       settingsTab: "appearance",
       // 'appearance' | 'layout' | 'devices' | 'apps'
@@ -9390,7 +9421,8 @@ ${cmdOut}minos$ `;
     chat: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
     sliders: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
     grid: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>',
-    sparkles: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.5 4.5 2.5 6.5 7 7-4.5.5-6.5 2.5-7 7-.5-4.5-2.5-6.5-7-7 4.5-.5 6.5-2.5 7-7Z"/></svg>',
+    sparkles: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    organic: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="12" r="5"/><circle cx="15.5" cy="12" r="4.5"/></svg>',
     usb: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><path d="M4.7 19.3 19 5"/><path d="m21 3-3 1 2 2Z"/><path d="M9.26 7.68 5 12l2 5"/><path d="m10 14 5 2 3.5-3.5"/><path d="m18 12 1-1 1 1-1 1Z"/></svg>',
     eject: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 5 5 14 19 14 12 5"/><line x1="5" y1="19" x2="19" y2="19"/></svg>',
     window: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>'
@@ -9402,6 +9434,7 @@ ${cmdOut}minos$ `;
       getProfile,
       studioPresets,
       applyUiAdaptation,
+      updateCosmicTheme,
       resetOriginalOrganicUi,
       rollbackUi,
       canRollbackUi,
@@ -9451,7 +9484,7 @@ ${cmdOut}minos$ `;
       const usbMounted = Boolean(usbVol?.mounted);
       ctxMenuEl.innerHTML = `
       <button type="button" class="ctx-menu-item" data-ctx="toggle-appearance">
-        <span class="ctx-menu-item-left">${isOrdered ? DESKTOP_ICONS.sparkles : DESKTOP_ICONS.grid}<span>${isOrdered ? "Passa a vista organica" : "Passa a vista squadrata e ordinata"}</span></span>
+        <span class="ctx-menu-item-left">${isOrdered ? DESKTOP_ICONS.organic : DESKTOP_ICONS.grid}<span>${isOrdered ? "Passa a vista organica" : "Passa a vista squadrata e ordinata"}</span></span>
       </button>
       <button type="button" class="ctx-menu-item" data-ctx="personalize">
         <span class="ctx-menu-item-left">${DESKTOP_ICONS.sliders}<span>Personalizza aspetto\u2026</span></span>
@@ -9525,8 +9558,11 @@ ${cmdOut}minos$ `;
     function renderSettingsSheet() {
       if (!settingsBackdropEl) return;
       const prof = getProfile();
-      const curShader = prof.styles?.shader_preset || "metaball-aurora";
-      const curTheme = prof.styles?.theme_mode || "dark";
+      const ct = desktopStore.cosmicTheme || {};
+      const isDark = ct.is_dark !== false;
+      const isFrosted = ct.is_frosted !== false;
+      const curAccent = (ct.accent_hex || "#63D0DF").toUpperCase();
+      const curRoundness = ct.roundness || "round";
       const curNav = prof.navigation?.lens_nav_style || "floating-pills";
       const curVoiceHints = prof.navigation?.show_voice_hints !== false;
       const splitPct = Math.round((prof.layout?.detail_split_ratio || 0.42) * 100);
@@ -9537,45 +9573,67 @@ ${cmdOut}minos$ `;
       if (tab === "appearance") {
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Carattere dell\u2019interfaccia</span><span>Zero configurazione</span></div>
+          <div class="settings-sec-label"><span>Disposizione spazio</span><span>1 clic</span></div>
           <div class="settings-grid-2">
             <button type="button" class="settings-card-opt ${!isOrdered ? "active" : ""}" data-set-mode="organic">
-              <div class="settings-opt-title">Organico e fluido</div>
-              <div class="settings-opt-sub">Superfici morbide rifrattive e transizioni spaziali continue</div>
+              <div class="settings-opt-title">Organica spaziale</div>
+              <div class="settings-opt-sub">Cluster fluido con transizioni continue</div>
             </button>
             <button type="button" class="settings-card-opt ${isOrdered ? "active" : ""}" data-set-mode="ordered">
-              <div class="settings-opt-title">Squadrato e ordinato</div>
-              <div class="settings-opt-sub">Griglia rigorosa a riquadri netti, zero animazioni superflue e 0% WebGL</div>
+              <div class="settings-opt-title">Squadrata e ordinata</div>
+              <div class="settings-opt-sub">Riquadri strutturati COSMIC e 0% WebGL</div>
             </button>
           </div>
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Tema colore</span><span>Contrasto garantito (WCAG AA)</span></div>
+          <div class="settings-sec-label"><span>Modalit\xE0 tema COSMIC</span><span>Sincronizzata con le app native</span></div>
           <div class="settings-grid-2">
-            <button type="button" class="settings-card-opt ${curTheme === "dark" ? "active" : ""}" data-set-theme="dark">
+            <button type="button" class="settings-card-opt ${isDark ? "active" : ""}" data-set-cosmic-dark="true">
               <div class="settings-opt-title">Scuro</div>
-              <div class="settings-opt-sub">Riposante e ad alto contrasto</div>
+              <div class="settings-opt-sub">Superfici COSMIC antracite (#1B1B1F)</div>
             </button>
-            <button type="button" class="settings-card-opt ${curTheme === "light" ? "active" : ""}" data-set-theme="light">
+            <button type="button" class="settings-card-opt ${!isDark ? "active" : ""}" data-set-cosmic-dark="false">
               <div class="settings-opt-title">Chiaro</div>
-              <div class="settings-opt-sub">Nitido per ambienti molto illuminati</div>
+              <div class="settings-opt-sub">Superfici COSMIC chiare (#F4F4F7)</div>
             </button>
           </div>
         </div>
 
-        ${!isOrdered ? `<div class="settings-section">
-                <div class="settings-sec-label"><span>Atmosfera sfondo</span></div>
-                <div class="settings-grid-2">
-                  ${studioPresets.map(
-          (p) => `
-                    <button type="button" class="settings-card-opt ${curShader === p.patch?.styles?.shader_preset ? "active" : ""}" data-set-preset="${escapeHtml(p.id)}">
-                      <div class="settings-opt-title">${escapeHtml(p.title)}</div>
-                      <div class="settings-opt-sub">${escapeHtml(p.reason)}</div>
-                    </button>`
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Colore di accento</span><span>Condiviso con COSMIC Files &amp; Terminale</span></div>
+          <div class="cosmic-swatch-row">
+            ${COSMIC_ACCENT_SWATCHES.map((sw) => {
+          const hex = (isDark ? sw.darkHex : sw.lightHex).toUpperCase();
+          const active = curAccent === sw.darkHex.toUpperCase() || curAccent === sw.lightHex.toUpperCase();
+          return `<button type="button" class="cosmic-swatch ${active ? "active" : ""}" data-set-accent="${hex}" title="${escapeHtml(sw.label)}" aria-label="${escapeHtml(sw.label)}" style="--sw:${hex};"></button>`;
+        }).join("")}
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Trasparenza, sfocatura e angoli (cosmic-comp)</span></div>
+          <button type="button" class="sys-toggle-row ${isFrosted ? "is-on" : ""}" id="settings-frosted-toggle">
+            <div>
+              <div class="sys-row-title">Effetto vetro smerigliato (Blur dual-Kawase)</div>
+              <div class="sys-row-sub">Sfocatura pannelli e finestre COSMIC (<code>is_frosted</code>)</div>
+            </div>
+            <span class="sys-pill-state">${isFrosted ? "Attivo" : "Opaco"}</span>
+          </button>
+          <div class="settings-grid-3" style="margin-top:4px;">
+            ${[
+          ["round", "Arrotondato", "16px"],
+          ["slightly_round", "Morbido", "8px"],
+          ["square", "Squadrato", "2px"]
+        ].map(
+          ([rid, label, hint]) => `
+              <button type="button" class="settings-card-opt ${curRoundness === rid ? "active" : ""}" data-set-roundness="${rid}">
+                <div class="settings-opt-title">${label}</div>
+                <div class="settings-opt-sub">Raggio ${hint}</div>
+              </button>`
         ).join("")}
-                </div>
-              </div>` : ""}
+          </div>
+        </div>
 
         <div class="settings-section">
           <div class="settings-sec-label"><span>Ripristino</span><span>Ctrl+Alt+R</span></div>
@@ -9654,9 +9712,9 @@ ${cmdOut}minos$ `;
       } else {
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Applicazioni Wayland native collegate a MinOS</span></div>
+          <div class="settings-sec-label"><span>Applicazioni Wayland native (cosmic-comp)</span></div>
           <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-            MinOS non reimplementa browser o file manager nel web: apre le vere applicazioni native nello Stage Wayland (<code>labwc</code>) e permette all\u2019agente di affiancarti via MCP o terminale POSIX.
+            MinOS avvia le vere applicazioni native su <code>cosmic-comp</code> condividendo tema, accento e sfocatura COSMIC, mentre l\u2019agente opera via MCP o POSIX.
           </div>
           <div class="settings-grid-2">
             ${NATIVE_APP_CATALOG.filter((a) => a.id !== "settings").map(
@@ -9707,29 +9765,36 @@ ${cmdOut}minos$ `;
       settingsBackdropEl.querySelectorAll("[data-set-mode]").forEach((b) => {
         b.onclick = () => setAppearanceMode(b.dataset.setMode);
       });
-      settingsBackdropEl.querySelectorAll("[data-set-theme]").forEach((b) => {
+      settingsBackdropEl.querySelectorAll("[data-set-cosmic-dark]").forEach((b) => {
         b.onclick = () => {
-          const mode = b.dataset.setTheme;
-          const patch = mode === "light" ? {
-            styles: {
-              theme_mode: "light",
-              shader_preset: "calm-paper",
-              palette: { bg_void: "#F5F3EE", text_primary: "#18181B", text_muted: "#52525B", accent_primary: "#0F766E" }
-            }
-          } : {
-            styles: {
-              theme_mode: "dark",
-              shader_preset: "metaball-aurora",
-              palette: { bg_void: "#05060C", text_primary: "#F3F6FC", text_muted: "#94A3B8", accent_primary: "#2EF2B8" }
-            }
-          };
-          applyUiAdaptation(patch, `Tema ${mode}`).then(renderSettingsSheet);
+          const nextDark = b.dataset.setCosmicDark === "true";
+          updateCosmicTheme({ is_dark: nextDark }, nextDark ? "Tema COSMIC Scuro" : "Tema COSMIC Chiaro").then(
+            renderSettingsSheet
+          );
         };
       });
-      settingsBackdropEl.querySelectorAll("[data-set-preset]").forEach((b) => {
+      settingsBackdropEl.querySelectorAll("[data-set-accent]").forEach((b) => {
         b.onclick = () => {
-          const p = studioPresets.find((x) => x.id === b.dataset.setPreset);
-          if (p) applyUiAdaptation(p.patch, p.reason).then(renderSettingsSheet);
+          updateCosmicTheme({ accent_hex: b.dataset.setAccent }, `Accento COSMIC ${b.dataset.setAccent}`).then(
+            renderSettingsSheet
+          );
+        };
+      });
+      const frostedBtn = settingsBackdropEl.querySelector("#settings-frosted-toggle");
+      if (frostedBtn) {
+        frostedBtn.onclick = () => {
+          const nextFrosted = !(desktopStore.cosmicTheme?.is_frosted !== false);
+          updateCosmicTheme(
+            { is_frosted: nextFrosted },
+            nextFrosted ? "Sfocatura COSMIC attiva" : "Superfici COSMIC opache"
+          ).then(renderSettingsSheet);
+        };
+      }
+      settingsBackdropEl.querySelectorAll("[data-set-roundness]").forEach((b) => {
+        b.onclick = () => {
+          updateCosmicTheme({ roundness: b.dataset.setRoundness }, `Angoli ${b.dataset.setRoundness}`).then(
+            renderSettingsSheet
+          );
         };
       });
       settingsBackdropEl.querySelectorAll("[data-set-nav]").forEach((b) => {
@@ -9852,13 +9917,13 @@ ${cmdOut}minos$ `;
       <div class="sys-row-list">
         ${dayEvents.length ? dayEvents.map(
         (ev) => `
-                <div class="cal-ev-item" style="--ev-col:${escapeHtml(ev.color)};">
+                <div class="cal-ev-item">
                   <div class="cal-ev-time">
                     <span>${escapeHtml(ev.time)} \u2013 ${escapeHtml(ev.endTime)}</span>
                     <span>${escapeHtml(ev.location)}</span>
                   </div>
                   <div class="cal-ev-title">${escapeHtml(ev.title)}</div>
-                  ${ev.canJoinCall ? `<button type="button" class="btn btn-primary" data-join-call="${escapeHtml(ev.id)}" style="align-self:flex-start;padding:4px 10px;font-size:11.5px;margin-top:2px;">Apri call nel Browser</button>` : ""}
+                  ${ev.canJoinCall ? `<button type="button" class="btn btn-primary" data-join-call="${escapeHtml(ev.id)}" style="align-self:flex-start;padding:4px 10px;font-size:11.5px;margin-top:2px;">Partecipa</button>` : ""}
                 </div>`
       ).join("") : '<div style="font-size:12px;color:var(--text-secondary);padding:4px 2px;">Nessun impegno in programma.</div>'}
       </div>
@@ -10192,46 +10257,34 @@ ${cmdOut}minos$ `;
       desktopStore.fullStage = Boolean(enabled);
       document.body.classList.toggle("mode-full-stage", desktopStore.fullStage);
       if (stageExpandBtn) {
-        stageExpandBtn.innerHTML = desktopStore.fullStage ? "\u2921 Affianca" : "\u2922 Tutto schermo";
+        stageExpandBtn.textContent = desktopStore.fullStage ? "Affianca" : "Espandi";
       }
     }
     if (stageExpandBtn) {
       stageExpandBtn.onclick = () => setFullStage(!desktopStore.fullStage);
     }
     function renderNativeAppStageAnchor(appSession, activity, mountContainer) {
-      const slotLabels = {
-        split_detail: "Affiancata nello Stage (labwc)",
-        full_stage: "Schermo intero Wayland",
-        corner_pip: "Picture-in-Picture in angolo (always-on-top)"
-      };
       const cmdPreview = [appSession.exec_program, ...appSession.exec_args || []].join(" ");
       mountContainer.innerHTML = `
       <div class="native-stage-anchor">
         <div class="docked-toolbar">
-          <div class="docked-toolbar-group">
-            <span class="app-pill-badge">Finestra Wayland nativa \xB7 ${escapeHtml(appSession.app_name)}</span>
-            <span class="source-tag">${escapeHtml(slotLabels[appSession.stage_slot] || appSession.stage_slot)}</span>
+          <div class="cosmic-segmented" role="group" aria-label="Posizione finestra">
+            <button type="button" class="cosmic-seg-btn ${appSession.stage_slot === "split_detail" ? "active" : ""}" data-wslot="split_detail">Affiancata</button>
+            <button type="button" class="cosmic-seg-btn ${appSession.stage_slot === "full_stage" ? "active" : ""}" data-wslot="full_stage">Schermo intero</button>
+            <button type="button" class="cosmic-seg-btn ${appSession.stage_slot === "corner_pip" ? "active" : ""}" data-wslot="corner_pip">PiP</button>
           </div>
-          <div class="docked-toolbar-group">
-            <button type="button" class="btn ${appSession.stage_slot === "split_detail" ? "btn-primary" : ""}" data-wslot="split_detail">Affianca</button>
-            <button type="button" class="btn ${appSession.stage_slot === "full_stage" ? "btn-primary" : ""}" data-wslot="full_stage">\u2922 Tutto schermo</button>
-            <button type="button" class="btn ${appSession.stage_slot === "corner_pip" ? "btn-primary" : ""}" data-wslot="corner_pip">Angolo PiP</button>
-            <button type="button" class="btn btn-pop" id="native-close-win">Chiudi finestra</button>
-          </div>
+          <button type="button" class="btn btn-pop" id="native-close-win">Chiudi finestra</button>
         </div>
 
         <div class="native-window-viewport">
-          <div class="native-win-icon">${DESKTOP_ICONS.window}</div>
-          <div class="native-win-title">${escapeHtml(appSession.app_name)}</div>
-          <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>
-          <div class="native-win-desc">
-            ${appSession.spawn_mode === "wayland_spawned" ? `Processo Wayland attivo (PID ${escapeHtml(appSession.pid)}) ancorato dal compositore in quest\u2019area.` : `In sessione Wayland (<code>labwc</code>), il compositore posiziona qui la vera finestra nativa di <strong>${escapeHtml(appSession.app_name)}</strong> senza bordi.`}
+          <div class="native-win-status">
+            ${appSession.spawn_mode === "wayland_spawned" ? `Finestra Wayland attiva su cosmic-comp \xB7 PID ${escapeHtml(appSession.pid)}` : `Area finestra Wayland gestita da cosmic-comp`}
           </div>
-          <div class="native-context-strip">
-            <span>Contesto agente attivo:</span>
-            <code>${escapeHtml(appSession.target || appSession.workspace_dir)}</code>
+          <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>
+          <div class="native-win-meta">
+            <span>Contesto condiviso: <code>${escapeHtml(appSession.target || appSession.workspace_dir)}</code></span>
             <span>\xB7</span>
-            <span>${appSession.supports_mcp ? " Ponte MCP diretto (craft.*)" : "Operazioni file via bash / POSIX"}</span>
+            <span>${appSession.supports_mcp ? "Ponte MCP attivo" : "Accesso POSIX attivo"}</span>
           </div>
         </div>
       </div>
@@ -10327,8 +10380,8 @@ ${cmdOut}minos$ `;
       liveSub: "Incrocio Teams e Mail di Davide",
       callout: "Torni esattamente\ndove avevi lasciato.",
       inspiration: {
-        title: "Ispirazione salvata",
-        body: "Nuova idea parcheggiata: \u201Canalizza report vocali\u201D.",
+        title: "In coda",
+        body: "Promemoria: \u201Canalizza report vocali\u201D.",
         btn: "Avvia in background",
         launched: false,
         targetId: "report-vocali"
@@ -10342,9 +10395,9 @@ ${cmdOut}minos$ `;
           status: "active",
           statusLabel: "Attivo",
           icon: "mail",
-          color: [0.16, 0.96, 0.72],
-          colorHex: "#2ef2b8",
-          glowHex: "#22d3ee",
+          color: [0.388, 0.816, 0.875],
+          colorHex: "#63d0df",
+          glowHex: "#63d0df",
           focus: 45,
           progress: 0.68,
           preview: "window",
@@ -11279,11 +11332,110 @@ ${cmdOut}minos$ `;
         console.warn("[MinOS] genUi init:", err);
       }
     }
+    function computeOnAccentLocal(hex) {
+      const [r, g, b] = hexToRgbVec3(hex || "#63D0DF");
+      const lin = (c) => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+      return lum > 0.3 ? "#111317" : "#FFFFFF";
+    }
+    function applyCosmicThemeToDom(ct) {
+      if (!ct) return;
+      Object.assign(desktopStore.cosmicTheme, ct);
+      const root = document.documentElement;
+      const isDark = ct.is_dark !== false;
+      const isFrosted = ct.is_frosted !== false;
+      const accent = ct.accent_hex || (isDark ? "#63D0DF" : "#006B77");
+      const onAccent = ct.on_accent_hex || computeOnAccentLocal(accent);
+      const roundness = ct.roundness || "round";
+      root.setAttribute("data-theme", isDark ? "dark" : "light");
+      root.setAttribute("data-frosted", isFrosted ? "true" : "false");
+      root.setAttribute("data-roundness", roundness);
+      root.style.setProperty("--cosmic-accent", accent);
+      root.style.setProperty("--cosmic-on-accent", onAccent);
+      if (ct.bg_color_hex) root.style.setProperty("--cosmic-bg", ct.bg_color_hex);
+      if (ct.primary_container_hex) root.style.setProperty("--cosmic-primary-container", ct.primary_container_hex);
+      if (ct.secondary_container_hex) root.style.setProperty("--cosmic-secondary-container", ct.secondary_container_hex);
+      if (ct.bg_component_hex) root.style.setProperty("--cosmic-component", ct.bg_component_hex);
+      root.style.setProperty("--cosmic-blur", `${isFrosted ? ct.glass_blur_px ?? 20 : 0}px`);
+      root.style.setProperty("--cosmic-surface-alpha", String(isFrosted ? ct.surface_alpha ?? 0.8 : 1));
+      if (ct.interface_font) {
+        root.style.setProperty(
+          "--font-sans",
+          `"${ct.interface_font}", "Fira Sans", system-ui, -apple-system, sans-serif`
+        );
+      }
+      if (ct.monospace_font) {
+        root.style.setProperty(
+          "--font-mono",
+          `"${ct.monospace_font}", "Fira Mono", ui-monospace, monospace`
+        );
+      }
+      state.isLightTheme = isDark ? 0 : 1;
+      state.bgCustomVec = hexToRgbVec3(ct.bg_color_hex || (isDark ? "#1B1B1F" : "#F4F4F7"));
+      const accVec = hexToRgbVec3(accent);
+      Object.values(state.rooms).forEach((rm) => {
+        const lead = rm.bubbles?.[0];
+        if (lead && !lead.isEmpty) {
+          lead.color = accVec;
+          lead.colorHex = accent;
+          lead.glowHex = accent;
+        }
+      });
+      fpsGovernor.wake("cosmic-theme", performance.now());
+    }
+    async function updateCosmicTheme(patch, reason = "Aggiornamento stile COSMIC") {
+      const next = { ...desktopStore.cosmicTheme, ...patch };
+      if (patch.is_dark !== void 0 && patch.is_dark !== desktopStore.cosmicTheme.is_dark) {
+        if (patch.is_dark) {
+          Object.assign(next, {
+            bg_color_hex: "#1B1B1F",
+            primary_container_hex: "#242429",
+            secondary_container_hex: "#2E2E34",
+            bg_component_hex: "#33333B",
+            text_tint_hex: "#F2F2F5",
+            neutral_tint_hex: "#A8A8B3"
+          });
+        } else {
+          Object.assign(next, {
+            bg_color_hex: "#F4F4F7",
+            primary_container_hex: "#FFFFFF",
+            secondary_container_hex: "#EAEAEF",
+            bg_component_hex: "#E1E1E8",
+            text_tint_hex: "#1B1B1F",
+            neutral_tint_hex: "#52525C"
+          });
+        }
+        if (!patch.accent_hex) {
+          const sw = COSMIC_ACCENT_SWATCHES.find(
+            (s) => s.darkHex.toUpperCase() === (desktopStore.cosmicTheme.accent_hex || "").toUpperCase() || s.lightHex.toUpperCase() === (desktopStore.cosmicTheme.accent_hex || "").toUpperCase()
+          );
+          next.accent_hex = sw ? patch.is_dark ? sw.darkHex : sw.lightHex : patch.is_dark ? "#63D0DF" : "#006B77";
+        }
+      }
+      if (next.accent_hex) {
+        next.on_accent_hex = computeOnAccentLocal(next.accent_hex);
+      }
+      applyCosmicThemeToDom(next);
+      rebuildBubbleNodes();
+      if (state.detailBubbleId) renderGenerativePanel();
+      try {
+        const res = await rpc.call("minosd.cosmic.update", { patch, reason });
+        if (res?.cosmic_theme) {
+          applyCosmicThemeToDom(res.cosmic_theme);
+        }
+        showToast(reason);
+      } catch {
+        showToast(reason);
+      }
+    }
     function syncFromDaemonSnapshot(snap) {
       if (!snap) return;
       state.snapshot = snap;
       if (snap.ui_profile) {
         profileEngine.applyProfile(snap.ui_profile);
+      }
+      if (snap.cosmic_theme) {
+        applyCosmicThemeToDom(snap.cosmic_theme);
       }
       if (snap.active_room_id && state.rooms[snap.active_room_id] && state.currentRoomId !== snap.active_room_id) {
         state.currentRoomId = snap.active_room_id;
@@ -11963,10 +12115,11 @@ ${cmdOut}minos$ `;
           ${ICONS[b.icon] || ICONS.sparkles}
           <div class="bubble-title">${escapeHtml3(b.title)}</div>
           <div class="bubble-status">
-            ${b.isEmpty ? "" : `<span class="bubble-status-dot" style="background:${b.colorHex};box-shadow:0 0 8px ${b.colorHex}"></span>`}
+            ${b.isEmpty ? "" : `<span class="bubble-status-dot" style="background:${b.colorHex}"></span>`}
             <span>${escapeHtml3(b.statusLabel)}</span>
           </div>
           ${b.isEmpty || !todos.length ? "" : `<span class="bubble-focus-chip">${usageRing(b.progress, 13, 2, b.colorHex)}${doneCount}/${todos.length}</span>`}
+          ${b.isEmpty ? "" : `<p class="bubble-summary">${escapeHtml3(b.summary || "")}</p>`}
           ${previewMarkup(b.preview, b.colorHex)}
         </div>`;
         const popBtn = el2.querySelector(".bubble-pop-btn");
@@ -12337,14 +12490,25 @@ ${cmdOut}minos$ `;
       }
     }
     async function resetOriginalOrganicUi() {
-      await rpc.call("minosd.ui.reset", { reason: "Ripristino Organic Focus originale" }).catch(() => {
+      await rpc.call("minosd.ui.reset", { reason: "Ripristino predefiniti COSMIC" }).catch(() => {
       });
-      document.documentElement.style.setProperty("--bg-void", "#05060c");
-      state.bgCustomVec = [0.02, 0.024, 0.047];
+      applyCosmicThemeToDom({
+        is_dark: true,
+        is_frosted: true,
+        accent_hex: "#63D0DF",
+        on_accent_hex: "#111317",
+        bg_color_hex: "#1B1B1F",
+        primary_container_hex: "#242429",
+        secondary_container_hex: "#2E2E34",
+        bg_component_hex: "#33333B",
+        roundness: "round",
+        glass_blur_px: 20,
+        surface_alpha: 0.8
+      });
       state.shaderPresetIdx = 0;
-      state.isLightTheme = 0;
       state.topology = "orbital-cluster";
-      showToast("Aspetto originale ripristinato");
+      rebuildBubbleNodes();
+      showToast("Stile COSMIC predefinito ripristinato");
     }
     function renderGlobalApprovals() {
       const slot = document.getElementById("global-approval-slot");
@@ -12529,8 +12693,8 @@ ${cmdOut}minos$ `;
           cls: "card-chart",
           html: `<div class="chart-head">
             <div style="display:flex;gap:16px;font-size:12px;">
-              <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:50%;background:${seriesA.color};box-shadow:0 0 8px ${seriesA.color};"></span>${escapeHtml3(seriesA.name)}</span>
-              <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:50%;background:${seriesB.color};box-shadow:0 0 8px ${seriesB.color};"></span>${escapeHtml3(seriesB.name)}</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:50%;background:${seriesA.color};"></span>${escapeHtml3(seriesA.name)}</span>
+              <span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:9px;height:9px;border-radius:50%;background:${seriesB.color};"></span>${escapeHtml3(seriesB.name)}</span>
             </div>
             <span class="source-tag">Live \xB7 ${escapeHtml3(unit)}</span>
           </div>
@@ -12594,16 +12758,7 @@ ${cmdOut}minos$ `;
         const doneCount = todos.filter((t) => t.done).length;
         const firstOpen = todos.find((t) => !t.done);
         head.title = b.title;
-        cards.push({
-          id: "pulse",
-          span: 2,
-          cls: "card-pulse",
-          html: `<div class="pulse-row">
-            <span class="pulse-ring">${usageRing(b.progress, 30, 3, b.colorHex)}<span class="pulse-stat"><em>${Math.round(b.progress * 100)}%</em>completato</span></span>
-            <span class="pulse-sep"></span>
-            <span class="pulse-stat"><em>${doneCount}/${todos.length}</em>task chiusi</span>
-          </div>`
-        });
+        head.subtitle = todos.length ? `${b.summary} \xB7 ${doneCount}/${todos.length} completati` : b.summary;
         todos.forEach((t) => {
           const st = t.done ? "done" : t === firstOpen ? "live" : "queued";
           const label = { done: "Fatto", live: "In corso", queued: "In coda" }[st];
@@ -12708,17 +12863,16 @@ ${cmdOut}minos$ `;
       const showKeys = state.lensNavStyle === "keybind-tabs";
       genTabs.innerHTML = state.lensNavStyle === "minimal-breadcrumbs" ? "" : b.openTabs.map(
         (id, idx) => `
-          <button type="button" class="lens ${id === view ? "active" : ""} ${id === state.freshTab ? "fresh" : ""}" data-tab="${escapeHtml3(id)}">
-            <span class="lens-dot"></span>${showKeys ? `<span class="lens-keybadge">\u2325${idx + 1}</span>` : ""}${escapeHtml3(tabLabel(b, id))}${id !== "todo" ? `<span class="lens-x" data-close="${escapeHtml3(id)}" title="Chiudi vista">\xD7</span>` : ""}
+          <button type="button" class="lens ${id === view ? "active" : ""}" data-tab="${escapeHtml3(id)}">
+            ${showKeys ? `<span class="lens-keybadge">\u2325${idx + 1}</span>` : ""}${escapeHtml3(tabLabel(b, id))}${id !== "todo" ? `<span class="lens-x" data-close="${escapeHtml3(id)}" title="Chiudi vista">\xD7</span>` : ""}
           </button>`
-      ).join("") + (b.openTabs.length === 1 ? '<span class="lens-hint">chiedi qualcosa e si apre una nuova vista</span>' : "");
+      ).join("");
       state.freshTab = null;
       if (view.startsWith("native-") && b.nativeApps?.[view] && desktopSurfaces) {
         teardownInteractiveLens();
         const appSession = b.nativeApps[view];
-        document.getElementById("gen-eyebrow-text").textContent = "Applicazione Wayland nativa \xB7 Stage labwc";
         document.getElementById("gen-title").textContent = appSession.app_name;
-        document.getElementById("gen-subtitle").textContent = appSession.target ? `${appSession.target} \xB7 collegata all\u2019attivit\xE0 ${b.title}` : `Ancorata dentro ${b.title} \xB7 l\u2019agente collabora via ${appSession.supports_mcp ? "MCP (craft.*)" : "bash / POSIX"}`;
+        document.getElementById("gen-subtitle").textContent = appSession.target ? `${appSession.target} \xB7 collegata a ${b.title}` : `Finestra Wayland su cosmic-comp in ${b.title}`;
         desktopSurfaces.renderNativeAppStageAnchor(appSession, b, genBody);
         return;
       }
@@ -12728,9 +12882,8 @@ ${cmdOut}minos$ `;
         if (state.mountedInteractiveKey === interactiveKey) return;
         teardownInteractiveLens();
         const mcpLens = view.startsWith("mcp-") ? b.mcpLenses[view] : null;
-        document.getElementById("gen-eyebrow-text").textContent = mcpLens ? "MCP App \xB7 superficie isolata SEP-1865" : TAB_META[view]?.eyebrow || "Hood Latch";
         document.getElementById("gen-title").textContent = mcpLens ? mcpLens.title : `${TAB_META[view]?.label} \xB7 ${b.title}`;
-        document.getElementById("gen-subtitle").textContent = mcpLens ? `Eseguita in sandbox isolata (${mcpLens.spec?.mcp_server || "minos-genui"}).` : view === "terminal" ? "Sessione PTY persistente nella directory di lavoro dell\u2019attivit\xE0." : "Eventi live trace.jsonl e selettore rapido harness.";
+        document.getElementById("gen-subtitle").textContent = mcpLens ? `Superficie isolata SEP-1865 (${mcpLens.spec?.mcp_server || "minos-genui"}).` : view === "terminal" ? "Sessione PTY persistente nella directory di lavoro dell\u2019attivit\xE0." : "Eventi live trace.jsonl e selettore rapido harness.";
         genBody.innerHTML = `<div class="board-canvas" id="board-canvas">
         <div class="board-card card-interactive enter" data-card="${escapeHtml3(view)}" data-span="2" style="position:relative;width:100%;min-height:360px;"></div>
       </div>`;
@@ -12772,7 +12925,6 @@ ${cmdOut}minos$ `;
       }
       teardownInteractiveLens();
       const { head, cards } = buildBoard(b, view);
-      document.getElementById("gen-eyebrow-text").textContent = head.eyebrow;
       document.getElementById("gen-title").textContent = head.title;
       document.getElementById("gen-subtitle").textContent = head.subtitle;
       const enter = state.boardEnter;
@@ -13023,6 +13175,22 @@ ${cmdOut}minos$ `;
       if (/(vista organica|interfaccia fluida|organico)/i.test(lower)) {
         desktopSurfaces?.setAppearanceMode("organic");
         return;
+      }
+      if (/(senza sfocatura|togli blur|superfici opache)/i.test(lower)) {
+        updateCosmicTheme({ is_frosted: false }, "Superfici COSMIC opache");
+        return;
+      }
+      if (/(vetro smerigliato|attiva sfocatura|attiva blur)/i.test(lower)) {
+        updateCosmicTheme({ is_frosted: true }, "Sfocatura COSMIC attiva");
+        return;
+      }
+      if (lower.includes("accento ")) {
+        const sw = COSMIC_ACCENT_SWATCHES.find((s) => lower.includes(s.label.toLowerCase()) || lower.includes(s.id));
+        if (sw) {
+          const hex = desktopStore.cosmicTheme?.is_dark !== false ? sw.darkHex : sw.lightHex;
+          updateCosmicTheme({ accent_hex: hex }, `Accento COSMIC: ${sw.label}`);
+          return;
+        }
       }
       if (lower === "impostazioni" || lower.includes("personalizza aspetto")) {
         desktopSurfaces?.openSettings("appearance");
@@ -13823,6 +13991,7 @@ ${cmdOut}minos$ `;
       getProfile: () => profileEngine.getProfile(),
       studioPresets: STUDIO_PRESETS,
       applyUiAdaptation,
+      updateCosmicTheme,
       resetOriginalOrganicUi,
       rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
       canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
