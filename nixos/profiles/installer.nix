@@ -29,6 +29,10 @@ let
   bundledRepo = if customRepo != null then customRepo else releaseArtifacts.bootstrapRepo;
   efiArch = releaseArtifacts.efiArch;
   efiBootUpper = lib.toUpper efiArch;
+  daedalBootTheme = import ../lib/daedal-grub-theme.nix {
+    inherit pkgs;
+    logoSvg = ../../docs/minos-logo.svg;
+  };
 
   installerPath = lib.makeBinPath [
     uxpBoot
@@ -223,28 +227,59 @@ let
 
     DISK_DESC="$(lsblk -dn -o SIZE,MODEL "$DISK" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || echo "$DISK")"
 
-    echo ""
-    echo "======================================================================"
-    echo "  MinOS Appliance Installer (Zero-Setup)"
-    echo "======================================================================"
-    echo "  Target Disk   : $DISK ($DISK_DESC)"
-    if [ "$HAS_TPM2" -eq 1 ]; then
-      echo "  Disk Security : TPM 2.0 Auto-Seal + 256-bit UXP Vault Recovery Key"
+    # Daedal / MinOS console styling (maps cleanly onto the Daedal console.colors palette)
+    if [ -t 1 ]; then
+      C_RESET=$'\033[0m'
+      C_BOLD=$'\033[1m'
+      C_DIM=$'\033[90m'
+      C_CYAN=$'\033[1;36m'
+      C_INDIGO=$'\033[1;34m'
+      C_GREEN=$'\033[1;32m'
+      C_AMBER=$'\033[1;33m'
+      C_RED=$'\033[1;31m'
+      C_WHITE=$'\033[1;37m'
     else
-      echo "  Disk Security : LUKS2 Passphrase Mode (no TPM 2.0 detected)"
+      C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_INDIGO="" C_GREEN="" C_AMBER="" C_RED="" C_WHITE=""
+    fi
+
+    step_start() {
+      printf "\n%s[%s/5]%s %s%s%s\n" "$C_CYAN" "$1" "$C_RESET" "$C_BOLD" "$2" "$C_RESET"
+    }
+    step_done() {
+      printf "  %s[OK]%s %s\n" "$C_GREEN" "$C_RESET" "$1"
+    }
+
+    if [ -t 1 ] && [ "$ASSUME_YES" -ne 1 ]; then
+      clear || true
+    fi
+
+    BUNDLED_GEN="$(jq -r '.latest_generation // 1' "$REPO_DIR/channels/${system}/stable.json" 2>/dev/null || echo 1)"
+    if [ "$HAS_TPM2" -eq 1 ]; then
+      SEC_SUMMARY="TPM 2.0 Auto-Seal + 256-bit UXP Vault Recovery Key"
+    else
+      SEC_SUMMARY="LUKS2 Passphrase Mode (no TPM 2.0 detected)"
     fi
     if [ "$SETUP_MODE" -eq 1 ] && [ "$ENROLL_SB" -eq 1 ]; then
-      echo "  Secure Boot   : On-Device Keygen + Automatic UEFI Setup Mode Enroll"
+      SB_SUMMARY="On-Device Keygen + Auto UEFI Setup Mode Enroll"
     else
-      echo "  Secure Boot   : On-Device Keygen + Staged (/boot/loader/keys/auto)"
+      SB_SUMMARY="On-Device Keygen + Staged (/boot/loader/keys/auto)"
     fi
-    BUNDLED_GEN="$(jq -r '.latest_generation // 1' "$REPO_DIR/channels/${system}/stable.json" 2>/dev/null || echo 1)"
-    echo "  OS Release    : Generation $BUNDLED_GEN (OS Publisher ML-DSA-65 verified)"
-    echo "======================================================================"
+
+    echo ""
+    printf "%s┌──────────────────────────────────────────────────────────────────────┐%s\n" "$C_INDIGO" "$C_RESET"
+    printf "%s│%s  %sMinOS%s %s·%s %sDaedal Zero-Setup Appliance Installer%s                         %s│%s\n" \
+      "$C_INDIGO" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_WHITE" "$C_RESET" "$C_INDIGO" "$C_RESET"
+    printf "%s├──────────────────────────────────────────────────────────────────────┤%s\n" "$C_INDIGO" "$C_RESET"
+    printf "%s│%s  %sTarget Disk%s   : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "$DISK ($DISK_DESC)" "$C_INDIGO" "$C_RESET"
+    printf "%s│%s  %sDisk Security%s : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "$SEC_SUMMARY" "$C_INDIGO" "$C_RESET"
+    printf "%s│%s  %sSecure Boot%s   : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "$SB_SUMMARY" "$C_INDIGO" "$C_RESET"
+    printf "%s│%s  %sOS Release%s    : %-51.51s %s│%s\n" "$C_INDIGO" "$C_RESET" "$C_DIM" "$C_RESET" "Generation $BUNDLED_GEN (OS Publisher ML-DSA-65 verified)" "$C_INDIGO" "$C_RESET"
+    printf "%s└──────────────────────────────────────────────────────────────────────┘%s\n" "$C_INDIGO" "$C_RESET"
     echo ""
 
     if [ "$ASSUME_YES" -ne 1 ]; then
-      printf "Deploy MinOS to %s? ALL EXISTING DATA ON THIS DISK WILL BE ERASED [y/N]: " "$DISK"
+      printf "%s!%s Deploy MinOS to %s%s%s? %sALL EXISTING DATA ON THIS DISK WILL BE ERASED%s [y/N]: " \
+        "$C_AMBER" "$C_RESET" "$C_BOLD" "$DISK" "$C_RESET" "$C_AMBER" "$C_RESET"
       read -r confirm
       case "$confirm" in
         y|Y|yes|YES) ;;
@@ -255,14 +290,22 @@ let
       esac
     fi
 
+    INSTALL_LOG="/run/minos-install.log"
+    : > "$INSTALL_LOG"
+
     TMP_PASS="$(mktemp /run/minos-luks-XXXXXX)"
     TMP_FIRSTBOOT="$(mktemp /run/minos-fb-XXXXXX)"
     chmod 0600 "$TMP_PASS" "$TMP_FIRSTBOOT"
     cleanup() {
+      rc=$?
       rm -f "$TMP_PASS" "$TMP_FIRSTBOOT"
       umount /mnt/minos-install/esp 2>/dev/null || true
       umount /mnt/minos-install/state 2>/dev/null || true
       cryptsetup close minos-install-state 2>/dev/null || true
+      if [ "$rc" -ne 0 ] && [ -s "$INSTALL_LOG" ]; then
+        printf "\n%s[ERR]%s Installer failed (exit %d). Recent log (%s):\n" "$C_RED" "$C_RESET" "$rc" "$INSTALL_LOG" >&2
+        tail -n 20 "$INSTALL_LOG" >&2 || true
+      fi
     }
     trap cleanup EXIT
 
@@ -287,12 +330,12 @@ let
           unset p1 p2
           break
         fi
-        echo "Passphrases did not match or were empty; please try again."
+        printf "%sPassphrases did not match or were empty; please try again.%s\n" "$C_RED" "$C_RESET"
       done
     fi
 
     # 1. Partition target disk: p1 = 1 GiB FAT32 ESP (MINOS-ESP), p2 = remaining LUKS2/XFS (MINOS-STATE)
-    echo "[1/5] Partitioning $DISK (1 GiB ESP + LUKS2/XFS state)..."
+    step_start 1 "Partitioning $DISK (1 GiB ESP + LUKS2/XFS state)..."
     wipefs -af "$DISK" >/dev/null
     sgdisk --zap-all "$DISK" >/dev/null
     parted -s "$DISK" \
@@ -320,9 +363,10 @@ let
     done
 
     mkfs.vfat -F 32 -n MINOS-ESP "$ESP_PART" >/dev/null
+    step_done "GPT layout created ($ESP_PART + $STATE_PART)"
 
     # 2. Format LUKS2 container + XFS (reflink=1)
-    echo "[2/5] Formatting LUKS2 container + XFS (reflink=1) on $STATE_PART..."
+    step_start 2 "Formatting LUKS2 container + XFS (reflink=1) on $STATE_PART..."
     cryptsetup luksFormat \
       --type luks2 \
       --batch-mode \
@@ -345,9 +389,10 @@ let
     mkdir -p /mnt/minos-install/state /mnt/minos-install/esp
     mount -t xfs -o noatime /dev/mapper/minos-install-state /mnt/minos-install/state
     mount -t vfat -o umask=0077 "$ESP_PART" /mnt/minos-install/esp
+    step_done "Encrypted LUKS2 + XFS state mounted"
 
     # 3. Generate on-device UEFI Secure Boot PK/KEK/db keys inside encrypted /mnt/state
-    echo "[3/5] Generating unique on-device UEFI Secure Boot keys..."
+    step_start 3 "Generating unique on-device UEFI Secure Boot keys..."
     mkdir -p /mnt/minos-install/esp/EFI/BOOT /mnt/minos-install/esp/EFI/systemd /mnt/minos-install/esp/EFI/Linux /mnt/minos-install/esp/loader
     if [ -r "$REPO_DIR/ukis/systemd-boot${efiArch}.efi" ]; then
       BOOT_EFI="$REPO_DIR/ukis/systemd-boot${efiArch}.efi"
@@ -367,46 +412,55 @@ let
     if [ "$HAS_TPM2" -eq 1 ]; then
       SB_ARGS+=(--tpm2-sealed --recovery-key-file "$TMP_PASS")
     fi
-    uxp-boot init-device-sb "''${SB_ARGS[@]}"
+    SB_OUT="$(uxp-boot init-device-sb "''${SB_ARGS[@]}" 2>&1 | tee -a "$INSTALL_LOG")"
+    SB_POSTURE="$(printf '%s\n' "$SB_OUT" | grep '^secure_boot_posture=' | tail -n1 || true)"
+    step_done "Device PK/KEK/db generated ''${SB_POSTURE:+($SB_POSTURE)}"
 
     # 4. Verify OS Release Publisher ML-DSA-65 signature & seed bundled generation (locally PE-signing UKIs with device db.key)
-    echo "[4/5] Verifying OS Publisher ML-DSA-65 release & locally signing Generation $BUNDLED_GEN UKIs..."
+    step_start 4 "Verifying OS Publisher ML-DSA-65 release & hydrating Generation $BUNDLED_GEN..."
     uxp-boot seed-install \
       --repo "$REPO_DIR" \
       --state /mnt/minos-install/state \
       --esp /mnt/minos-install/esp \
-      --pubkey "$REPO_DIR/publisher.pub"
+      --pubkey "$REPO_DIR/publisher.pub" | tee -a "$INSTALL_LOG" >/dev/null
 
     if [ "$HAS_TPM2" -eq 1 ]; then
       install -m 0600 "$TMP_FIRSTBOOT" /mnt/minos-install/esp/EFI/Linux/.firstboot-tpm2.key
     fi
+    step_done "Generation $BUNDLED_GEN verified, signed & blessed"
 
     # 5. Stage public Secure Boot keys onto ESP & auto-enroll into UEFI NVRAM if BIOS is in Setup Mode
-    echo "[5/5] Finalizing Secure Boot enrollment & graphical first-boot onboarding..."
+    step_start 5 "Finalizing Secure Boot enrollment & first-boot onboarding..."
     if [ "$ENROLL_SB" -eq 1 ]; then
-      uxp-boot init-device-sb "''${SB_ARGS[@]}" --enroll-nvram
+      uxp-boot init-device-sb "''${SB_ARGS[@]}" --enroll-nvram >> "$INSTALL_LOG" 2>&1
     fi
 
     sync
+    step_done "Secure Boot staged & filesystems synced"
+
     echo ""
-    echo "======================================================================"
-    echo "  MinOS Generation $BUNDLED_GEN deployed to $DISK!"
-    echo "======================================================================"
+    printf "%s┌──────────────────────────────────────────────────────────────────────┐%s\n" "$C_GREEN" "$C_RESET"
+    printf "%s│%s  %s[OK]%s %sMinOS Generation %-2s deployed to %-29s%s %s│%s\n" \
+      "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_WHITE" "$BUNDLED_GEN" "$DISK!" "$C_RESET" "$C_GREEN" "$C_RESET"
+    printf "%s└──────────────────────────────────────────────────────────────────────┘%s\n" "$C_GREEN" "$C_RESET"
     if [ -n "$RECOVERY_KEY_GENERATED" ]; then
       echo ""
-      echo "  LUKS2 Recovery Key (automatically escrowed to your UXP Fabric when"
-      echo "  you pair on first boot — snap a photo as an offline backup):"
-      echo ""
-      echo "    $RECOVERY_KEY_GENERATED"
-      echo ""
+      printf "%s┌──────────────────────────────────────────────────────────────────────┐%s\n" "$C_CYAN" "$C_RESET"
+      printf "%s│%s  %sLUKS2 Recovery Key%s %s(snap a photo as an offline backup)%s              %s│%s\n" \
+        "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+      printf "%s│%s  %s%-66s%s  %s│%s\n" "$C_CYAN" "$C_RESET" "$C_AMBER" "$RECOVERY_KEY_GENERATED" "$C_RESET" "$C_CYAN" "$C_RESET"
+      printf "%s│%s  %sAutomatically escrowed to your UXP Fabric on first-boot pairing.%s    %s│%s\n" \
+        "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+      printf "%s└──────────────────────────────────────────────────────────────────────┘%s\n" "$C_CYAN" "$C_RESET"
     fi
-    echo "  On first boot, MinOS will open COSMIC onboarding to create your"
-    echo "  encrypted home account, pair with your UXP Fabric, and escrow your"
-    echo "  hardware vault keys."
-    echo "======================================================================"
+    echo ""
+    printf "  %sOn first boot, MinOS will open COSMIC onboarding to create your%s\n" "$C_DIM" "$C_RESET"
+    printf "  %sencrypted home account, pair with your UXP Fabric, and escrow your%s\n" "$C_DIM" "$C_RESET"
+    printf "  %shardware vault keys.%s\n" "$C_DIM" "$C_RESET"
+    echo ""
 
     if [ "$AUTO_REBOOT" -eq 1 ] && [ "$ASSUME_YES" -ne 1 ]; then
-      printf "\nUnplug the USB installer stick and press Enter to reboot (or type 's' for shell): "
+      printf "%sUnplug the USB installer stick and press Enter to reboot%s (or type 's' for shell): " "$C_CYAN" "$C_RESET"
       read -r post_action
       if [ "$post_action" != "s" ] && [ "$post_action" != "S" ]; then
         systemctl reboot
@@ -426,6 +480,36 @@ in
   networking.hostName = "minos-installer";
   networking.networkmanager.enable = true;
   networking.wireless.enable = lib.mkForce false;
+
+  # Brand the USB stick bootloader & ISO metadata with MinOS / Daedal theming
+  system.nixos.distroName = "MinOS";
+  system.nixos.distroId = "minos";
+  isoImage.isoBaseName = "minos-installer";
+  isoImage.volumeID = lib.mkForce "MINOS_INSTALLER";
+  isoImage.appendToMenuLabel = " (Zero-Setup Appliance Installer)";
+  isoImage.grubTheme = daedalBootTheme.grubTheme;
+  isoImage.efiSplashImage = daedalBootTheme.efiSplashImage;
+  isoImage.splashImage = daedalBootTheme.biosSplashImage;
+
+  # Daedal dark palette on the Linux framebuffer console (tty1)
+  console.colors = [
+    "0B0E14" # 0  black (Daedal Void)
+    "F87171" # 1  red (Rose)
+    "34D399" # 2  green (Emerald)
+    "FBBF24" # 3  yellow (Amber)
+    "5E71EC" # 4  blue (MinOS Indigo)
+    "A78BFA" # 5  magenta (Violet)
+    "3AB1F3" # 6  cyan (MinOS Cyan)
+    "E2E8F0" # 7  white (Slate-200)
+    "64748B" # 8  bright black (Muted)
+    "FB7185" # 9  bright red
+    "6EE7B7" # 10 bright green
+    "FDE68A" # 11 bright yellow
+    "818CF8" # 12 bright blue
+    "C4B5FD" # 13 bright magenta
+    "38BDF8" # 14 bright cyan (Daedal Sky)
+    "F8FAFC" # 15 bright white (Primary Text)
+  ];
 
   boot.kernelPackages = pkgs.linuxPackages_latest;
   boot.supportedFilesystems = lib.mkForce [

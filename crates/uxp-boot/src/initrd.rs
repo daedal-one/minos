@@ -104,6 +104,22 @@ impl CasStore {
         Ok(cid)
     }
 
+    /// Write a blob whose BLAKE3 CID has already been verified by the caller, deferring fsync
+    /// until `sync_store()` is called after a bulk hydration pass.
+    pub fn write_preverified_blob_unsynced(
+        &self,
+        cid_hex: &str,
+        data: &[u8],
+    ) -> Result<(), BootError> {
+        let path = self.blob_path(cid_hex);
+        crate::atomic_write_bytes_unsynced(&path, data)
+    }
+
+    /// Flush all bulk-written blobs and shard directories on the backing filesystem.
+    pub fn sync_store(&self) -> Result<(), BootError> {
+        crate::sync_filesystem(&self.blobs_dir)
+    }
+
     /// Read a blob by its 32-byte CID and verify its BLAKE3 digest before returning bytes.
     /// Fails closed with `BootError::IntegrityMismatch` if tampered.
     pub fn read_verified_blob(&self, cid: &[u8; 32]) -> Result<Vec<u8>, BootError> {
@@ -124,6 +140,18 @@ impl CasStore {
 
     pub fn ensure_shard_dirs(&self) -> Result<(), BootError> {
         fs::create_dir_all(&self.blobs_dir).map_err(|e| BootError::io(&self.blobs_dir, e))?;
+        for byte in 0u8..=255 {
+            let shard = self.blobs_dir.join(format!("{byte:02x}"));
+            if !shard.exists() {
+                fs::create_dir(&shard).or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        Ok(())
+                    } else {
+                        Err(BootError::io(&shard, e))
+                    }
+                })?;
+            }
+        }
         Ok(())
     }
 }
