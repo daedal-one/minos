@@ -404,6 +404,95 @@ html[data-theme="light"] .sys-chip { background: rgba(15, 23, 42, 0.04); }
   background: rgba(46, 242, 184, 0.14);
   border-color: rgba(46, 242, 184, 0.38);
 }
+.sys-row-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sys-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+html[data-theme="light"] .sys-toggle-row { background: rgba(15, 23, 42, 0.04); }
+.sys-toggle-row:hover { background: rgba(255, 255, 255, 0.08); }
+.sys-toggle-row.is-on {
+  background: rgba(46, 242, 184, 0.11);
+  border-color: rgba(46, 242, 184, 0.34);
+}
+.sys-row-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.sys-row-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.sys-toggle-row.is-on .sys-row-icon {
+  background: rgba(46, 242, 184, 0.2);
+  color: #7dfce0;
+}
+html[data-theme="light"] .sys-toggle-row.is-on .sys-row-icon { color: #059669; }
+.sys-row-title {
+  font-size: 12.5px;
+  font-weight: 540;
+  line-height: 1.2;
+}
+.sys-row-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.25;
+  margin-top: 1px;
+}
+.sys-pill-state {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.sys-toggle-row.is-on .sys-pill-state { color: #7dfce0; }
+html[data-theme="light"] .sys-toggle-row.is-on .sys-pill-state { color: #059669; }
+.sys-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+html[data-theme="light"] .sys-device-row {
+  background: rgba(15, 23, 42, 0.035);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+.sys-slider {
+  width: 100%;
+  accent-color: #2ef2b8;
+  cursor: pointer;
+}
+.status-icon-btn.is-muted {
+  opacity: 0.48;
+}
 
 /* =====================================================================
    Toast (top center, never overlaps bubbles)

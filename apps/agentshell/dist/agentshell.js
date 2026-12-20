@@ -9386,6 +9386,7 @@ ${cmdOut}minos$ `;
   uniform int   u_preset;
   uniform float u_isLight;
   uniform vec3  u_bgCustom;
+  uniform float u_clusterMix;
 
   out vec4 fragColor;
 
@@ -9408,50 +9409,59 @@ ${cmdOut}minos$ `;
     );
   }
 
-  float mapCluster(vec2 p, out vec3 blendCol, out float rimEnergy, out float isHub) {
+  float mapCluster(vec2 p, out vec3 blendCol, out float rimEnergy, out vec4 septumInfo) {
     float minDim = min(u_res.x, u_res.y);
-    float smoothK = minDim * mix(0.064, 0.04, u_detail);
-    if (u_preset == 1 || u_preset == 3) smoothK *= 0.55;
+    // Crisp bubble-to-bubble valleys so each of the 5 bubbles keeps an unmistakable round dome
+    float smoothK = minDim * mix(mix(0.052, 0.028, u_clusterMix), 0.034, u_detail);
+    if (u_preset == 1 || u_preset == 3) smoothK *= 0.6;
 
     float d = 1e6;
-    vec3 colAcc = vec3(0.42, 0.72, 1.0) * 0.05;
-    float wAcc = 0.05;
-    float eAcc = 0.05;
-    float dHub = 1e6;
-
-    if (u_hub.z > 2.0 * u_dpr) {
-      vec2 dh = p - u_hub.xy;
-      float angH = atan(dh.y, dh.x);
-      float wobbleH = (sin(angH * 4.0 + u_time * 2.4) * (1.2 + u_audio * 10.0)
-                     + cos(angH * 7.0 - u_time * 3.1) * (u_audio * 5.0)) * u_dpr;
-      dHub = length(dh) - (u_hub.z + wobbleH);
-      d = dHub;
-      colAcc += vec3(0.42, 0.72, 1.0) * 0.25;
-      wAcc += 0.25;
-      eAcc += (0.35 + u_audio * 0.9) * 0.25;
-    }
+    float best1 = 1e6;
+    float best2 = 1e6;
+    vec3 bestCol1 = vec3(0.5);
+    vec3 bestCol2 = vec3(0.5);
+    vec3 colAcc = vec3(0.42, 0.72, 1.0) * 0.03;
+    float wAcc = 0.03;
+    float eAcc = 0.03;
 
     for (int i = 0; i < 5; i++) {
       float br = u_bubbles[i].z;
       if (br < 2.0 * u_dpr) continue;
       vec2 dv = p - u_bubbles[i].xy;
+      float centerDist = length(dv);
       float ang = atan(dv.y, dv.x);
       float wobScale = smoothstep(32.0 * u_dpr, 88.0 * u_dpr, br);
-      float wob = (sin(ang * 3.0 + u_time * (0.9 + float(i) * 0.23) + float(i) * 1.4)
-                  * (1.6 + u_bands[i] * 7.5 + u_hover[i] * 2.4)) * u_dpr * wobScale;
-      float di = length(dv) - (br + wob);
+      // Smooth surface-tension harmonics (2theta + 3theta buoyant squish, never jagged noise)
+      float wob = (sin(ang * 2.0 + u_time * (0.82 + float(i) * 0.17) + float(i) * 1.4) * mix(1.8, 4.2, u_clusterMix)
+                  + cos(ang * 3.0 - u_time * (0.64 + float(i) * 0.14) + float(i) * 2.1) * mix(0.8, 2.2, u_clusterMix)
+                  + sin(ang * 3.0 + u_time * 1.3) * (u_bands[i] * 6.5 + u_hover[i] * 2.8)) * u_dpr * wobScale;
+      float di = centerDist - (br + wob);
 
-      float w = exp(-max(di, -br) / (minDim * 0.095));
+      if (di < best1) {
+        best2 = best1;
+        bestCol2 = bestCol1;
+        best1 = di;
+        bestCol1 = u_colors[i];
+      } else if (di < best2) {
+        best2 = di;
+        bestCol2 = u_colors[i];
+      }
+
+      float w = exp(-max(di, -br * 0.45) / (minDim * 0.068));
       colAcc += u_colors[i] * w;
       wAcc += w;
       eAcc += (u_bubbles[i].w + u_focus[i] * 0.45 + u_hover[i] * 0.55 + u_bands[i] * 0.85) * w;
 
-      d = (d > 1e5) ? di : smin(d, di, smoothK * (0.85 + 0.2 * u_audio));
+      d = (d > 1e5) ? di : smin(d, di, smoothK * (0.88 + 0.18 * u_audio));
     }
 
     blendCol = colAcc / max(wAcc, 0.0001);
     rimEnergy = eAcc / max(wAcc, 0.0001);
-    isHub = (u_hub.z > 4.0 * u_dpr) ? smoothstep(u_hub.z * 0.45, -u_hub.z * 0.25, dHub) : 0.0;
+    // Delicate Plateau soap-film septum ONLY along the shared membrane between two touching bubbles
+    float contactDepth = smoothstep(8.0 * u_dpr, -18.0 * u_dpr, max(best1, best2));
+    // Soften right at the 3-way center vertex so lines meet delicately without a bright hot-spot
+    float filmLine = exp(-abs(best1 - best2) / (1.55 * u_dpr)) * contactDepth;
+    septumInfo = vec4(mix(bestCol1, bestCol2, 0.5), filmLine * 0.65);
     return d;
   }
 
@@ -9535,59 +9545,64 @@ ${cmdOut}minos$ `;
 
     vec3 blendCol;
     float rimEnergy;
-    float isHub;
-    float d = mapCluster(frag, blendCol, rimEnergy, isHub);
+    vec4 septumInfo;
+    float d = mapCluster(frag, blendCol, rimEnergy, septumInfo);
     float dPx = d / u_dpr;
 
     vec2 eps = vec2(2.5 * u_dpr, 0.0);
-    vec3 tmpC; float tmpE; float tmpH;
-    float gx = mapCluster(frag + eps.xy, tmpC, tmpE, tmpH) - mapCluster(frag - eps.xy, tmpC, tmpE, tmpH);
-    float gy = mapCluster(frag + eps.yx, tmpC, tmpE, tmpH) - mapCluster(frag - eps.yx, tmpC, tmpE, tmpH);
+    vec3 tmpC; float tmpE; vec4 tmpS;
+    float gx = mapCluster(frag + eps.xy, tmpC, tmpE, tmpS) - mapCluster(frag - eps.xy, tmpC, tmpE, tmpS);
+    float gy = mapCluster(frag + eps.yx, tmpC, tmpE, tmpS) - mapCluster(frag - eps.yx, tmpC, tmpE, tmpS);
     vec2 N = normalize(vec2(gx, gy) + 1e-5);
 
-    vec2 lightDir = normalize(vec2(u_mouse.x - 0.5, 0.5 - u_mouse.y) * 0.9 + vec2(-0.35, 0.75));
-    float spec = pow(max(dot(N, lightDir), 0.0), 3.0);
-    float spec2 = pow(max(dot(N, -lightDir), 0.0), 5.0);
+    vec2 lightDir = normalize(vec2(u_mouse.x - 0.5, 0.5 - u_mouse.y) * 0.9 + vec2(-0.38, 0.78));
+    float spec = pow(max(dot(N, lightDir), 0.0), 4.0);
+    float spec2 = pow(max(dot(N, -lightDir), 0.0), 6.0);
 
     vec3 col = bg;
 
     if (dPx > -4.0 && u_isLight < 0.5) {
-      float haloWide = exp(-max(d, 0.0) / (minDim * 0.088)) * 0.36;
-      float haloTight = exp(-max(d, 0.0) / (minDim * 0.022)) * 0.56;
-      col += blendCol * (haloWide + haloTight) * (0.62 + rimEnergy * 0.62 + u_audio * 0.45);
+      float haloWide = exp(-max(d, 0.0) / (minDim * 0.072)) * 0.30;
+      float haloTight = exp(-max(d, 0.0) / (minDim * 0.019)) * 0.52;
+      col += blendCol * (haloWide + haloTight) * (0.58 + rimEnergy * 0.58 + u_audio * 0.45);
     }
 
     float insideMask = smoothstep(1.5, -1.5, dPx);
     if (insideMask > 0.001) {
-      float depth = clamp(-d / (minDim * 0.14), 0.0, 1.0);
-      vec3 behind = drawAurora(uv - N * 0.018 * (1.0 - depth), frag - N * 10.0);
-      vec3 interiorTint = (u_isLight > 0.5) ? vec3(0.99, 0.99, 1.0) : vec3(0.028, 0.036, 0.068);
-      vec3 glassBase = mix(behind * (u_isLight > 0.5 ? 0.96 : 0.78), interiorTint, 0.62 + depth * 0.24);
+      float depth = clamp(-d / (minDim * 0.13), 0.0, 1.0);
+      // Airy, translucent soap-bubble refraction instead of heavy dark solid spheres
+      vec3 behind = drawAurora(uv - N * 0.022 * (1.0 - depth * 0.7), frag - N * 12.0);
+      vec3 interiorTint = (u_isLight > 0.5) ? vec3(0.99, 0.99, 1.0) : vec3(0.032, 0.042, 0.078);
+      vec3 glassBase = mix(behind * (u_isLight > 0.5 ? 0.97 : 0.88), interiorTint, 0.42 + depth * 0.20);
 
-      float innerGlow = exp(d / (minDim * 0.048)) * (0.55 + rimEnergy * 0.45);
-      vec3 iriShift = 0.5 + 0.5 * cos(vec3(0.0, 2.094, 4.188) + atan(N.y, N.x) * 1.4 + u_time * 0.38);
-      vec3 tintedRim = mix(blendCol, iriShift * 0.9 + 0.25, 0.22);
+      float innerGlow = exp(d / (minDim * 0.038)) * (0.52 + rimEnergy * 0.46);
+      vec3 iriShift = 0.5 + 0.5 * cos(vec3(0.0, 2.094, 4.188) + atan(N.y, N.x) * 1.6 + u_time * 0.36);
+      vec3 tintedRim = mix(blendCol, iriShift * 0.95 + 0.25, 0.30);
 
-      glassBase += tintedRim * innerGlow * (u_isLight > 0.5 ? 0.22 : 0.56);
-      glassBase += mix(blendCol, vec3(1.0), 0.6) * spec * innerGlow * 0.42;
-      glassBase += blendCol * spec2 * innerGlow * 0.22;
+      glassBase += tintedRim * innerGlow * (u_isLight > 0.5 ? 0.24 : 0.58);
+      // Soap-bubble crescent specular reflection near rim
+      float rimBand = exp(d / (minDim * 0.026));
+      glassBase += mix(blendCol, vec3(1.0), 0.72) * spec * rimBand * 0.62;
+      glassBase += mix(iriShift, blendCol, 0.5) * spec2 * rimBand * 0.28;
 
-      if (u_hub.z > 4.0 * u_dpr) {
-        float hubDist = abs(length(frag - u_hub.xy) - u_hub.z) / u_dpr;
-        float hubRing = exp(-hubDist * 0.24) * (0.78 + u_audio * 1.1)
-                      + exp(-hubDist * 0.07) * (0.36 + u_audio * 0.6);
-        glassBase += mix(vec3(0.32, 0.85, 1.0), vec3(0.75, 0.55, 1.0), 0.4 + 0.3 * sin(u_time * 0.9)) * hubRing * isHub * 0.82;
+      // Shared soap-film septum wall ONLY where two bubbles actually press against each other
+      if (septumInfo.w > 0.005) {
+        vec3 septumCol = mix(septumInfo.rgb, vec3(0.94, 0.99, 1.0), 0.42);
+        glassBase += septumCol * septumInfo.w * (u_isLight > 0.5 ? 0.35 : 0.62);
       }
 
       col = mix(col, glassBase, insideMask);
     }
 
-    for (int i = 0; i < 5; i++) {
-      float br = u_bubbles[i].z;
-      if (br < 4.0 * u_dpr) continue;
-      float bDist = abs(length(frag - u_bubbles[i].xy) - br) / u_dpr;
-      float crease = exp(-bDist * 0.44) * 0.22 * (0.55 + u_focus[i] * 0.5 + u_hover[i] * 0.6 + u_bands[i] * 0.7);
-      col += u_colors[i] * crease * (u_isLight > 0.5 ? 0.45 : 1.0);
+    if (u_clusterMix < 0.99) {
+      float sphereVis = 1.0 - u_clusterMix;
+      for (int i = 0; i < 5; i++) {
+        float br = u_bubbles[i].z;
+        if (br < 4.0 * u_dpr) continue;
+        float bDist = abs(length(frag - u_bubbles[i].xy) - br) / u_dpr;
+        float crease = exp(-bDist * 0.44) * 0.20 * (0.55 + u_focus[i] * 0.5 + u_hover[i] * 0.6 + u_bands[i] * 0.7);
+        col += u_colors[i] * crease * sphereVis * (u_isLight > 0.5 ? 0.45 : 1.0);
+      }
     }
 
     float outerRim = exp(-abs(dPx) * 0.38) * (0.78 + u_audio * 0.3);
@@ -9627,11 +9642,11 @@ ${cmdOut}minos$ `;
   }
 `;
   var SLOT_LAYOUT = [
-    { angle: -Math.PI * 0.5, dist: 0.99, size: 1.03 },
-    { angle: -Math.PI * 0.89, dist: 1.02, size: 0.97 },
-    { angle: -Math.PI * 0.11, dist: 1.01, size: 0.96 },
-    { angle: Math.PI * 0.71, dist: 0.99, size: 0.95 },
-    { angle: Math.PI * 0.29, dist: 0.98, size: 0.92 }
+    { angle: -Math.PI * 0.5, dist: 0.81, size: 1.03 },
+    { angle: -Math.PI * 0.89, dist: 0.85, size: 0.97 },
+    { angle: -Math.PI * 0.11, dist: 0.84, size: 0.96 },
+    { angle: Math.PI * 0.7, dist: 0.82, size: 0.95 },
+    { angle: Math.PI * 0.3, dist: 0.81, size: 0.93 }
   ];
   var lerp = (a, b, t) => a + (b - a) * t;
   var escapeHtml2 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -9666,7 +9681,9 @@ ${cmdOut}minos$ `;
     const genBody = document.getElementById("gen-body");
     const genTabs = document.getElementById("gen-tabs");
     const roomPopover = document.getElementById("room-popover");
-    const uxpPopover = document.getElementById("uxp-popover");
+    const networkPopover = document.getElementById("network-popover");
+    const devicesPopover = document.getElementById("devices-popover");
+    const audioPopover = document.getElementById("audio-popover");
     const appearancePopover = document.getElementById("appearance-popover");
     const omniFormEl = document.getElementById("omni-form");
     const omniInputEl = document.getElementById("omni-input");
@@ -9678,6 +9695,9 @@ ${cmdOut}minos$ `;
       detailViewId: "todo",
       detailMix: 0,
       detailTargetMix: 0,
+      clusterMix: 1,
+      connectivity: { wifi: true, bluetooth: true, hotspot: false, airplane: false },
+      sound: { volume: 72, muted: false, output: "speakers" },
       selectedMailId: "e1",
       pdfOpts: { compress: false, highlight: true, dropPage: false, sign: false },
       hoveredBubbleId: null,
@@ -9939,7 +9959,7 @@ ${cmdOut}minos$ `;
       });
       if (changedDom) rebuildBubbleNodes();
       renderHud();
-      renderUxpPopover();
+      renderDevicesPopover();
       renderGlobalApprovals();
       if (state.detailBubbleId) renderGenerativePanel();
     }
@@ -9985,6 +10005,9 @@ ${cmdOut}minos$ `;
       const cy = h * 0.455 + (state.mouse.y - 0.5) * 8;
       const voiceBoost = state.audio.smoothLevel;
       state.layout.hub = { x: cx, y: cy, r: 0.01 };
+      const targetCluster = state.topology === "orbital-cluster" ? 1 - m : 0;
+      state.clusterMix += (targetCluster - state.clusterMix) * 0.14;
+      if (Math.abs(state.clusterMix - targetCluster) < 1e-3) state.clusterMix = targetCluster;
       const compactMobile = w < 820;
       const splitPct = Math.max(0.28, Math.min(0.6, state.splitRatio || 0.42));
       const heroX = compactMobile ? w * 0.5 : Math.max(204, w * (splitPct * 0.55));
@@ -10020,12 +10043,16 @@ ${cmdOut}minos$ `;
         const audioBand = state.audio.bands[i] || 0;
         if (b.popScale === void 0) b.popScale = b.popped ? 0 : 1;
         b.popScale += ((b.popped ? 0 : 1) - b.popScale) * 0.14;
-        const focusPush = Math.max(0, focusScale - 0.96) * 0.82;
+        const focusPush = Math.max(0, focusScale - 0.96) * 0.55;
         const distHub = unit * (cfg.dist + focusPush) * (0.86 + 0.14 * b.popScale) + audioBand * 8;
         const slotPos = computeTopologySlotPos(i, cx, cy, unit, w, h, distHub);
-        const rHub = unit * 0.63 * cfg.size * slotPos.scale * focusScale * hoverBoost + audioBand * 11;
+        const rFactor = lerp(0.63, 0.67, state.clusterMix);
+        const rHub = unit * rFactor * cfg.size * slotPos.scale * focusScale * hoverBoost + audioBand * 11;
         const hubX = slotPos.x + ox + spring.x;
         const hubY = slotPos.y + oy + spring.y;
+        const sdfPull = 0.21 * state.clusterMix * (1 - m);
+        const sdfHubX = lerp(hubX, cx + spring.x * 0.4, sdfPull);
+        const sdfHubY = lerp(hubY, cy + spring.y * 0.4, sdfPull);
         const isHero = state.detailBubbleId === b.id;
         let detX = hubX;
         let detY = hubY;
@@ -10050,15 +10077,21 @@ ${cmdOut}minos$ `;
         }
         const tgtX = lerp(hubX, detX, m);
         const tgtY = lerp(hubY, detY, m);
+        const tgtGx = lerp(sdfHubX, detX, m);
+        const tgtGy = lerp(sdfHubY, detY, m);
         const tgtRaw = lerp(rHub, detR, m);
         if (b._sx === void 0) {
           b._sx = tgtX;
           b._sy = tgtY;
+          b._gx = tgtGx;
+          b._gy = tgtGy;
           b._sr = tgtRaw;
         }
         const sm = state.draggingId === b.id ? 0.55 : 0.17;
         b._sx += (tgtX - b._sx) * sm;
         b._sy += (tgtY - b._sy) * sm;
+        b._gx += (tgtGx - b._gx) * sm;
+        b._gy += (tgtGy - b._gy) * sm;
         b._sr += (tgtRaw - b._sr) * sm;
         if (Math.hypot(tgtX - b._sx, tgtY - b._sy) > 0.6) anySpringMoving = true;
         const finalR = Math.max(0.01, b._sr * b.popScale);
@@ -10067,6 +10100,8 @@ ${cmdOut}minos$ `;
           slot: i,
           x: b._sx,
           y: b._sy,
+          gx: b._gx,
+          gy: b._gy,
           r: finalR,
           rawR: b._sr,
           satAng: isHero ? null : b._satAng ?? null,
@@ -10151,7 +10186,8 @@ ${cmdOut}minos$ `;
         "u_omniEnergy",
         "u_preset",
         "u_isLight",
-        "u_bgCustom"
+        "u_bgCustom",
+        "u_clusterMix"
       ].forEach((n) => {
         glUniforms[n] = gl.getUniformLocation(glProgram, n);
       });
@@ -10650,38 +10686,224 @@ ${cmdOut}minos$ `;
       }
       document.getElementById("log-feed").innerHTML = state.log.slice(-20).map((e) => `<div class="log-entry ${e.role}"><span class="log-time">${e.time}</span>${escapeHtml2(e.text)}</div>`).join("");
     }
-    function renderUxpPopover() {
-      const leases = (state.snapshot?.bubbles || []).flatMap(
-        (b) => (b.lease_ids || []).map((id) => ({ id, bubble: b.title, harness: b.harness }))
-      );
-      const pip = document.getElementById("uxp-lease-pip");
-      if (pip) pip.hidden = leases.length === 0;
-      const connText = state.transportMode === "ws" ? "minosd attivo \xB7 WebSocket" : "Locale autonomo";
-      uxpPopover.innerHTML = `
+    function renderNetworkPopover() {
+      if (!networkPopover) return;
+      const c = state.connectivity;
+      const wifiBtn = document.getElementById("wifi-top-btn");
+      if (wifiBtn) wifiBtn.classList.toggle("is-muted", !c.wifi || c.airplane);
+      networkPopover.innerHTML = `
       <div class="sys-pop-label">
-        <span>Rete UXP &amp; Permessi</span>
-        <span>${escapeHtml2(connText)}</span>
+        <span>Connessioni</span>
+        <span>${c.airplane ? "Modalit\xE0 aereo" : c.wifi ? "Online" : "Offline"}</span>
       </div>
-      <div style="font-size:12px;color:var(--text-secondary);line-height:1.4;">
-        ${leases.length ? `${leases.length} lease UXP attivi sulle bolle.` : "Nessun lease esterno attivo."}
+      <div class="sys-row-list">
+        <button type="button" class="sys-toggle-row ${c.wifi && !c.airplane ? "is-on" : ""}" data-net="wifi">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Wi-Fi</div>
+              <div class="sys-row-sub">${c.wifi && !c.airplane ? "Casa Fibra \xB7 Connesso" : "Disattivato"}</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">${c.wifi && !c.airplane ? "Attivo" : "Spento"}</span>
+        </button>
+
+        <button type="button" class="sys-toggle-row ${c.bluetooth && !c.airplane ? "is-on" : ""}" data-net="bluetooth">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="6.5 6.5 17.5 17.5 12 23 12 1 17.5 6.5 6.5 17.5"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Bluetooth</div>
+              <div class="sys-row-sub">${c.bluetooth && !c.airplane ? "Cuffie &amp; Tastiera collegati" : "Disattivato"}</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">${c.bluetooth && !c.airplane ? "2 attivi" : "Spento"}</span>
+        </button>
+
+        <button type="button" class="sys-toggle-row ${c.hotspot && !c.airplane ? "is-on" : ""}" data-net="hotspot">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Hotspot personale</div>
+              <div class="sys-row-sub">${c.hotspot && !c.airplane ? "Condiviso dal telefono" : "Pronto su richiesta"}</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">${c.hotspot && !c.airplane ? "Attivo" : "Auto"}</span>
+        </button>
+
+        <button type="button" class="sys-toggle-row ${c.airplane ? "is-on" : ""}" data-net="airplane">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Modalit\xE0 aereo</div>
+              <div class="sys-row-sub">Sospende tutte le radio</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">${c.airplane ? "Attiva" : "Spenta"}</span>
+        </button>
       </div>
-      ${leases.slice(0, 4).map(
-        (l) => `<div style="display:flex;justify-content:space-between;font-size:11.5px;padding:5px 8px;border-radius:8px;background:rgba(255,255,255,0.04);">
-              <span>${escapeHtml2(l.bubble)}</span>
-              <span style="color:var(--text-muted);font-family:var(--font-mono);">${escapeHtml2(l.harness || "agent")}</span>
-            </div>`
-      ).join("")}
+    `;
+      networkPopover.querySelectorAll("[data-net]").forEach((el2) => {
+        el2.onclick = () => {
+          const k = el2.dataset.net;
+          if (k === "airplane") {
+            c.airplane = !c.airplane;
+          } else {
+            if (c.airplane) c.airplane = false;
+            c[k] = !c[k];
+          }
+          renderNetworkPopover();
+        };
+      });
+    }
+    function renderDevicesPopover() {
+      if (!devicesPopover) return;
+      const activeBubbles = (state.snapshot?.bubbles || []).filter(
+        (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
+      );
+      const pip = document.getElementById("devices-pip");
+      if (pip) pip.hidden = activeBubbles.length === 0;
+      devicesPopover.innerHTML = `
+      <div class="sys-pop-label">
+        <span>I tuoi dispositivi</span>
+        <span>Sincronizzati</span>
+      </div>
+      <div class="sys-row-list">
+        <div class="sys-device-row">
+          <div class="sys-row-main">
+            <span class="sys-row-icon" style="color:#7dfce0;background:rgba(46,242,184,0.16);">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2.5"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Questo computer</div>
+              <div class="sys-row-sub">In uso ora</div>
+            </div>
+          </div>
+          <span class="sys-pill-state" style="color:#7dfce0;">Attivo</span>
+        </div>
+        <div class="sys-device-row">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Telefono</div>
+              <div class="sys-row-sub">Note vocali e notifiche condivise</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">Vicino</span>
+        </div>
+        <div class="sys-device-row">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Portatile studio</div>
+              <div class="sys-row-sub">File sincronizzati</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">Standby</span>
+        </div>
+      </div>
+
+      <div class="sys-pop-label" style="margin-top:4px;">
+        <span>Bolle con accesso attivo</span>
+        <span>${activeBubbles.length}</span>
+      </div>
+      ${activeBubbles.length ? activeBubbles.slice(0, 3).map(
+        (b) => `<div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+                    <span>${escapeHtml2(b.title)}</span>
+                    <span style="color:var(--text-muted);font-size:10.5px;">In esecuzione</span>
+                  </div>`
+      ).join("") : '<div style="font-size:11.5px;color:var(--text-secondary);">Nessun accesso automatico in corso.</div>'}
       <button type="button" class="btn btn-pop" id="panic-revoke-btn" style="justify-content:center;width:100%;">
-        Revoca tutti i permessi AI
+        Sospendi accessi automatici
+      </button>
+      <div class="popover-divider"></div>
+      <button type="button" class="room-option" id="devices-open-appearance" style="padding:6px 8px;">
+        <span>Aspetto e schermo\u2026</span>
+        <span class="room-option-meta">Stile</span>
       </button>
     `;
-      const btn = uxpPopover.querySelector("#panic-revoke-btn");
+      const btn = devicesPopover.querySelector("#panic-revoke-btn");
       if (btn) {
         btn.onclick = () => {
-          uxpPopover.classList.remove("open");
-          showToast("Permessi AI revocati");
+          devicesPopover.classList.remove("open");
+          showToast("Accessi automatici sospesi");
         };
       }
+      const appBtn = devicesPopover.querySelector("#devices-open-appearance");
+      if (appBtn) {
+        appBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          devicesPopover.classList.remove("open");
+          renderAppearancePopover();
+          appearancePopover.classList.add("open");
+        };
+      }
+    }
+    function renderAudioPopover() {
+      if (!audioPopover) return;
+      const s = state.sound;
+      const audioBtn = document.getElementById("audio-top-btn");
+      if (audioBtn) audioBtn.classList.toggle("is-muted", s.muted || s.volume === 0);
+      audioPopover.innerHTML = `
+      <div class="sys-pop-label">
+        <span>Audio</span>
+        <span id="audio-vol-label">${s.muted ? "Muto" : `${s.volume}%`}</span>
+      </div>
+      <input type="range" min="0" max="100" value="${s.muted ? 0 : s.volume}" class="sys-slider" id="audio-vol-slider" aria-label="Volume" />
+      <div class="sys-row-list" style="margin-top:2px;">
+        <button type="button" class="sys-toggle-row ${s.output === "speakers" ? "is-on" : ""}" data-out="speakers">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Altoparlanti computer</div>
+              <div class="sys-row-sub">Audio integrato</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">${s.output === "speakers" ? "In uso" : ""}</span>
+        </button>
+        <button type="button" class="sys-toggle-row ${s.output === "headphones" ? "is-on" : ""}" data-out="headphones">
+          <div class="sys-row-main">
+            <span class="sys-row-icon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+            </span>
+            <div>
+              <div class="sys-row-title">Cuffie wireless</div>
+              <div class="sys-row-sub">Bluetooth</div>
+            </div>
+          </div>
+          <span class="sys-pill-state">${s.output === "headphones" ? "In uso" : ""}</span>
+        </button>
+      </div>
+    `;
+      const slider = audioPopover.querySelector("#audio-vol-slider");
+      if (slider) {
+        slider.oninput = () => {
+          s.volume = Number(slider.value);
+          s.muted = s.volume === 0;
+          const lbl = audioPopover.querySelector("#audio-vol-label");
+          if (lbl) lbl.textContent = s.muted ? "Muto" : `${s.volume}%`;
+          if (audioBtn) audioBtn.classList.toggle("is-muted", s.muted);
+        };
+      }
+      audioPopover.querySelectorAll("[data-out]").forEach((el2) => {
+        el2.onclick = () => {
+          s.output = el2.dataset.out;
+          renderAudioPopover();
+        };
+      });
     }
     function renderAppearancePopover() {
       const prof = profileEngine.getProfile();
@@ -11201,8 +11423,9 @@ ${cmdOut}minos$ `;
         el2.style.opacity = b.popScale < 0.05 || b.receded ? "0" : "1";
         el2.style.pointerEvents = b.receded ? "none" : "";
         if (b.slot === 0 && state.detailMix < 0.3) {
-          bubbleCallout.style.left = `${Math.round(b.x + b.r * 0.96)}px`;
-          bubbleCallout.style.top = `${Math.round(b.y - b.r * 0.82)}px`;
+          const calloutMul = lerp(0.96, 1.15, state.clusterMix);
+          bubbleCallout.style.left = `${Math.round(b.x + b.r * calloutMul)}px`;
+          bubbleCallout.style.top = `${Math.round(b.y - b.r * 0.88)}px`;
           bubbleCallout.style.opacity = b.popScale > 0.7 ? "" : "0";
         }
       });
@@ -11656,7 +11879,9 @@ ${cmdOut}minos$ `;
     );
     const closeAllPopovers = () => {
       roomPopover.classList.remove("open");
-      uxpPopover.classList.remove("open");
+      networkPopover?.classList.remove("open");
+      devicesPopover?.classList.remove("open");
+      audioPopover?.classList.remove("open");
       appearancePopover.classList.remove("open");
       document.getElementById("stream-popover").classList.remove("open");
       document.getElementById("sediment-popover").classList.remove("open");
@@ -11667,22 +11892,31 @@ ${cmdOut}minos$ `;
       closeAllPopovers();
       if (!wasOpen) roomPopover.classList.add("open");
     };
-    document.getElementById("uxp-top-btn").onclick = (e) => {
+    document.getElementById("wifi-top-btn").onclick = (e) => {
       e.stopPropagation();
-      const wasOpen = uxpPopover.classList.contains("open");
+      const wasOpen = networkPopover.classList.contains("open");
       closeAllPopovers();
       if (!wasOpen) {
-        renderUxpPopover();
-        uxpPopover.classList.add("open");
+        renderNetworkPopover();
+        networkPopover.classList.add("open");
       }
     };
-    document.getElementById("screen-top-btn").onclick = (e) => {
+    document.getElementById("devices-top-btn").onclick = (e) => {
       e.stopPropagation();
-      const wasOpen = appearancePopover.classList.contains("open");
+      const wasOpen = devicesPopover.classList.contains("open");
       closeAllPopovers();
       if (!wasOpen) {
-        renderAppearancePopover();
-        appearancePopover.classList.add("open");
+        renderDevicesPopover();
+        devicesPopover.classList.add("open");
+      }
+    };
+    document.getElementById("audio-top-btn").onclick = (e) => {
+      e.stopPropagation();
+      const wasOpen = audioPopover.classList.contains("open");
+      closeAllPopovers();
+      if (!wasOpen) {
+        renderAudioPopover();
+        audioPopover.classList.add("open");
       }
     };
     document.getElementById("sediment-btn").onclick = (e) => {
@@ -11700,10 +11934,16 @@ ${cmdOut}minos$ `;
       if (!roomPopover.contains(e.target) && !document.getElementById("brand-btn").contains(e.target)) {
         roomPopover.classList.remove("open");
       }
-      if (!uxpPopover.contains(e.target) && !document.getElementById("uxp-top-btn").contains(e.target)) {
-        uxpPopover.classList.remove("open");
+      if (networkPopover && !networkPopover.contains(e.target) && !document.getElementById("wifi-top-btn").contains(e.target)) {
+        networkPopover.classList.remove("open");
       }
-      if (!appearancePopover.contains(e.target) && !document.getElementById("screen-top-btn").contains(e.target)) {
+      if (devicesPopover && !devicesPopover.contains(e.target) && !document.getElementById("devices-top-btn").contains(e.target)) {
+        devicesPopover.classList.remove("open");
+      }
+      if (audioPopover && !audioPopover.contains(e.target) && !document.getElementById("audio-top-btn").contains(e.target)) {
+        audioPopover.classList.remove("open");
+      }
+      if (!appearancePopover.contains(e.target)) {
         appearancePopover.classList.remove("open");
       }
       const streamPop = document.getElementById("stream-popover");
@@ -12090,10 +12330,11 @@ ${cmdOut}minos$ `;
         gl.uniform1i(glUniforms.u_preset, state.shaderPresetIdx);
         gl.uniform1f(glUniforms.u_isLight, state.isLightTheme);
         gl.uniform3f(glUniforms.u_bgCustom, state.bgCustomVec[0], state.bgCustomVec[1], state.bgCustomVec[2]);
+        gl.uniform1f(glUniforms.u_clusterMix, state.clusterMix);
         for (let i = 0; i < 5; i++) {
           const b = state.layout.bubbles[i];
           if (!b) continue;
-          gl.uniform4f(glUniforms.bubbles[i], b.x * dprX, H - b.y * dprY, b.r * dprX, b.active);
+          gl.uniform4f(glUniforms.bubbles[i], (b.gx ?? b.x) * dprX, H - (b.gy ?? b.y) * dprY, b.r * dprX, b.active);
           gl.uniform3f(glUniforms.colors[i], b.color[0], b.color[1], b.color[2]);
           gl.uniform1f(glUniforms.focus[i], b.focus);
           gl.uniform1f(glUniforms.hover[i], b.hovered);

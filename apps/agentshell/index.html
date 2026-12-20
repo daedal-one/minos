@@ -18,7 +18,7 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand-group">
-          <button type="button" class="brand-pill" id="brand-btn" title="Cambia stanza (Laif / Lavoro / Personale)">
+          <button type="button" class="brand-pill" id="brand-btn" data-trust-anchor="reset-ui" title="Cambia stanza o personalizza aspetto">
             <svg class="brand-logo" viewBox="0 0 1080 1080" fill="none" aria-hidden="true">
               <path fill="#3ab1f3" d="M533.17 1014.14c-4.15-.98-10.27-4.11-25.21-12.89l-88.54-51.94c-37.58-21.94-34.62-19.07-25.36-24.59l348.72-200.68 48.03-27.79-.44-282.01-59.59-34.86c-2.27-1.18-4.72.38-201.07 129.61-30.83 20.28-24.42 19.98-50.84 2.38l-179.66-118.27c-24.64-16.19-22.75-15.37-28.26-12.33-13.04 7.2-55.47 32.52-56.4 33.67-1.96 2.42-1.53 285.76.44 287.73l106.61 63.03c9.81 5.77 9.06 8.41 8.91-31.36-.36-99.68.17-172.77 1.25-172.77 1.02 0 14.62 8.97 38.1 25.11l146.61 101.63c15.76 10.81 11.84 11.51 38.06-6.74l134.08-92.48c15.71-10.71 13.97-19.01 13.97 66.51v73.88l-280.11 161.22c-16.27 9.34-31.22 17.78-33.23 18.76l-3.65 1.78-5.55-2.79-165.8-95.6c-56.65-31.84-60.47-34.97-64.11-52.45-1.33-6.39-1.35-414.74-.02-422.03 3.32-18.21 3.33-18.22 73.61-58.78l120.1-69.63c14.29-8.25 13.65-8.44 55.55 16.28l230.92 134.97c3.17 1.88 6.51 3.29 7.41 3.13 2.72-.46 47.61-26.88 47.31-27.83L435.53 160.29c-29.27-16.8-29.95-17.43-25.96-23.98l114.28-69.22c36.55-21.59 32.49-22.56 115.04 27.4l267.97 157.87c67.94 39.55 66.54 38.57 72.34 50.53 4.57 9.43 4.44 2.32 4.17 224.18l-.25 207.67-1.94 5.1c-4.1 10.77-9.97 17.42-20.94 23.75l-394.97 228.05c-15.1 8.79-22.52 10.75-32.09 8.49z" />
               <path fill="#5e71ec" d="M354.59 911.8l-162.84-94.07c-56.65-31.84-60.47-34.97-64.11-52.45-1.33-6.39-1.35-414.74-.02-422.03 3.32-18.21 3.33-18.22 73.61-58.78l120.1-69.63c14.29-8.25 13.65-8.44 55.55 16.28l225.7 131.73c1.66 1.01 3.67 1.84 4.46 1.85 1.59 0 47.33-26.33 48.21-27.75.33-.53 3.1.66 6.9 2.95l83.63 48.47c0 .29-16.77 11.54-37.27 25.01l-148.86 97.83c-30.83 20.28-24.42 19.98-50.84 2.38l-179.66-118.27c-24.64-16.19-22.75-15.37-28.26-12.33-13.04 7.2-55.47 32.52-56.4 33.67-1.96 2.42-1.53 285.76.44 287.73l106.61 63.03c9.81 5.77 9.06 8.41 8.91-31.36-.36-99.68.17-172.77 1.25-172.77 1.02 0 14.62 8.97 38.1 25.11l146.61 101.63c15.76 10.81 11.84 11.51 38.06-6.74l134.08-92.48c15.71-10.71 13.97-19.01 13.97 66.51v73.88L391.82 895.47c-29.72 17.06-36.01 20.52-37.23 20.49z" />
@@ -51,21 +51,21 @@
               <line x1="12" y1="19" x2="12" y2="22" />
             </svg>
           </button>
-          <button type="button" class="status-icon-btn" id="uxp-top-btn" title="Rete UXP &amp; Permessi AI">
+          <button type="button" class="status-icon-btn" id="wifi-top-btn" title="Wi-Fi, Bluetooth e connessioni">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5 12.55a11 11 0 0 1 14.08 0" />
               <path d="M1.42 9a16 16 0 0 1 21.16 0" />
               <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
               <circle cx="12" cy="20" r="1" fill="currentColor" />
             </svg>
-            <span class="status-lease-pip" id="uxp-lease-pip" hidden></span>
           </button>
-          <button type="button" class="status-icon-btn" id="screen-top-btn" data-trust-anchor="reset-ui" title="Aspetto, Layout &amp; Ripristino UI (Ctrl+Alt+R)">
+          <button type="button" class="status-icon-btn" id="devices-top-btn" title="Dispositivi">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <rect x="2" y="3" width="20" height="14" rx="2.5" />
               <line x1="8" y1="21" x2="16" y2="21" />
               <line x1="12" y1="17" x2="12" y2="21" />
             </svg>
+            <span class="status-lease-pip" id="devices-pip" hidden></span>
           </button>
           <button type="button" class="status-icon-btn" id="audio-top-btn" title="Audio">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -76,8 +76,12 @@
           <span class="clock" id="clock">16:58</span>
         </div>
 
-        <!-- Subtle System Popover: UXP Fabric & Active AI Leases (Panic Revoke) -->
-        <div class="sys-popover glass" id="uxp-popover" role="dialog" aria-label="Rete UXP e permessi AI"></div>
+        <!-- Subtle System Popover: Network, Wi-Fi & Bluetooth -->
+        <div class="sys-popover glass" id="network-popover" role="dialog" aria-label="Rete e connessioni"></div>
+        <!-- Subtle System Popover: Connected Devices & Active Permissions -->
+        <div class="sys-popover glass" id="devices-popover" role="dialog" aria-label="Dispositivi"></div>
+        <!-- Subtle System Popover: Audio & Volume -->
+        <div class="sys-popover glass" id="audio-popover" role="dialog" aria-label="Audio"></div>
         <!-- Subtle System Popover: Appearance, Layout & Guardrail Reset -->
         <div class="sys-popover sys-popover-wide glass" id="appearance-popover" role="dialog" aria-label="Aspetto e layout"></div>
       </div>
