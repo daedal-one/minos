@@ -4,8 +4,9 @@
 //! - `minos-agentshell-session hw-status [--pretty]` — probes battery, backlight, PipeWire & NetworkManager
 
 use minos_agentshell_session::{
-    CompositorKind, SessionConfig, build_launch_plan, probe_hardware_status,
-    resolve_session_runtime_dir_path, run_session,
+    CompositorKind, SessionConfig, build_launch_plan, discover_removable_volumes,
+    discover_system_desktop_apps, probe_hardware_status, resolve_session_runtime_dir_path,
+    run_session,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,6 +17,8 @@ enum CliCommand {
     Help,
     Version,
     HwStatus { pretty: bool },
+    ListApps { pretty: bool },
+    ListVolumes { pretty: bool },
     Run { config: SessionConfig, dry_run: bool },
 }
 
@@ -24,7 +27,9 @@ fn print_usage() {
         "minos-agentshell-session {ver} — MinOS AgentShell Wayland Session Supervisor & Hardware Bridge\n\n\
          USAGE:\n  \
            minos-agentshell-session [run] [OPTIONS]\n  \
-           minos-agentshell-session hw-status [--pretty]\n\n\
+           minos-agentshell-session hw-status [--pretty]\n  \
+           minos-agentshell-session list-apps [--pretty]\n  \
+           minos-agentshell-session list-volumes [--pretty]\n\n\
          OPTIONS:\n  \
            --compositor <cage|labwc>   Wayland compositor mode (default: labwc)\n  \
            --browser <PATH>            Ozone-Wayland browser binary (default: chromium)\n  \
@@ -54,8 +59,8 @@ fn parse_cli<I: IntoIterator<Item = String>>(
     match args.peek().map(String::as_str) {
         Some("-h" | "--help") => return Ok(CliCommand::Help),
         Some("-V" | "--version") => return Ok(CliCommand::Version),
-        Some("hw-status") => {
-            let _ = args.next();
+        Some("hw-status" | "list-apps" | "list-volumes") => {
+            let sub = args.next().unwrap();
             let mut pretty = false;
             for arg in args {
                 match arg.as_str() {
@@ -63,12 +68,16 @@ fn parse_cli<I: IntoIterator<Item = String>>(
                     "-h" | "--help" => return Ok(CliCommand::Help),
                     other => {
                         return Err(format!(
-                            "unknown hw-status option '{other}' (expected '--pretty')"
+                            "unknown {sub} option '{other}' (expected '--pretty')"
                         ));
                     }
                 }
             }
-            return Ok(CliCommand::HwStatus { pretty });
+            return Ok(match sub.as_str() {
+                "list-apps" => CliCommand::ListApps { pretty },
+                "list-volumes" => CliCommand::ListVolumes { pretty },
+                _ => CliCommand::HwStatus { pretty },
+            });
         }
         Some("run") => {
             let _ = args.next();
@@ -213,6 +222,42 @@ async fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("error serializing hardware status: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::ListApps { pretty } => {
+            let apps = discover_system_desktop_apps();
+            let serialized = if pretty {
+                serde_json::to_string_pretty(&apps)
+            } else {
+                serde_json::to_string(&apps)
+            };
+            match serialized {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error serializing desktop apps: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::ListVolumes { pretty } => {
+            let volumes = discover_removable_volumes();
+            let serialized = if pretty {
+                serde_json::to_string_pretty(&volumes)
+            } else {
+                serde_json::to_string(&volumes)
+            };
+            match serialized {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error serializing removable volumes: {err}");
                     ExitCode::FAILURE
                 }
             }

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="./styles/core.css" />
   <link rel="stylesheet" href="./styles/genui.css" />
   <link rel="stylesheet" href="./styles/hood-latch.css" />
+  <link rel="stylesheet" href="./styles/desktop.css" />
 </head>
 <body>
   <canvas id="gl-canvas" aria-hidden="true"></canvas>
@@ -51,6 +52,12 @@
               <line x1="12" y1="19" x2="12" y2="22" />
             </svg>
           </button>
+          <button type="button" class="status-icon-btn" id="comms-top-btn" title="Messaggi e chiamate">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span class="status-unread-pip" id="comms-unread-pip" hidden></span>
+          </button>
           <button type="button" class="status-icon-btn" id="wifi-top-btn" title="Wi-Fi, Bluetooth e connessioni">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5 12.55a11 11 0 0 1 14.08 0" />
@@ -73,17 +80,19 @@
               <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
             </svg>
           </button>
-          <span class="clock" id="clock">16:58</span>
+          <button type="button" class="clock clock-btn" id="clock" title="Agenda e Calendario">16:58</button>
         </div>
 
+        <!-- Subtle System Popover: Messages & Phone Calls -->
+        <div class="sys-popover comms-popover glass" id="comms-popover" role="dialog" aria-label="Messaggi e chiamate"></div>
         <!-- Subtle System Popover: Network, Wi-Fi & Bluetooth -->
         <div class="sys-popover glass" id="network-popover" role="dialog" aria-label="Rete e connessioni"></div>
         <!-- Subtle System Popover: Connected Devices & Active Permissions -->
         <div class="sys-popover glass" id="devices-popover" role="dialog" aria-label="Dispositivi"></div>
         <!-- Subtle System Popover: Audio & Volume -->
         <div class="sys-popover glass" id="audio-popover" role="dialog" aria-label="Audio"></div>
-        <!-- Subtle System Popover: Appearance, Layout & Guardrail Reset -->
-        <div class="sys-popover sys-popover-wide glass" id="appearance-popover" role="dialog" aria-label="Aspetto e layout"></div>
+        <!-- Clock Drawer: Today Agenda & Mini Month Calendar -->
+        <div class="calendar-drawer glass" id="calendar-drawer" role="dialog" aria-label="Agenda e calendario"></div>
       </div>
     </header>
 
@@ -155,8 +164,8 @@
     <div class="focus-ring-hit" id="focus-ring-hit" aria-label="Trascina l'anello per regolare il focus"></div>
     <div class="hero-detail-actions" id="hero-detail-actions">tocca per tornare &nbsp;·&nbsp; tieni premuto per scoppiare</div>
 
-    <!-- RIGHT-SIDE GENERATIVE SURFACE (Split Detail Mode) -->
-    <section class="gen-panel" id="gen-panel" aria-live="polite" aria-label="Superficie generativa">
+    <!-- RIGHT-SIDE GENERATIVE & DOCKED APP SURFACE (Split Detail & Full Stage) -->
+    <section class="gen-panel" id="gen-panel" aria-live="polite" aria-label="Superficie attiva">
       <div class="gen-header">
         <div>
           <div class="gen-eyebrow">
@@ -168,11 +177,20 @@
           <h2 class="gen-title" id="gen-title">—</h2>
           <p class="gen-subtitle" id="gen-subtitle">—</p>
         </div>
-        <div class="gen-tabs" id="gen-tabs"></div>
+        <div class="gen-header-actions">
+          <div class="gen-tabs" id="gen-tabs"></div>
+          <button type="button" class="stage-expand-btn" id="stage-expand-btn" title="Espandi o riduci superficie">⤢ Tutto schermo</button>
+        </div>
       </div>
 
       <div class="gen-body" id="gen-body"></div>
     </section>
+
+    <!-- Removable USB Stick Hotplug Pill & Spatial Drop Target -->
+    <div class="usb-hotplug-pill glass" id="usb-hotplug-pill" hidden title="Apri chiavetta USB o trascina qui un file"></div>
+
+    <!-- Orizzonte Unified App & File Launcher (`minos-launcher` continuum) -->
+    <div class="launcher-popup glass" id="launcher-popup" role="listbox" aria-label="Avvio rapido app e file"></div>
 
     <!-- Compact Flow Log Popover (opened from the live status pill) -->
     <aside class="stream-popover" id="stream-popover" aria-label="Cronologia flusso">
@@ -208,6 +226,15 @@
         </svg>
       </button>
     </form>
+
+    <!-- Always-On-Top Draggable Corner Picture-in-Picture (`PiP`) Window -->
+    <div class="pip-window" id="pip-window" hidden aria-label="Mini player Picture-in-Picture"></div>
+
+    <!-- Desktop Right-Click Context Menu -->
+    <div class="desktop-context-menu glass" id="desktop-context-menu" role="menu"></div>
+
+    <!-- Dedicated Settings & Personalization Sheet (`Impostazioni MinOS`) -->
+    <div class="settings-backdrop" id="settings-backdrop"></div>
 
     <!-- Hidden Hood-Latch Quake Supervisor Mount (Ctrl+Shift+` only) -->
     <div id="supervisor-overlay-slot"></div>

@@ -48,18 +48,22 @@ Because Bubbles, Tasks, Lenses, and POSIX PTYs live inside `minosd` rather than 
 3. **Zero-Blank-Screen `minosd` Readiness Gate:** Probes `GET http://127.0.0.1:<port>/api/health`. If `systemd --user` `minosd.service` is already healthy, `minos-agentshell-session` attaches immediately; otherwise it spawns `minosd --http-listen 127.0.0.1:<port> --static-dir <webPackage>` and polls `/api/health` until `{"ok": true, "service": "minosd"}` before starting the compositor.
 4. **Hardware Telemetry CLI (`hw-status`):** `minos-agentshell-session hw-status` outputs structured JSON probing Linux `/sys/class/power_supply` (battery % & charging), `/sys/class/backlight` (display brightness %), PipeWire (`wpctl get-volume @DEFAULT_AUDIO_SINK@`), and NetworkManager (`nmcli -t -f STATE,CONNECTION general`) with graceful fallbacks when absent.
 
-### `labwc` Escape Hatch vs `cage` Kiosk Mode
+### `labwc` Hybrid App-Docking Stage vs `cage` Appliance Mode
 
-| Mode | Command Constructed | When to Use |
+AgentShell implements a **three-tier surface model** (`Native Cards`, `SEP-1865 MCP Apps`, and **Real Docked Applications**):
+
+| Mode | Command & Window Rules | When to Use |
 | :--- | :--- | :--- |
-| **`labwc`** *(default)* | `labwc -s "<browser> --app=http://127.0.0.1:4319 --start-fullscreen --ozone-platform=wayland --enable-features=UseOzonePlatform ..."` | **Recommended daily driver.** Starts AgentShell fullscreen, while allowing native Wayland XDG apps (`photocraft`, `vectorcraft`, `pdfcraft`, `cosmic-term`, `xdg-open`) to float or tile beside/over AgentShell whenever a task requires a native canvas. |
-| **`cage`** | `cage -s -- <browser> --app=http://127.0.0.1:4319 --kiosk --ozone-platform=wayland --enable-features=UseOzonePlatform ...` | **Dedicated appliance / pure kiosk.** Single-surface wlroots compositor with zero window-management overhead. |
+| **`labwc`** *(default)* | `labwc -s "<browser> --app=http://127.0.0.1:4319 --start-fullscreen ..."` with `$LABWC_CONFIG_DIR/rc.xml` synthesized by `provision_labwc_config_dir()` | **Recommended daily driver.** Runs AgentShell fullscreen while docking borderless native Wayland `xdg_toplevel` apps (`wordcraft`, `pdfcraft`, `photocraft`, `vectorcraft`, `minos-stage-*`) directly into the Split Detail or Full Stage slot, and floating `minos-pip*` / `*Picture-in-Picture*` media or call windows always-on-top in the bottom-right corner. |
+| **`cage`** | `cage -s -- <browser> --app=http://127.0.0.1:4319 --kiosk ...` | **Dedicated single-surface appliance.** Pure wlroots single-window kiosk fallback. |
 
-Inspect the resolved launch plan without starting a compositor at any time:
+`minos-agentshell-session` also exposes desktop app discovery (`.desktop` + `ArtCraft` catalog) and `udisks2` removable USB/SD volume discovery, atomic copy, and safe unmount:
 
 ```sh
 minos-agentshell-session --compositor labwc --dry-run
 minos-agentshell-session hw-status --pretty
+minos-agentshell-session list-apps --pretty
+minos-agentshell-session list-volumes --pretty
 ```
 
 ---

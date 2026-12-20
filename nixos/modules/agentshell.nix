@@ -96,9 +96,15 @@ in
     minos.daemon.httpListen = lib.mkDefault "127.0.0.1:${toString cfg.httpPort}";
     minos.daemon.staticDir = lib.mkDefault cfg.webPackage;
 
+    # Enable UDisks2 for unprivileged USB/SD hotplug discovery and safe unmount (`udisksctl`).
+    services.udisks2.enable = lib.mkDefault true;
+
     environment.systemPackages = [
       pkgs.cage
       pkgs.labwc
+      pkgs.wlrctl
+      pkgs.udisks2
+      pkgs.mpv
       cfg.browserPackage
       cfg.sessionPackage
       sessionLauncher
