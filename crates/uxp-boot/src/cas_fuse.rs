@@ -19,7 +19,7 @@
 
 use crate::initrd::CasStore;
 use crate::{BootError, decode_hex_32, encode_hex};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ pub const ROOT_INO: u64 = 1;
 pub const SHARD_INO_BASE: u64 = 2; // 2..=257 => shards 0x00..=0xff
 pub const FIRST_BLOB_INO: u64 = 258;
 pub const MAX_SEALED_MEMFD_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_PASSTHROUGH_CACHE_MAX_ENTRIES: usize = 4096;
+pub const DEFAULT_PASSTHROUGH_CACHE_MAX_MEMFD_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
@@ -97,9 +99,113 @@ impl<C: Fn(i32) + Send + Sync> CasOpenMode<C> {
 
 type InodeSlot<C> = Arc<Mutex<Weak<SharedPassthroughBacking<C>>>>;
 
-/// Per-inode pool coordinating shared `FOPEN_PASSTHROUGH` registrations across concurrent opens.
+struct CachedPassthrough<C: Fn(i32) + Send + Sync> {
+    backing: Arc<SharedPassthroughBacking<C>>,
+    memfd_bytes: u64,
+    seq: u64,
+}
+
+struct PassthroughLru<C: Fn(i32) + Send + Sync> {
+    max_entries: usize,
+    max_memfd_bytes: u64,
+    total_memfd_bytes: u64,
+    next_seq: u64,
+    entries: HashMap<u64, CachedPassthrough<C>>,
+    order: VecDeque<(u64, u64)>,
+}
+
+impl<C: Fn(i32) + Send + Sync> PassthroughLru<C> {
+    fn new(max_entries: usize, max_memfd_bytes: u64) -> Self {
+        Self {
+            max_entries,
+            max_memfd_bytes,
+            total_memfd_bytes: 0,
+            next_seq: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_entries > 0
+    }
+
+    fn touch(&mut self, nodeid: u64) {
+        if !self.enabled() {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&nodeid) {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let seq = self.next_seq;
+            entry.seq = seq;
+            self.order.push_back((nodeid, seq));
+            self.compact_if_needed();
+        }
+    }
+
+    fn insert(
+        &mut self,
+        nodeid: u64,
+        backing: Arc<SharedPassthroughBacking<C>>,
+        memfd_bytes: u64,
+    ) -> Vec<Arc<SharedPassthroughBacking<C>>> {
+        let mut evicted = Vec::new();
+        if !self.enabled() || memfd_bytes > self.max_memfd_bytes {
+            return evicted;
+        }
+
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some(prev) = self.entries.insert(
+            nodeid,
+            CachedPassthrough {
+                backing,
+                memfd_bytes,
+                seq,
+            },
+        ) {
+            self.total_memfd_bytes = self.total_memfd_bytes.saturating_sub(prev.memfd_bytes);
+            evicted.push(prev.backing);
+        }
+        self.total_memfd_bytes = self.total_memfd_bytes.saturating_add(memfd_bytes);
+        self.order.push_back((nodeid, seq));
+
+        while self.entries.len() > self.max_entries || self.total_memfd_bytes > self.max_memfd_bytes
+        {
+            let Some((cand_ino, cand_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&cand_ino)
+                .is_some_and(|e| e.seq == cand_seq)
+                && let Some(removed) = self.entries.remove(&cand_ino)
+            {
+                self.total_memfd_bytes =
+                    self.total_memfd_bytes.saturating_sub(removed.memfd_bytes);
+                evicted.push(removed.backing);
+            }
+        }
+        self.compact_if_needed();
+        evicted
+    }
+
+    fn compact_if_needed(&mut self) {
+        let threshold = self.max_entries.saturating_mul(4).max(64);
+        if self.order.len() <= threshold {
+            return;
+        }
+        self.order
+            .retain(|(ino, seq)| self.entries.get(ino).is_some_and(|e| e.seq == *seq));
+    }
+}
+
+/// Per-inode pool coordinating shared `FOPEN_PASSTHROUGH` registrations across concurrent opens,
+/// with an optional bounded LRU cache keeping warm verified `memfd`/XFS backings alive across
+/// `FUSE_RELEASE` so repeated opens avoid re-hashing and re-copying blobs.
 pub struct InodePassthroughPool<C: Fn(i32) + Send + Sync> {
     slots: Mutex<HashMap<u64, InodeSlot<C>>>,
+    cache: Mutex<PassthroughLru<C>>,
 }
 
 impl<C: Fn(i32) + Send + Sync> Default for InodePassthroughPool<C> {
@@ -109,10 +215,30 @@ impl<C: Fn(i32) + Send + Sync> Default for InodePassthroughPool<C> {
 }
 
 impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
+    /// Create an uncached pool where passthrough backings are released as soon as the last open
+    /// handle closes.
     pub fn new() -> Self {
+        Self::with_cache_limits(0, 0)
+    }
+
+    /// Create a pool with a bounded LRU cache retaining up to `max_entries` verified passthrough
+    /// backings and at most `max_memfd_bytes` of sealed `memfd` memory across `FUSE_RELEASE`.
+    pub fn with_cache_limits(max_entries: usize, max_memfd_bytes: u64) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            cache: Mutex::new(PassthroughLru::new(max_entries, max_memfd_bytes)),
         }
+    }
+
+    /// Clear all cached passthrough backings (dropping them outside the cache lock).
+    pub fn clear_cache(&self) {
+        let evicted: Vec<Arc<SharedPassthroughBacking<C>>> = {
+            let mut lru = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            lru.order.clear();
+            lru.total_memfd_bytes = 0;
+            lru.entries.drain().map(|(_, v)| v.backing).collect()
+        };
+        drop(evicted);
     }
 
     /// Acquire or create an open handle for `nodeid`, invoking `insert_handle` while still holding
@@ -120,6 +246,32 @@ impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
     pub fn acquire_or_open<O, R, F>(
         &self,
         nodeid: u64,
+        open_file: O,
+        register_passthrough: R,
+        make_closer: impl FnOnce() -> C,
+        insert_handle: F,
+    ) -> Result<(u32, i32), BootError>
+    where
+        O: FnOnce() -> Result<File, BootError>,
+        R: FnOnce(&File) -> Option<i32>,
+        F: FnOnce(CasOpenMode<C>),
+    {
+        self.acquire_or_open_with_budget(
+            nodeid,
+            0,
+            open_file,
+            register_passthrough,
+            make_closer,
+            insert_handle,
+        )
+    }
+
+    /// Variant of `acquire_or_open` accounting `memfd_bytes` toward the pool's LRU memory budget
+    /// (`0` for direct XFS backing FDs that reuse the kernel page cache without `memfd` RAM).
+    pub fn acquire_or_open_with_budget<O, R, F>(
+        &self,
+        nodeid: u64,
+        memfd_bytes: u64,
         open_file: O,
         register_passthrough: R,
         make_closer: impl FnOnce() -> C,
@@ -144,6 +296,11 @@ impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
             let flags = mode.open_flags();
             let bid = mode.backing_id();
             insert_handle(mode);
+            drop(slot_guard);
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .touch(nodeid);
             return Ok((flags, bid));
         }
 
@@ -155,9 +312,19 @@ impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
                 on_close: make_closer(),
             });
             *slot_guard = Arc::downgrade(&shared);
+            let cached_ref = Arc::clone(&shared);
             let mode = CasOpenMode::Passthrough(shared);
             let flags = mode.open_flags();
             insert_handle(mode);
+            drop(slot_guard);
+
+            let evicted = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(nodeid, cached_ref, memfd_bytes);
+            drop(evicted);
+
             Ok((flags, bid))
         } else {
             let mode = CasOpenMode::Direct(backing_file);
@@ -235,6 +402,71 @@ impl CasResolver {
     pub fn intern_blob_ino(&self, cid: [u8; 32]) -> u64 {
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         intern_blob_ino_locked(&mut index, cid)
+    }
+
+    /// Fast-path metadata resolution for `FUSE_LOOKUP` that avoids streaming BLAKE3 verification
+    /// on stat/lookup. Upstream hydration still BLAKE3-verifies cold blobs before promotion, and
+    /// `FUSE_OPEN` always verifies BLAKE3 before exposing any file bytes or passthrough FD.
+    pub fn lookup_blob_metadata(
+        &self,
+        expected_shard: u8,
+        name: &str,
+    ) -> Result<Option<VerifiedBlobEntry>, BootError> {
+        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let cid = match decode_hex_32(name) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        if cid[0] != expected_shard {
+            return Ok(None);
+        }
+
+        {
+            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&ino) = index.by_cid.get(&cid)
+                && let Some(existing) = index.by_ino.get(&ino)
+            {
+                return Ok(Some(existing.clone()));
+            }
+        }
+
+        let cid_hex = encode_hex(&cid);
+        let path = self.store.blob_path(&cid_hex);
+
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.upstreams.is_empty() {
+                    return Ok(None);
+                }
+                self.try_hydrate_from_upstreams(&cid, &cid_hex)?;
+                match fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e2) => return Err(BootError::io(&path, e2)),
+                }
+            }
+            Err(e) => return Err(BootError::io(&path, e)),
+        };
+
+        let (mtime_sec, mtime_nsec) = file_mtime(&meta);
+        let size = meta.len();
+
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let ino = intern_blob_ino_locked(&mut index, cid);
+        let entry = VerifiedBlobEntry {
+            ino,
+            cid,
+            cid_hex,
+            path,
+            size,
+            mtime_sec,
+            mtime_nsec,
+        };
+        index.by_ino.insert(ino, entry.clone());
+        Ok(Some(entry))
     }
 
     /// Resolve, verify (or lazily fetch + verify), and cache a blob under `expected_shard`.
@@ -648,6 +880,7 @@ pub mod linux_fuse {
     // FUSE INIT / OPEN flags & ioctls
     const FUSE_ASYNC_READ: u32 = 1 << 0;
     const FUSE_BIG_WRITES: u32 = 1 << 5;
+    const FUSE_PARALLEL_DIROPS: u32 = 1 << 18;
     const FUSE_MAX_PAGES: u32 = 1 << 22;
     const FUSE_CACHE_SYMLINKS: u32 = 1 << 23;
     const FUSE_INIT_EXT: u32 = 1 << 30;
@@ -700,13 +933,18 @@ pub mod linux_fuse {
         let handles: Arc<Mutex<HashMap<u64, Arc<OpenHandle>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let inode_backings: Arc<InodePassthroughPool<FuseCloser>> =
-            Arc::new(InodePassthroughPool::new());
+            Arc::new(InodePassthroughPool::with_cache_limits(
+                DEFAULT_PASSTHROUGH_CACHE_MAX_ENTRIES,
+                DEFAULT_PASSTHROUGH_CACHE_MAX_MEMFD_BYTES,
+            ));
 
-        const WORKER_COUNT: usize = 4;
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(8);
         let (tx, rx) = mpsc::channel::<FuseJob>();
         let rx = Arc::new(Mutex::new(rx));
-        let mut workers = Vec::with_capacity(WORKER_COUNT);
-        for _ in 0..WORKER_COUNT {
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
             let rx = Arc::clone(&rx);
             let resolver = Arc::clone(&resolver);
             let fuse_dev = Arc::clone(&fuse_dev);
@@ -786,6 +1024,7 @@ pub mod linux_fuse {
             let mut guard = handles.lock().unwrap_or_else(|e| e.into_inner());
             guard.clear();
         }
+        inode_backings.clear_cache();
         if let Some(unique) = destroy_unique {
             write_reply(&fuse_dev, unique, &[]);
         }
@@ -813,6 +1052,7 @@ pub mod linux_fuse {
         let mut out_flags = in_flags
             & (FUSE_ASYNC_READ
                 | FUSE_BIG_WRITES
+                | FUSE_PARALLEL_DIROPS
                 | FUSE_MAX_PAGES
                 | FUSE_CACHE_SYMLINKS
                 | FUSE_INIT_EXT);
@@ -832,11 +1072,11 @@ pub mod linux_fuse {
         out[4..8].copy_from_slice(&in_minor.min(40).to_ne_bytes());
         out[8..12].copy_from_slice(&(1024u32 * 1024).to_ne_bytes()); // max_readahead 1 MiB
         out[12..16].copy_from_slice(&out_flags.to_ne_bytes());
-        out[16..18].copy_from_slice(&64u16.to_ne_bytes()); // max_background
-        out[18..20].copy_from_slice(&48u16.to_ne_bytes()); // congestion_threshold
+        out[16..18].copy_from_slice(&128u16.to_ne_bytes()); // max_background
+        out[18..20].copy_from_slice(&96u16.to_ne_bytes()); // congestion_threshold
         out[20..24].copy_from_slice(&(128u32 * 1024).to_ne_bytes()); // max_write
         out[24..28].copy_from_slice(&1u32.to_ne_bytes()); // time_gran
-        out[28..30].copy_from_slice(&32u16.to_ne_bytes()); // max_pages (128 KiB)
+        out[28..30].copy_from_slice(&256u16.to_ne_bytes()); // max_pages (1 MiB)
         out[32..36].copy_from_slice(&out_flags2.to_ne_bytes());
         out[36..40].copy_from_slice(&max_stack_depth.to_ne_bytes());
         write_reply(fuse_dev, unique, &out);
@@ -875,7 +1115,7 @@ pub mod linux_fuse {
                         write_error(fuse_dev, unique, libc::ENOENT);
                     }
                 } else if let Some(shard) = CasResolver::ino_to_shard(nodeid) {
-                    match resolver.lookup_blob(shard, name) {
+                    match resolver.lookup_blob_metadata(shard, name) {
                         Ok(Some(blob)) => {
                             let entry =
                                 encode_entry_out(blob.ino, libc::S_IFREG | 0o444, 1, blob.size);
@@ -955,8 +1195,14 @@ pub mod linux_fuse {
                 let fh = next_fh.fetch_add(1, Ordering::Relaxed);
                 let open_res = if passthrough_enabled {
                     let close_dev = Arc::clone(fuse_dev);
-                    inode_backings.acquire_or_open(
+                    let memfd_budget = if blob.size <= MAX_SEALED_MEMFD_BYTES {
+                        blob.size
+                    } else {
+                        0
+                    };
+                    inode_backings.acquire_or_open_with_budget(
                         nodeid,
+                        memfd_budget,
                         || open_verified_backing_file(&blob, true),
                         |f| try_register_passthrough(fuse_dev.as_raw_fd(), f.as_raw_fd()),
                         move || {
@@ -1029,7 +1275,7 @@ pub mod linux_fuse {
                     return;
                 };
 
-                let cap = size.min(128 * 1024);
+                let cap = size.min(1024 * 1024);
                 let mut data = vec![0u8; cap];
                 match read_full_at(handle.backing_file(), &mut data, offset) {
                     Ok(read_n) => {
@@ -1606,5 +1852,103 @@ mod tests {
         assert_eq!(flags2, FOPEN_PASSTHROUGH);
         assert_eq!(bid2, 101);
         assert_eq!(opens_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn passthrough_pool_lru_cache_reuses_backing_across_releases_and_evicts_by_budget() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+        let blob_path = tmp.path().join("cached.bin");
+        fs::write(&blob_path, b"warm cached payload").unwrap();
+
+        type Closer = Box<dyn Fn(i32) + Send + Sync>;
+        let pool: InodePassthroughPool<Closer> = InodePassthroughPool::with_cache_limits(2, 1024);
+        let handles: Mutex<HashMap<u64, Arc<CasOpenMode<Closer>>>> = Mutex::new(HashMap::new());
+        let opens = AtomicUsize::new(0);
+        let next_bid = AtomicI32::new(10);
+        let closed_bids: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let open_node = |fh: u64, nodeid: u64, memfd_bytes: u64| {
+            pool.acquire_or_open_with_budget(
+                nodeid,
+                memfd_bytes,
+                || {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    File::open(&blob_path).map_err(|e| BootError::io(&blob_path, e))
+                },
+                |_| Some(next_bid.fetch_add(1, Ordering::SeqCst)),
+                || {
+                    let closed = Arc::clone(&closed_bids);
+                    Box::new(move |bid| {
+                        closed.lock().unwrap().push(bid);
+                    })
+                },
+                |mode| {
+                    handles.lock().unwrap().insert(fh, Arc::new(mode));
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Open node 400 (512 B), then release it: cache keeps backing_id 10 warm!
+        let (_, bid1) = open_node(1, 400, 512);
+        assert_eq!(bid1, 10);
+        handles.lock().unwrap().remove(&1);
+        assert!(closed_bids.lock().unwrap().is_empty());
+
+        // 2. Re-open node 400 after release: instant LRU hit, ZERO extra open_file calls!
+        let (_, bid1_again) = open_node(2, 400, 512);
+        assert_eq!(bid1_again, 10);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        handles.lock().unwrap().remove(&2);
+
+        // 3. Open node 401 (512 B) -> total memfd = 1024 B (within budget, both 400 & 401 cached).
+        let (_, bid2) = open_node(3, 401, 512);
+        assert_eq!(bid2, 11);
+        handles.lock().unwrap().remove(&3);
+        assert!(closed_bids.lock().unwrap().is_empty());
+
+        // 4. Touch node 400 so 401 becomes LRU, then open node 402 (512 B) -> evicts 401 (bid 11).
+        let (_, _) = open_node(4, 400, 512);
+        handles.lock().unwrap().remove(&4);
+        let (_, bid3) = open_node(5, 402, 512);
+        assert_eq!(bid3, 12);
+        assert_eq!(*closed_bids.lock().unwrap(), vec![11]);
+
+        // 5. Clear cache while handle 5 (node 402) is still open: 400 (bid 10) closes now,
+        //    402 (bid 12) stays alive until handle 5 is released.
+        pool.clear_cache();
+        assert_eq!(*closed_bids.lock().unwrap(), vec![11, 10]);
+        handles.lock().unwrap().remove(&5);
+        assert_eq!(*closed_bids.lock().unwrap(), vec![11, 10, 12]);
+    }
+
+    #[test]
+    fn lookup_blob_metadata_caches_inodes_and_defers_integrity_check_to_open() {
+        let tmp = TempDir::new().unwrap();
+        let store = CasStore::new(tmp.path().join("blobs"));
+        let payload = b"deferred verification payload";
+        let cid = store.write_verified_blob(payload).unwrap();
+        let hex = encode_hex(&cid);
+
+        let resolver = CasResolver::new(store.clone(), Vec::new());
+        let first = resolver
+            .lookup_blob_metadata(cid[0], &hex)
+            .unwrap()
+            .expect("metadata lookup should succeed");
+        let second = resolver
+            .lookup_blob_metadata(cid[0], &hex)
+            .unwrap()
+            .expect("cached metadata lookup should succeed");
+        assert_eq!(first.ino, second.ino);
+        assert_eq!(first.size, payload.len() as u64);
+
+        // Corrupt on disk after metadata lookup: FUSE_OPEN's open_verified_backing_file still fails closed!
+        fs::write(&first.path, b"CORRUPTED ON DISK!!!!!!!!!!!!").unwrap();
+        assert!(matches!(
+            open_verified_backing_file(&first, true),
+            Err(BootError::IntegrityMismatch { .. })
+        ));
     }
 }
