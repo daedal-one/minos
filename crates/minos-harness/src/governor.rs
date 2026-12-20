@@ -198,6 +198,95 @@ impl FocusGovernor {
     }
 }
 
+/// Automatic model-tier router & attention-relevance scorer so users never have to configure
+/// manual effort/focus percentages.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AutoEffortRouter;
+
+impl AutoEffortRouter {
+    /// Automatically choose `ModelTier` for a turn based on prompt complexity, foreground state,
+    /// and whether a native application is bound to the activity.
+    pub fn select_tier(
+        prompt: &str,
+        is_foreground: bool,
+        has_bound_native_app: bool,
+    ) -> ModelTier {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return if is_foreground {
+                ModelTier::Fast
+            } else {
+                ModelTier::Local
+            };
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let deep_reasoning_keywords = [
+            "architett",
+            "architect",
+            "confronta",
+            "compare",
+            "benchmark",
+            "analizza",
+            "analyze",
+            "refactor",
+            "contratt",
+            "contract",
+            "pianifica",
+            "strateg",
+            "debug",
+            "dimostra",
+            "progetta",
+            "ottimizza",
+        ];
+
+        let is_complex = trimmed.chars().count() > 140
+            || trimmed.lines().count() >= 3
+            || deep_reasoning_keywords.iter().any(|kw| lower.contains(kw));
+
+        if is_complex {
+            return ModelTier::Frontier;
+        }
+
+        if is_foreground || has_bound_native_app {
+            return ModelTier::Fast;
+        }
+
+        let action_keywords = [
+            "invia", "rispondi", "copia", "sposta", "firma", "comprimi", "apri", "crea", "modifica",
+        ];
+        if action_keywords.iter().any(|kw| lower.contains(kw)) {
+            ModelTier::Fast
+        } else {
+            ModelTier::Local
+        }
+    }
+
+    /// Compute automatic visual relevance (`0..=100`) driven by urgency and live activity
+    /// rather than a manual user-set `Focus %`.
+    pub const fn attention_relevance_weight(
+        awaiting_approval: bool,
+        is_running: bool,
+        is_foreground: bool,
+        has_active_app_or_output: bool,
+        is_archived: bool,
+    ) -> u8 {
+        if is_archived {
+            0
+        } else if awaiting_approval {
+            95
+        } else if is_running && is_foreground {
+            85
+        } else if is_running {
+            70
+        } else if is_foreground || has_active_app_or_output {
+            58
+        } else {
+            32
+        }
+    }
+}
+
 fn scale_slice_in_steps_of_five(
     bubbles: &mut [(String, u8)],
     skip_idx: Option<usize>,
@@ -375,5 +464,29 @@ mod tests {
         for (_, f) in &four[1..] {
             assert_eq!(f % 5, 0);
         }
+    }
+
+    #[test]
+    fn auto_effort_router_picks_tier_from_complexity_and_context_without_manual_focus() {
+        assert_eq!(
+            AutoEffortRouter::select_tier(
+                "Analizza e confronta l'architettura di SearchBridge v3 con i benchmark p99",
+                true,
+                false
+            ),
+            ModelTier::Frontier
+        );
+        assert_eq!(
+            AutoEffortRouter::select_tier("Copia il PDF sulla chiavetta", true, false),
+            ModelTier::Fast
+        );
+        assert_eq!(
+            AutoEffortRouter::select_tier("controllo stato indice", false, false),
+            ModelTier::Local
+        );
+        assert!(
+            AutoEffortRouter::attention_relevance_weight(true, false, false, false, false)
+                > AutoEffortRouter::attention_relevance_weight(false, true, false, false, false)
+        );
     }
 }
