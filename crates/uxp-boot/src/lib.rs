@@ -151,16 +151,46 @@ pub fn sync_dir(dir: &Path) -> Result<(), BootError> {
 
 /// Atomically write bytes to `target` via sibling temp file + `sync_all` + `rename` + `sync_dir`.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), BootError> {
-    atomic_write_bytes_inner(target, bytes, false)
+    atomic_write_bytes_inner(target, bytes, false, true)
+}
+
+/// Atomically write bytes to `target` via sibling temp file + `rename`, deferring durability to a
+/// batch `sync_filesystem()` call (used for bulk CAS blob hydration).
+pub fn atomic_write_bytes_unsynced(target: &Path, bytes: &[u8]) -> Result<(), BootError> {
+    atomic_write_bytes_inner(target, bytes, false, false)
 }
 
 /// Atomically write secret/private bytes to `target` with `0600` file permissions from creation
 /// (no `0644` -> `chmod 0600` race window) and `0700` for any newly created parent directories.
 pub fn atomic_write_private_bytes(target: &Path, bytes: &[u8]) -> Result<(), BootError> {
-    atomic_write_bytes_inner(target, bytes, true)
+    atomic_write_bytes_inner(target, bytes, true, true)
 }
 
-fn atomic_write_bytes_inner(target: &Path, bytes: &[u8], private: bool) -> Result<(), BootError> {
+/// Flush all dirty data and metadata on the filesystem containing `path`.
+pub fn sync_filesystem(path: &Path) -> Result<(), BootError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let f = fs::File::open(path).map_err(|e| BootError::io(path, e))?;
+        // SAFETY: `f.as_raw_fd()` is a valid open file descriptor for the duration of this call.
+        let rc = unsafe { libc::syncfs(f.as_raw_fd()) };
+        if rc != 0 {
+            return Err(BootError::io(path, std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        sync_dir(path)
+    }
+}
+
+fn atomic_write_bytes_inner(
+    target: &Path,
+    bytes: &[u8],
+    private: bool,
+    sync: bool,
+) -> Result<(), BootError> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -177,7 +207,7 @@ fn atomic_write_bytes_inner(target: &Path, bytes: &[u8], private: bool) -> Resul
         }
         #[cfg(not(unix))]
         fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
-    } else {
+    } else if !parent.exists() {
         fs::create_dir_all(parent).map_err(|e| BootError::io(parent, e))?;
     }
 
@@ -204,7 +234,9 @@ fn atomic_write_bytes_inner(target: &Path, bytes: &[u8], private: bool) -> Resul
         let mut file = opts.open(&tmp_path).map_err(|e| BootError::io(&tmp_path, e))?;
         file.write_all(bytes)
             .map_err(|e| BootError::io(&tmp_path, e))?;
-        file.sync_all().map_err(|e| BootError::io(&tmp_path, e))?;
+        if sync {
+            file.sync_all().map_err(|e| BootError::io(&tmp_path, e))?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -216,7 +248,9 @@ fn atomic_write_bytes_inner(target: &Path, bytes: &[u8], private: bool) -> Resul
         let _ = fs::remove_file(&tmp_path);
         return Err(BootError::io(target, e));
     }
-    sync_dir(parent)?;
+    if sync {
+        sync_dir(parent)?;
+    }
     Ok(())
 }
 
