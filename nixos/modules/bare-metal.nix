@@ -532,6 +532,13 @@ in
       DefaultFileSystemType = "ext4";
     };
 
+    # systemd-homed allocates UIDs/GIDs in 60001..60513, above NixOS's default login.defs
+    # UID_MAX (60000), which causes cosmic-greeter to filter homed accounts out of the user list.
+    security.loginDefs.settings = {
+      UID_MAX = lib.mkForce 60513;
+      GID_MAX = lib.mkForce 60513;
+    };
+
     # Ephemeral system account hosting the Wayland graphical first-boot onboarding session.
     users.groups.minos-setup = { };
     users.users.minos-setup = {
@@ -584,6 +591,11 @@ in
     };
 
     hardware.bluetooth.powerOnBoot = lib.mkDefault true;
+    # Expose org.bluez.Bearer.LE1 and PreferredBearer="le" so dual-mode peers (macOS / iOS / Linux)
+    # connect strictly over BLE GATT without triggering Classic BR/EDR A2DP/HFP profiles.
+    hardware.bluetooth.settings.General = {
+      Experimental = lib.mkDefault true;
+    };
 
     # Ensure greetd / cosmic-greeter authenticates through the full `login` PAM stack so
     # `pam_systemd_home.so` always unlocks and mounts LUKS2 `systemd-homed` user profiles.
