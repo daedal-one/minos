@@ -340,6 +340,12 @@ pub fn build_session_env(config: &SessionConfig, runtime_dir: &Path) -> BTreeMap
         "MINOSD_SOCKET".to_string(),
         runtime_dir.join("minosd.sock").display().to_string(),
     );
+    if config.compositor == CompositorKind::Labwc {
+        env.insert(
+            "LABWC_CONFIG_DIR".to_string(),
+            runtime_dir.join("labwc").display().to_string(),
+        );
+    }
     if let Some(web_dir) = &config.web_dir {
         env.insert(
             "MINOSD_STATIC_DIR".to_string(),
@@ -641,6 +647,9 @@ async fn terminate_child_gracefully(mut child: Child) {
 /// 3. Launches `cage` or `labwc` with the kiosk/app browser and returns its exit code.
 pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
     let runtime_dir = ensure_session_runtime_dir()?;
+    if config.compositor == CompositorKind::Labwc {
+        let _ = provision_labwc_config_dir(&runtime_dir, 1920, 1080, 0.42);
+    }
     let addr = config.http_socket_addr()?;
     let plan = build_launch_plan(&config, runtime_dir)?;
 
@@ -1180,6 +1189,601 @@ pub fn probe_hardware_status_with_roots(
 }
 
 // ============================================================================
+// Wayland App-Docking Stage Geometry, PiP Rules & `labwc` Config Synthesis
+// ============================================================================
+
+/// Where a native `xdg_toplevel` or WebApp window docks on the AgentShell stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageSlotKind {
+    /// Docked cleanly inside the right-hand Split Detail stage alongside the hero bubble.
+    SplitDetail,
+    /// Expanded across the main desktop stage below the top breadcrumb bar, keeping Orizzonte accessible.
+    FullStage,
+    /// Floating always-on-top corner Picture-in-Picture (`PiP`) window for active video or calls.
+    CornerPip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageGeometry {
+    pub slot: StageSlotKind,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub always_on_top: bool,
+    pub borderless: bool,
+}
+
+/// Compute pixel-accurate Wayland window geometry for docked apps, full-stage apps, and corner PiP.
+pub fn compute_stage_geometry(
+    slot: StageSlotKind,
+    screen_w: u32,
+    screen_h: u32,
+    split_ratio: f32,
+) -> StageGeometry {
+    let w = screen_w.max(640);
+    let h = screen_h.max(480);
+    let clamped_ratio = split_ratio.clamp(0.28, 0.60);
+
+    match slot {
+        StageSlotKind::SplitDetail => {
+            let x = ((w as f32) * clamped_ratio).round() as u32;
+            let right_pad = 28u32;
+            let y = 60u32;
+            let bottom_pad = 92u32;
+            StageGeometry {
+                slot,
+                x: x as i32,
+                y: y as i32,
+                width: w.saturating_sub(x + right_pad).max(320),
+                height: h.saturating_sub(y + bottom_pad).max(240),
+                always_on_top: false,
+                borderless: true,
+            }
+        }
+        StageSlotKind::FullStage => {
+            let margin_x = 18u32;
+            let top_y = 54u32;
+            let bottom_pad = 84u32;
+            StageGeometry {
+                slot,
+                x: margin_x as i32,
+                y: top_y as i32,
+                width: w.saturating_sub(margin_x * 2).max(480),
+                height: h.saturating_sub(top_y + bottom_pad).max(320),
+                always_on_top: false,
+                borderless: true,
+            }
+        }
+        StageSlotKind::CornerPip => {
+            let pip_w = (w / 4).clamp(320, 420);
+            let pip_h = ((pip_w * 9) / 16).max(180);
+            let margin_r = 24u32;
+            let margin_b = 92u32;
+            StageGeometry {
+                slot,
+                x: w.saturating_sub(pip_w + margin_r) as i32,
+                y: h.saturating_sub(pip_h + margin_b) as i32,
+                width: pip_w,
+                height: pip_h,
+                always_on_top: true,
+                borderless: true,
+            }
+        }
+    }
+}
+
+/// Synthesize a borderless, stage-aware `labwc` `rc.xml` so native ArtCraft apps (`wordcraft`,
+/// `pdfcraft`, `photocraft`, `vectorcraft`), WebApp windows, and `PiP` video players dock directly
+/// into AgentShell's Split Detail stage or float cleanly as Corner PiP without window-border clutter.
+pub fn synthesize_labwc_rc_xml(screen_w: u32, screen_h: u32, split_ratio: f32) -> String {
+    let split = compute_stage_geometry(StageSlotKind::SplitDetail, screen_w, screen_h, split_ratio);
+    let pip = compute_stage_geometry(StageSlotKind::CornerPip, screen_w, screen_h, split_ratio);
+
+    format!(
+        r#"<?xml version="1.0"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <core>
+    <decoration>client</decoration>
+    <gap>0</gap>
+    <adaptiveSync>no</adaptiveSync>
+  </core>
+  <placement>
+    <policy>automatic</policy>
+  </placement>
+  <windowRules>
+    <!-- Primary AgentShell WebGL + HTML Spatial Desktop Surface -->
+    <windowRule identifier="chromium*" title="*MinOS*">
+      <serverDecoration>no</serverDecoration>
+      <skipTaskbar>yes</skipTaskbar>
+      <action name="Maximize" />
+    </windowRule>
+
+    <!-- Native ArtCraft Suite & Productivity Apps Docked into Split Detail Stage -->
+    <windowRule identifier="*craft*">
+      <serverDecoration>no</serverDecoration>
+      <action name="MoveTo" x="{split_x}" y="{split_y}" />
+      <action name="ResizeTo" width="{split_w}" height="{split_h}" />
+    </windowRule>
+    <windowRule identifier="minos-stage-*">
+      <serverDecoration>no</serverDecoration>
+      <action name="MoveTo" x="{split_x}" y="{split_y}" />
+      <action name="ResizeTo" width="{split_w}" height="{split_h}" />
+    </windowRule>
+
+    <!-- Corner Picture-in-Picture (YouTube, MPV, Video Calls) -->
+    <windowRule title="*Picture-in-Picture*">
+      <serverDecoration>no</serverDecoration>
+      <action name="ToggleAlwaysOnTop" />
+      <action name="MoveTo" x="{pip_x}" y="{pip_y}" />
+      <action name="ResizeTo" width="{pip_w}" height="{pip_h}" />
+    </windowRule>
+    <windowRule identifier="minos-pip*">
+      <serverDecoration>no</serverDecoration>
+      <action name="ToggleAlwaysOnTop" />
+      <action name="MoveTo" x="{pip_x}" y="{pip_y}" />
+      <action name="ResizeTo" width="{pip_w}" height="{pip_h}" />
+    </windowRule>
+  </windowRules>
+</openbox_config>
+"#,
+        split_x = split.x,
+        split_y = split.y,
+        split_w = split.width,
+        split_h = split.height,
+        pip_x = pip.x,
+        pip_y = pip.y,
+        pip_w = pip.width,
+        pip_h = pip.height,
+    )
+}
+
+/// Write `$runtime_dir/labwc/rc.xml` (`0700` dir, `0600` file) for the Wayland session.
+pub fn provision_labwc_config_dir(
+    runtime_dir: &Path,
+    screen_w: u32,
+    screen_h: u32,
+    split_ratio: f32,
+) -> io::Result<PathBuf> {
+    let labwc_dir = runtime_dir.join("labwc");
+    std::fs::create_dir_all(&labwc_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&labwc_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let rc_path = labwc_dir.join("rc.xml");
+    let xml = synthesize_labwc_rc_xml(screen_w, screen_h, split_ratio);
+    std::fs::write(&rc_path, xml)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rc_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(labwc_dir)
+}
+
+// ============================================================================
+// Freedesktop `.desktop` Application Catalog Discovery (for Orizzonte Launcher)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppCategory {
+    Craft,
+    Media,
+    Browser,
+    Comms,
+    Productivity,
+    Files,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopAppEntry {
+    pub app_id: String,
+    pub name: String,
+    pub summary: String,
+    pub exec_program: String,
+    pub exec_args: Vec<String>,
+    pub icon: Option<String>,
+    pub category: AppCategory,
+    pub mime_types: Vec<String>,
+    pub supports_mcp: bool,
+    pub default_slot: StageSlotKind,
+}
+
+fn strip_desktop_field_codes(raw_exec: &str) -> Option<(String, Vec<String>)> {
+    let tokens: Vec<&str> = raw_exec
+        .split_whitespace()
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+            )
+        })
+        .collect();
+    let first = tokens.first()?.trim_matches('"');
+    if first.is_empty() {
+        return None;
+    }
+    let args = tokens[1..]
+        .iter()
+        .map(|t| t.trim_matches('"').to_string())
+        .collect();
+    Some((first.to_string(), args))
+}
+
+fn classify_desktop_app(app_id: &str, categories: &str) -> (AppCategory, bool) {
+    let id_lower = app_id.to_ascii_lowercase();
+    let cat_lower = categories.to_ascii_lowercase();
+    if id_lower.contains("wordcraft")
+        || id_lower.contains("pdfcraft")
+        || id_lower.contains("photocraft")
+        || id_lower.contains("vectorcraft")
+        || id_lower.contains("filmcraft")
+    {
+        (AppCategory::Craft, true)
+    } else if cat_lower.contains("webbrowser") || id_lower.contains("chromium") || id_lower.contains("firefox") {
+        (AppCategory::Browser, false)
+    } else if cat_lower.contains("audiovideo")
+        || cat_lower.contains("video")
+        || cat_lower.contains("player")
+        || id_lower.contains("mpv")
+        || id_lower.contains("youtube")
+    {
+        (AppCategory::Media, false)
+    } else if cat_lower.contains("instantmessaging")
+        || cat_lower.contains("chat")
+        || cat_lower.contains("email")
+        || cat_lower.contains("telephony")
+    {
+        (AppCategory::Comms, false)
+    } else if cat_lower.contains("filemanager") || id_lower.contains("files") {
+        (AppCategory::Files, false)
+    } else if cat_lower.contains("office") || cat_lower.contains("calendar") {
+        (AppCategory::Productivity, false)
+    } else {
+        (AppCategory::System, false)
+    }
+}
+
+/// Parse an XDG `.desktop` file into a `DesktopAppEntry` (returning `None` if `Hidden=true` or `NoDisplay=true`).
+pub fn parse_desktop_entry(app_id: &str, content: &str) -> Option<DesktopAppEntry> {
+    let mut in_entry = false;
+    let mut name = None;
+    let mut summary = None;
+    let mut exec = None;
+    let mut icon = None;
+    let mut categories = String::new();
+    let mut mime_types = Vec::new();
+    let mut hidden = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Name" if name.is_none() => name = Some(val.to_string()),
+            "Comment" | "GenericName" if summary.is_none() => summary = Some(val.to_string()),
+            "Exec" => exec = Some(val.to_string()),
+            "Icon" => icon = Some(val.to_string()),
+            "Categories" => categories = val.to_string(),
+            "MimeType" => {
+                mime_types = val
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            "NoDisplay" | "Hidden" if val.eq_ignore_ascii_case("true") => hidden = true,
+            _ => {}
+        }
+    }
+
+    if hidden {
+        return None;
+    }
+    let name = name?;
+    let (exec_program, exec_args) = strip_desktop_field_codes(&exec?)?;
+    let (category, supports_mcp) = classify_desktop_app(app_id, &categories);
+
+    Some(DesktopAppEntry {
+        app_id: app_id.to_string(),
+        name,
+        summary: summary.unwrap_or_else(|| "Applicazione desktop".to_string()),
+        exec_program,
+        exec_args,
+        icon,
+        category,
+        mime_types,
+        supports_mcp,
+        default_slot: StageSlotKind::SplitDetail,
+    })
+}
+
+/// First-class MinOS ArtCraft & system surfaces always available in Orizzonte.
+pub fn builtin_minos_apps() -> Vec<DesktopAppEntry> {
+    vec![
+        DesktopAppEntry {
+            app_id: "wordcraft".to_string(),
+            name: "WordCraft".to_string(),
+            summary: "Documenti, scrittura assistita e contratti".to_string(),
+            exec_program: "wordcraft".to_string(),
+            exec_args: Vec::new(),
+            icon: Some("file-text".to_string()),
+            category: AppCategory::Craft,
+            mime_types: vec![
+                "text/markdown".to_string(),
+                "text/plain".to_string(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_string(),
+            ],
+            supports_mcp: true,
+            default_slot: StageSlotKind::SplitDetail,
+        },
+        DesktopAppEntry {
+            app_id: "pdfcraft".to_string(),
+            name: "PdfCraft".to_string(),
+            summary: "Lettura, firma, annotazione e compressione PDF".to_string(),
+            exec_program: "pdfcraft".to_string(),
+            exec_args: Vec::new(),
+            icon: Some("file".to_string()),
+            category: AppCategory::Craft,
+            mime_types: vec!["application/pdf".to_string()],
+            supports_mcp: true,
+            default_slot: StageSlotKind::SplitDetail,
+        },
+        DesktopAppEntry {
+            app_id: "photocraft".to_string(),
+            name: "PhotoCraft".to_string(),
+            summary: "Ritocco fotografico, ritaglio ed esportazione rapida".to_string(),
+            exec_program: "photocraft".to_string(),
+            exec_args: Vec::new(),
+            icon: Some("image".to_string()),
+            category: AppCategory::Craft,
+            mime_types: vec!["image/png".to_string(), "image/jpeg".to_string(), "image/webp".to_string()],
+            supports_mcp: true,
+            default_slot: StageSlotKind::SplitDetail,
+        },
+        DesktopAppEntry {
+            app_id: "vectorcraft".to_string(),
+            name: "VectorCraft".to_string(),
+            summary: "Grafica vettoriale, diagrammi e illustrazioni SVG".to_string(),
+            exec_program: "vectorcraft".to_string(),
+            exec_args: Vec::new(),
+            icon: Some("pen-tool".to_string()),
+            category: AppCategory::Craft,
+            mime_types: vec!["image/svg+xml".to_string()],
+            supports_mcp: true,
+            default_slot: StageSlotKind::SplitDetail,
+        },
+    ]
+}
+
+/// Discover installed `.desktop` applications across `dirs`, merged with `builtin_minos_apps()`.
+pub fn discover_desktop_apps_in_dirs(dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
+    let mut map = BTreeMap::new();
+    for entry in builtin_minos_apps() {
+        map.insert(entry.app_id.clone(), entry);
+    }
+
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(parsed) = parse_desktop_entry(stem, &text) {
+                map.insert(parsed.app_id.clone(), parsed);
+            }
+        }
+    }
+
+    map.into_values().collect()
+}
+
+pub fn discover_system_desktop_apps() -> Vec<DesktopAppEntry> {
+    let mut dirs = vec![
+        PathBuf::from("/run/current-system/sw/share/applications"),
+        PathBuf::from("/usr/share/applications"),
+    ];
+    if let Some(home) = non_empty_env("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    }
+    discover_desktop_apps_in_dirs(&dirs)
+}
+
+// ============================================================================
+// Removable USB / SD Volume Hotplug Discovery, Atomic Copy & Safe Eject
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovableVolume {
+    pub volume_id: String,
+    pub label: String,
+    pub device: String,
+    pub mount_point: PathBuf,
+    pub fs_type: String,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub read_only: bool,
+}
+
+fn unescape_mount_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+fn is_removable_mount_point(mount_point: &str) -> bool {
+    mount_point.starts_with("/run/media/")
+        || mount_point.starts_with("/media/")
+        || (mount_point.starts_with("/Volumes/") && mount_point != "/Volumes/Macintosh HD")
+}
+
+fn statvfs_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        unsafe {
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c_path.as_ptr(), &mut stat) == 0 {
+                let frsize = if stat.f_frsize > 0 {
+                    stat.f_frsize as u64
+                } else {
+                    stat.f_bsize as u64
+                };
+                let total = (stat.f_blocks as u64).saturating_mul(frsize);
+                let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+                return Some((total, avail));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Parse `/proc/mounts`-formatted lines for mounted removable USB/SD drives.
+pub fn parse_removable_volumes_from_mounts(mounts_text: &str) -> Vec<RemovableVolume> {
+    let mut volumes = Vec::new();
+    for raw_line in mounts_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let device = unescape_mount_field(parts[0]);
+        let mount_str = unescape_mount_field(parts[1]);
+        let fs_type = parts[2].to_string();
+        let opts = parts[3];
+
+        if !is_removable_mount_point(&mount_str) {
+            continue;
+        }
+        let mount_point = PathBuf::from(&mount_str);
+        let label = mount_point
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("USB Drive")
+            .to_string();
+        let slug: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let read_only = opts.split(',').any(|o| o == "ro");
+        let (total_bytes, free_bytes) = statvfs_space_bytes(&mount_point)
+            .map(|(t, f)| (Some(t), Some(f)))
+            .unwrap_or((None, None));
+
+        volumes.push(RemovableVolume {
+            volume_id: format!("vol-{}", slug.trim_matches('-')),
+            label,
+            device,
+            mount_point,
+            fs_type,
+            total_bytes,
+            free_bytes,
+            read_only,
+        });
+    }
+    volumes
+}
+
+pub fn discover_removable_volumes() -> Vec<RemovableVolume> {
+    if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
+        let found = parse_removable_volumes_from_mounts(&text);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Copy `src_file` onto `volume_mount` using an atomic temporary sibling + `sync_all()` so
+/// yanking a USB stick mid-copy never leaves a corrupted half-written target filename.
+pub fn copy_file_to_volume_atomic(src_file: &Path, volume_mount: &Path) -> io::Result<(PathBuf, u64)> {
+    let file_name = src_file.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "source path has no filename")
+    })?;
+    let dest_path = volume_mount.join(file_name);
+    let tmp_name = format!(".minos-copy-{}.part", file_name.to_string_lossy());
+    let tmp_path = volume_mount.join(tmp_name);
+
+    let mut src = std::fs::File::open(src_file)?;
+    let mut dst = std::fs::File::create(&tmp_path)?;
+    let copied = io::copy(&mut src, &mut dst)?;
+    dst.sync_all()?;
+    drop(dst);
+    std::fs::rename(&tmp_path, &dest_path)?;
+    Ok((dest_path, copied))
+}
+
+/// Build the non-root `udisksctl` unmount command for safely ejecting a removable volume.
+pub fn build_safe_eject_command(volume: &RemovableVolume) -> CommandSpec {
+    if volume.device.starts_with("/dev/") {
+        CommandSpec::new(
+            "udisksctl",
+            vec![
+                "unmount".to_string(),
+                "--no-user-interaction".to_string(),
+                "-b".to_string(),
+                volume.device.clone(),
+            ],
+        )
+    } else {
+        CommandSpec::new(
+            "gio",
+            vec![
+                "mount".to_string(),
+                "-u".to_string(),
+                volume.mount_point.display().to_string(),
+            ],
+        )
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -1533,5 +2137,81 @@ mod tests {
                 server.wait().await;
             }
         }
+    }
+
+    #[test]
+    fn stage_geometry_and_labwc_rc_xml_cover_split_full_and_corner_pip() {
+        let split = compute_stage_geometry(StageSlotKind::SplitDetail, 1920, 1080, 0.42);
+        assert_eq!(split.x, 806);
+        assert_eq!(split.y, 60);
+        assert!(split.width > 1000);
+        assert!(split.borderless);
+        assert!(!split.always_on_top);
+
+        let full = compute_stage_geometry(StageSlotKind::FullStage, 1920, 1080, 0.42);
+        assert_eq!(full.x, 18);
+        assert_eq!(full.width, 1920 - 36);
+
+        let pip = compute_stage_geometry(StageSlotKind::CornerPip, 1920, 1080, 0.42);
+        assert!(pip.always_on_top);
+        assert_eq!(pip.width, 420);
+        assert_eq!(pip.height, 236);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = provision_labwc_config_dir(tmp.path(), 1920, 1080, 0.42).expect("provision labwc");
+        let xml = std::fs::read_to_string(dir.join("rc.xml")).expect("read rc.xml");
+        assert!(xml.contains("*craft*"));
+        assert!(xml.contains("*Picture-in-Picture*"));
+        assert!(xml.contains("ToggleAlwaysOnTop"));
+    }
+
+    #[test]
+    fn desktop_app_discovery_parses_entries_strips_field_codes_and_skips_hidden() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("mpv.desktop"),
+            "[Desktop Entry]\nName=mpv Media Player\nComment=Play movies and songs\nExec=mpv --player-operation-mode=pseudo-gui -- %U\nIcon=mpv\nCategories=AudioVideo;Video;Player;\nMimeType=video/mp4;video/webm;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("secret.desktop"),
+            "[Desktop Entry]\nName=Hidden Helper\nExec=helper %f\nNoDisplay=true\n",
+        )
+        .unwrap();
+
+        let apps = discover_desktop_apps_in_dirs(&[tmp.path().to_path_buf()]);
+        assert!(apps.iter().any(|a| a.app_id == "wordcraft" && a.supports_mcp));
+        let mpv = apps.iter().find(|a| a.app_id == "mpv").expect("mpv discovered");
+        assert_eq!(mpv.exec_program, "mpv");
+        assert_eq!(mpv.exec_args, vec!["--player-operation-mode=pseudo-gui", "--"]);
+        assert_eq!(mpv.category, AppCategory::Media);
+        assert!(!apps.iter().any(|a| a.app_id == "secret"));
+    }
+
+    #[test]
+    fn removable_volumes_parser_atomic_copy_and_safe_eject_work() {
+        let mounts = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n\
+/dev/sdb1 /run/media/carlo/Kingston\\04032GB exfat rw,nosuid,nodev 0 0\n";
+        let vols = parse_removable_volumes_from_mounts(mounts);
+        assert_eq!(vols.len(), 1);
+        assert_eq!(vols[0].label, "Kingston 32GB");
+        assert_eq!(vols[0].device, "/dev/sdb1");
+        assert_eq!(vols[0].fs_type, "exfat");
+        assert!(!vols[0].read_only);
+
+        let eject = build_safe_eject_command(&vols[0]);
+        assert_eq!(eject.program, "udisksctl");
+        assert!(eject.args.contains(&"/dev/sdb1".to_string()));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("Budget_Q4_v3.pdf");
+        let usb = tmp.path().join("usb-mount");
+        std::fs::create_dir_all(&usb).unwrap();
+        std::fs::write(&src, b"PDF-SIGNED-PAYLOAD").unwrap();
+
+        let (dst, bytes) = copy_file_to_volume_atomic(&src, &usb).expect("atomic copy");
+        assert_eq!(bytes, 18);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"PDF-SIGNED-PAYLOAD");
     }
 }

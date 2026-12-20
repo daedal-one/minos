@@ -1779,10 +1779,12 @@ html[data-theme="light"] .horizon-reply { color: var(--text-primary); }
 .log-time { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); margin-right: 6px; }
 
 /* Responsive */
+@media (max-width: 1140px) {
+  .bubble-callout { display: none; }
+}
 @media (max-width: 1040px) {
   .hud-right { width: 204px; right: 18px; }
   .hud-left-whisper { left: 18px; max-width: 204px; }
-  .bubble-callout { display: none; }
   .gen-panel { left: 36%; right: 18px; }
 }
 @media (max-width: 820px) {

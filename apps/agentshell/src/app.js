@@ -16,6 +16,12 @@ import {
   ProfileEngine,
   STUDIO_PRESETS,
 } from './adaptation/profile-engine.js';
+import { createDesktopStore, MEDIA_CATALOG } from './desktop/desktop-store.js';
+import {
+  DOCKED_TAB_META,
+  DOCKED_VIEW_IDS,
+  initDesktopSurfaces,
+} from './desktop/desktop-surfaces.js';
 
 /* =====================================================================
    1. CRISP STROKE ICONS
@@ -707,10 +713,11 @@ export async function bootAgentShell() {
   const networkPopover = document.getElementById('network-popover');
   const devicesPopover = document.getElementById('devices-popover');
   const audioPopover = document.getElementById('audio-popover');
-  const appearancePopover = document.getElementById('appearance-popover');
   const omniFormEl = document.getElementById('omni-form');
   const omniInputEl = document.getElementById('omni-input');
   const horizonCoreEl = document.getElementById('omni-mic-btn');
+  const desktopStore = createDesktopStore();
+  let desktopSurfaces = null;
 
   /* =====================================================================
      STATE & LIVE MINOSD BRIDGE
@@ -839,7 +846,6 @@ export async function bootAgentShell() {
 
       const heroB = getBubble(state.detailBubbleId);
       pluginCtx.genUi?.notifyHostContextChanged?.(profile, heroB?.colorHex || '#2ef2b8');
-      renderAppearancePopover();
       if (state.detailBubbleId) renderGenerativePanel();
     },
   });
@@ -1757,17 +1763,28 @@ export async function bootAgentShell() {
     const div = document.createElement('div');
     div.className = 'popover-divider';
     roomPopover.appendChild(div);
-    const lookBtn = document.createElement('button');
-    lookBtn.type = 'button';
-    lookBtn.className = 'room-option';
-    lookBtn.innerHTML = `<span>Aspetto e layout…</span><span class="room-option-meta">UI</span>`;
-    lookBtn.onclick = (e) => {
+
+    const filesBtn = document.createElement('button');
+    filesBtn.type = 'button';
+    filesBtn.className = 'room-option';
+    filesBtn.innerHTML = `<span>File e Raccolta</span><span class="room-option-meta">Archivio</span>`;
+    filesBtn.onclick = (e) => {
       e.stopPropagation();
       roomPopover.classList.remove('open');
-      appearancePopover.classList.add('open');
-      renderAppearancePopover();
+      openStageAppInActiveBubble('app-files');
     };
-    roomPopover.appendChild(lookBtn);
+    roomPopover.appendChild(filesBtn);
+
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'room-option';
+    settingsBtn.innerHTML = `<span>Impostazioni…</span><span class="room-option-meta">⌘,</span>`;
+    settingsBtn.onclick = (e) => {
+      e.stopPropagation();
+      roomPopover.classList.remove('open');
+      desktopSurfaces?.openSettings('appearance');
+    };
+    roomPopover.appendChild(settingsBtn);
 
     // Sediment whisper (only visible if archived/overflow bubbles exist)
     const sedBtn = document.getElementById('sediment-btn');
@@ -1948,26 +1965,12 @@ export async function bootAgentShell() {
       <button type="button" class="btn btn-pop" id="panic-revoke-btn" style="justify-content:center;width:100%;">
         Sospendi accessi automatici
       </button>
-      <div class="popover-divider"></div>
-      <button type="button" class="room-option" id="devices-open-appearance" style="padding:6px 8px;">
-        <span>Aspetto e schermo…</span>
-        <span class="room-option-meta">Stile</span>
-      </button>
     `;
     const btn = devicesPopover.querySelector('#panic-revoke-btn');
     if (btn) {
       btn.onclick = () => {
         devicesPopover.classList.remove('open');
         showToast('Accessi automatici sospesi');
-      };
-    }
-    const appBtn = devicesPopover.querySelector('#devices-open-appearance');
-    if (appBtn) {
-      appBtn.onclick = (ev) => {
-        ev.stopPropagation();
-        devicesPopover.classList.remove('open');
-        renderAppearancePopover();
-        appearancePopover.classList.add('open');
       };
     }
   }
@@ -2010,6 +2013,23 @@ export async function bootAgentShell() {
           <span class="sys-pill-state">${s.output === 'headphones' ? 'In uso' : ''}</span>
         </button>
       </div>
+      ${
+        desktopStore.media.playing || desktopStore.media.pipActive
+          ? `<div class="popover-divider"></div>
+             <div class="sys-device-row">
+               <div style="min-width:0;">
+                 <div class="sys-row-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(
+                   desktopStore.media.customTitle ||
+                     (MEDIA_CATALOG.find((m) => m.id === desktopStore.media.activeVideoId) || MEDIA_CATALOG[0]).title
+                 )}</div>
+                 <div class="sys-row-sub">In riproduzione · Media</div>
+               </div>
+               <button type="button" class="btn" id="audio-media-toggle" style="padding:4px 9px;font-size:11px;">${
+                 desktopStore.media.playing ? '❚❚' : '▶'
+               }</button>
+             </div>`
+          : ''
+      }
     `;
 
     const slider = audioPopover.querySelector('#audio-vol-slider');
@@ -2028,80 +2048,12 @@ export async function bootAgentShell() {
         renderAudioPopover();
       };
     });
-  }
-
-  function renderAppearancePopover() {
-    const prof = profileEngine.getProfile();
-    const curShader = prof.styles?.shader_preset || 'metaball-aurora';
-    const curTopo = prof.layout?.topology || 'orbital-cluster';
-    const curNav = prof.navigation?.lens_nav_style || 'floating-pills';
-    const canRollback = Boolean(state.snapshot?.ui_history?.can_rollback);
-
-    appearancePopover.innerHTML = `
-      <div class="sys-pop-label">
-        <span>Stile &amp; Atmosfera</span>
-        <span>Guardrail WCAG AA</span>
-      </div>
-      <div class="sys-chip-grid">
-        ${STUDIO_PRESETS.map(
-          (p) =>
-            `<button type="button" class="sys-chip ${curShader === p.patch?.styles?.shader_preset ? 'active' : ''}" data-preset="${escapeHtml(p.id)}">${escapeHtml(p.title)}</button>`
-        ).join('')}
-      </div>
-      <div class="sys-pop-label" style="margin-top:4px;"><span>Disposizione spaziale</span></div>
-      <div class="sys-chip-grid">
-        ${[
-          ['orbital-cluster', 'Cluster liquido'],
-          ['docked-columns', 'Colonne'],
-          ['focus-zen', 'Focus Zen'],
-          ['grid-bento', 'Griglia'],
-        ]
-          .map(
-            ([id, label]) =>
-              `<button type="button" class="sys-chip ${curTopo === id ? 'active' : ''}" data-topo="${id}">${label}</button>`
-          )
-          .join('')}
-      </div>
-      <div class="sys-pop-label" style="margin-top:4px;"><span>Navigazione viste</span></div>
-      <div class="sys-chip-grid">
-        ${[
-          ['floating-pills', 'Pillole'],
-          ['vertical-rail', 'Barra laterale'],
-          ['keybind-tabs', 'Tasti rapidi'],
-          ['minimal-breadcrumbs', 'Essenziale'],
-        ]
-          .map(
-            ([id, label]) =>
-              `<button type="button" class="sys-chip ${curNav === id ? 'active' : ''}" data-nav="${id}">${label}</button>`
-          )
-          .join('')}
-      </div>
-      <div style="display:flex;gap:6px;margin-top:4px;">
-        ${canRollback ? '<button type="button" class="btn" id="pop-ui-undo" style="flex:1;justify-content:center;">Annulla</button>' : ''}
-        <button type="button" class="btn" id="pop-ui-reset" style="flex:1;justify-content:center;">Ripristina default</button>
-      </div>
-    `;
-
-    appearancePopover.querySelectorAll('[data-preset]').forEach((el) => {
-      el.onclick = () => {
-        const preset = STUDIO_PRESETS.find((p) => p.id === el.dataset.preset);
-        if (preset) applyUiAdaptation(preset.patch, preset.reason);
+    const mediaTog = audioPopover.querySelector('#audio-media-toggle');
+    if (mediaTog) {
+      mediaTog.onclick = () => {
+        desktopStore.media.playing = !desktopStore.media.playing;
+        renderAudioPopover();
       };
-    });
-    appearancePopover.querySelectorAll('[data-topo]').forEach((el) => {
-      el.onclick = () => applyUiAdaptation({ layout: { topology: el.dataset.topo } }, `Layout ${el.dataset.topo}`);
-    });
-    appearancePopover.querySelectorAll('[data-nav]').forEach((el) => {
-      el.onclick = () =>
-        applyUiAdaptation({ navigation: { lens_nav_style: el.dataset.nav } }, `Navigazione ${el.dataset.nav}`);
-    });
-    const undoEl = appearancePopover.querySelector('#pop-ui-undo');
-    if (undoEl) {
-      undoEl.onclick = () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata'));
-    }
-    const resetEl = appearancePopover.querySelector('#pop-ui-reset');
-    if (resetEl) {
-      resetEl.onclick = () => resetOriginalOrganicUi();
     }
   }
 
@@ -2151,6 +2103,7 @@ export async function bootAgentShell() {
     pdf: { label: 'PDF', eyebrow: 'Vista aperta · modifica al volo' },
     terminal: { label: '>_ Shell', eyebrow: 'Hood Latch · terminale PTY nella bolla' },
     trace: { label: '◈ Trace', eyebrow: 'Hood Latch · traccia sessione & cambio harness' },
+    ...DOCKED_TAB_META,
   };
   const GHOST_LABEL = {
     emails: '✉  Ultime email',
@@ -2165,7 +2118,7 @@ export async function bootAgentShell() {
     if (!b.boardOrder) b.boardOrder = {};
   }
   function tabAvailable(b, id) {
-    if (id === 'todo' || id === 'terminal' || id === 'trace') return true;
+    if (id === 'todo' || id === 'terminal' || id === 'trace' || DOCKED_VIEW_IDS.has(id)) return true;
     if (id.startsWith('custom-')) return Boolean(b.customTabs?.[id]);
     if (id.startsWith('mcp-')) return Boolean(b.mcpLenses?.[id]);
     return Boolean(b[id]);
@@ -2339,6 +2292,7 @@ export async function bootAgentShell() {
         id: 'paper',
         span: 1,
         cls: 'card-paper',
+        data: 'draggable="true" data-drag-file="file-budget-pdf"',
         html: `<div class="pdf-page">
             <div class="pdf-page-head"><span>${escapeHtml(b.pdf.filename)}</span><span>${state.pdfOpts.dropPage ? 'Pag. 1/3' : 'Pag. 1/4'}</span></div>
             <div style="font-size:15px;font-weight:700;letter-spacing:-0.02em;margin:2px 0 4px;">Riepilogo voci</div>
@@ -2356,7 +2310,10 @@ export async function bootAgentShell() {
           <button type="button" class="pdf-toggle ${state.pdfOpts.compress ? 'on' : ''}" data-pdf="compress"><span>Comprimi per email (−77%)</span><span class="toggle-dot"></span></button>
           <button type="button" class="pdf-toggle ${state.pdfOpts.dropPage ? 'on' : ''}" data-pdf="dropPage"><span>Rimuovi pagina vuota</span><span class="toggle-dot"></span></button>
           <button type="button" class="pdf-toggle ${state.pdfOpts.sign ? 'on' : ''}" data-pdf="sign"><span>Apponi firma rapida</span><span class="toggle-dot"></span></button>
-          <button type="button" class="btn btn-primary" data-action="pdf-save" style="justify-content:center;margin-top:6px;">Salva copia</button>`,
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+            <button type="button" class="btn btn-primary" data-action="open-pdfcraft" style="flex:1;justify-content:center;">Apri in PdfCraft</button>
+            <button type="button" class="btn" data-action="copy-pdf-usb" style="justify-content:center;">→ USB</button>
+          </div>`,
       });
     } else if (view.startsWith('custom-') && b.customTabs[view]) {
       const c = b.customTabs[view];
@@ -2501,6 +2458,18 @@ export async function bootAgentShell() {
           (b.openTabs.length === 1 ? '<span class="lens-hint">chiedi qualcosa e si apre una nuova vista</span>' : '');
     state.freshTab = null;
 
+    // Docked Native / WebApp / Media / Files / Calendar / Comms Stage
+    if (DOCKED_VIEW_IDS.has(view) && desktopSurfaces) {
+      teardownInteractiveLens();
+      const meta = DOCKED_TAB_META[view] || { label: view, eyebrow: 'Applicazione' };
+      document.getElementById('gen-eyebrow-text').textContent = meta.eyebrow;
+      document.getElementById('gen-title').textContent = meta.label;
+      document.getElementById('gen-subtitle').textContent = `Aperta dentro ${b.title} · clicca ⤢ Tutto schermo per espandere.`;
+      desktopSurfaces.renderDockedStage(view, genBody, currentRoom().id);
+      desktopSurfaces.syncMediaPipOnViewChange();
+      return;
+    }
+
     // Persistent Interactive Views: SEP-1865 MCP App (`mcp-*`) or Hood Latch (`terminal` / `trace`)
     const isInteractive = view === 'terminal' || view === 'trace' || view.startsWith('mcp-');
     const interactiveKey = `${b.id}::${view}`;
@@ -2604,9 +2573,9 @@ export async function bootAgentShell() {
       el.style.pointerEvents = b.receded ? 'none' : '';
 
       if (b.slot === 0 && state.detailMix < 0.3) {
-        const calloutMul = lerp(0.96, 1.15, state.clusterMix);
+        const calloutMul = lerp(0.96, 1.0, state.clusterMix);
         bubbleCallout.style.left = `${Math.round(b.x + b.r * calloutMul)}px`;
-        bubbleCallout.style.top = `${Math.round(b.y - b.r * 0.88)}px`;
+        bubbleCallout.style.top = `${Math.round(b.y - b.r * 0.96)}px`;
         bubbleCallout.style.opacity = b.popScale > 0.7 ? '' : '0';
       }
     });
@@ -2627,6 +2596,16 @@ export async function bootAgentShell() {
   /* =====================================================================
      8. ACTIONS: Split Detail, Pop + 8s Undo, Rooms, Natural Commands
      ===================================================================== */
+  function openStageAppInActiveBubble(viewId) {
+    const cur = getBubble(state.detailBubbleId);
+    const target =
+      cur ||
+      currentRoom().bubbles.find((b) => !b.isEmpty && !b.popped && b.status === 'active') ||
+      currentRoom().bubbles.find((b) => !b.isEmpty && !b.popped);
+    if (!target) return;
+    enterDetailMode(target.id, viewId);
+  }
+
   function enterDetailMode(bubbleId, viewId = null) {
     const b = getBubble(bubbleId);
     if (!b || b.isEmpty || b.popped) return;
@@ -2639,13 +2618,16 @@ export async function bootAgentShell() {
     fpsGovernor.wake('enterDetail', performance.now());
     renderGlobalApprovals();
     renderGenerativePanel();
+    desktopSurfaces?.syncMediaPipOnViewChange();
     rpc.call('minosd.bubble.focus', { bubble_id: b.daemonId || b.id }).catch(() => {});
   }
 
   function exitDetailMode() {
     teardownInteractiveLens();
+    desktopSurfaces?.setFullStage(false);
     state.detailTargetMix = 0;
     document.body.classList.remove('mode-detail');
+    desktopSurfaces?.syncMediaPipOnViewChange();
     fpsGovernor.wake('exitDetail', performance.now());
     setTimeout(() => {
       if (state.detailTargetMix === 0) {
@@ -2665,7 +2647,44 @@ export async function bootAgentShell() {
       s.vx = 0;
       s.vy = 0;
     });
-    rebuildBubbleNodes();
+    genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
     renderHud();
     spawnPopBurst(state.layout.w * 0.5, state.layout.h * 0.45, '#22d3ee');
     showWhisper(`Stanza: ${currentRoom().name}`);
@@ -2709,7 +2728,44 @@ export async function bootAgentShell() {
       room.liveSub = 'Tutto chiuso — respiro libero';
     }
     if (state.detailBubbleId === b.id) exitDetailMode();
-    rebuildBubbleNodes();
+    genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
     renderHud();
     addLog('system', `Bolla “${b.title}” scoppiata. Focus riassegnato.`);
     rpc.call('minosd.bubble.pop', { bubble_id: b.daemonId || b.id }).catch(() => {});
@@ -2739,7 +2795,44 @@ export async function bootAgentShell() {
       b.popped = false;
       b.focus = b.prevFocus || 20;
     }
-    rebuildBubbleNodes();
+    genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
     renderHud();
     fpsGovernor.wake('restore', performance.now());
     rpc.call('minosd.bubble.restore', { bubble_id: daemonId }).catch(() => {});
@@ -2758,10 +2851,65 @@ export async function bootAgentShell() {
       resetOriginalOrganicUi();
       return;
     }
+    if (lower === 'impostazioni' || lower.includes('personalizza aspetto')) {
+      desktopSurfaces?.openSettings('appearance');
+      return;
+    }
     const uiIntent = parseNaturalUiIntent(text);
     if (uiIntent) {
       applyUiAdaptation(uiIntent.patch, uiIntent.reason);
       showWhisper('Aspetto adattato secondo le tue preferenze.');
+      return;
+    }
+
+    // Live co-editing when a Craft application (WordCraft, PdfCraft, PhotoCraft, VectorCraft) is currently open
+    const craftEditMsg = desktopSurfaces?.tryCoEditOpenCraftApp(text);
+    if (craftEditMsg) {
+      showWhisper(craftEditMsg);
+      showToast(craftEditMsg);
+      return;
+    }
+
+    // Natural requests for YouTube / Video, Calendar, Messages/Calls, USB/Files, or Craft apps
+    if (/(youtube|guarda|video|riproduci)/i.test(lower)) {
+      desktopStore.media.playing = true;
+      desktopStore.media.pipActive = false;
+      openStageAppInActiveBubble('app-youtube');
+      showWhisper('Aperto player video con supporto Picture-in-Picture.');
+      return;
+    }
+    if (/(calendario|agenda|appuntament|riunion|orario)/i.test(lower)) {
+      openStageAppInActiveBubble('app-calendar');
+      showWhisper('Aperta agenda e calendario.');
+      return;
+    }
+    if (/(whatsapp|telegram|chiamat|telefono|chat)/i.test(lower)) {
+      openStageAppInActiveBubble('app-comms');
+      showWhisper('Aperte chat e chiamate sincronizzate dal telefono.');
+      return;
+    }
+    if (/(chiavetta|usb)/i.test(lower)) {
+      if (/(copia|metti|sposta)/i.test(lower)) {
+        const fid = lower.includes('wolico') ? 'file-fattura-wolico' : 'file-budget-pdf';
+        desktopSurfaces?.handleDropFileToUsb(fid);
+        return;
+      }
+      desktopStore.filesFilter = 'recent';
+      desktopStore.filesSplitUsb = true;
+      openStageAppInActiveBubble('app-files');
+      showWhisper('Aperta Chiavetta USB affiancata ai tuoi file.');
+      return;
+    }
+    if (/(wordcraft|scrivi documento|proposta)/i.test(lower)) {
+      openStageAppInActiveBubble('app-wordcraft');
+      return;
+    }
+    if (/(photocraft|ritocca|foto)/i.test(lower)) {
+      openStageAppInActiveBubble('app-photocraft');
+      return;
+    }
+    if (/(archivio|cartell|i miei file|raccolta)/i.test(lower)) {
+      openStageAppInActiveBubble('app-files');
       return;
     }
 
@@ -2847,7 +2995,44 @@ export async function bootAgentShell() {
           defaultView: 'todo',
           todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su “${clean}”`, meta: 'Appena creata', done: false, progress: 0.15 }],
         });
-        rebuildBubbleNodes();
+        genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
         renderHud();
         enterDetailMode(slot.id, 'todo');
         showWhisper(`Creata bolla “${slot.title}”.`);
@@ -3095,7 +3280,7 @@ export async function bootAgentShell() {
     networkPopover?.classList.remove('open');
     devicesPopover?.classList.remove('open');
     audioPopover?.classList.remove('open');
-    appearancePopover.classList.remove('open');
+    desktopSurfaces?.closeAllDesktopOverlays();
     document.getElementById('stream-popover').classList.remove('open');
     document.getElementById('sediment-popover').classList.remove('open');
   };
@@ -3157,9 +3342,6 @@ export async function bootAgentShell() {
     if (audioPopover && !audioPopover.contains(e.target) && !document.getElementById('audio-top-btn').contains(e.target)) {
       audioPopover.classList.remove('open');
     }
-    if (!appearancePopover.contains(e.target)) {
-      appearancePopover.classList.remove('open');
-    }
     const streamPop = document.getElementById('stream-popover');
     if (!streamPop.contains(e.target) && !document.getElementById('live-pill').contains(e.target)) {
       streamPop.classList.remove('open');
@@ -3176,11 +3358,14 @@ export async function bootAgentShell() {
       return;
     }
     const lens = e.target.closest('.lens');
-    if (!lens || lens.dataset.tab === state.detailViewId) return;
-    state.detailViewId = lens.dataset.tab;
-    state.boardEnter = true;
-    state.bridgePulse = 1;
-    renderGenerativePanel();
+    if (lens) {
+      if (lens.dataset.tab === state.detailViewId) return;
+      state.detailViewId = lens.dataset.tab;
+      state.boardEnter = true;
+      state.bridgePulse = 1;
+      renderGenerativePanel();
+      desktopSurfaces?.syncMediaPipOnViewChange();
+    }
   });
 
   const boardDrag = { el: null, sx: 0, sy: 0, ox: 0, oy: 0, moved: false, justDragged: false };
@@ -3289,7 +3474,44 @@ export async function bootAgentShell() {
           rpc.call('minosd.task.toggle', { task_id: t.daemonTaskId }).catch(() => {});
         }
         renderGenerativePanel();
-        rebuildBubbleNodes();
+        genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
       }
       return;
     }
@@ -3316,6 +3538,13 @@ export async function bootAgentShell() {
       } else if (a === 'pdf-save' && b.pdf) {
         showToast(`Salvato ${b.pdf.filename.replace('.pdf', '_modificato.pdf')}`);
         addLog('system', `PDF modificato e pronto in ${b.title}.`);
+      } else if (a === 'open-pdfcraft') {
+        desktopStore.activeFileId = b.id === 'wolico' ? 'file-fattura-wolico' : 'file-budget-pdf';
+        openTab(b, 'app-pdfcraft');
+        renderGenerativePanel();
+      } else if (a === 'copy-pdf-usb') {
+        const fid = b.id === 'wolico' ? 'file-fattura-wolico' : 'file-budget-pdf';
+        desktopSurfaces?.handleDropFileToUsb(fid);
       }
       return;
     }
@@ -3378,7 +3607,44 @@ export async function bootAgentShell() {
       }
       rpc.call('minosd.bubble.focus', { bubble_id: hero.daemonId || hero.id, focus_pct: hero.focus }).catch(() => {});
     }
-    rebuildBubbleNodes();
+    genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
     renderHud();
   };
   focusRingHitEl.addEventListener('pointerup', endRingDrag);
@@ -3396,7 +3662,44 @@ export async function bootAgentShell() {
         b.focus = b.prevFocus || 20;
       }
     });
-    rebuildBubbleNodes();
+    genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
     renderHud();
     showToast('Tutte le bolle ripristinate');
   };
@@ -3439,7 +3742,44 @@ export async function bootAgentShell() {
       t.status = 'background';
       t.statusLabel = 'In background';
       t.focus = Math.max(t.focus, 15);
-      rebuildBubbleNodes();
+      genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
+
+  rebuildBubbleNodes();
     }
     renderHud();
     showToast('Avviato in background');
@@ -3469,13 +3809,20 @@ export async function bootAgentShell() {
       return;
     }
 
-    const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+    const inInput =
+      ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) ||
+      Boolean(document.activeElement?.isContentEditable);
     if ((e.metaKey || e.ctrlKey) && e.code === 'Space') {
       e.preventDefault();
       omniInputEl.focus();
+      desktopSurfaces?.openLauncherDefault();
       return;
     }
     if (e.key === 'Escape') {
+      if (desktopStore.settingsOpen) {
+        desktopSurfaces?.closeSettings();
+        return;
+      }
       if (state.detailTargetMix > 0) exitDetailMode();
       if (state.audio.listening) stopVoice();
       closeAllPopovers();
@@ -3588,6 +3935,43 @@ export async function bootAgentShell() {
     renderThoughts(now);
     syncDomPositions();
   }
+
+  genBody.addEventListener('dragstart', (e) => {
+    const dragCard = e.target.closest('[data-drag-file]');
+    if (dragCard) {
+      e.dataTransfer?.setData('text/minos-file-id', dragCard.dataset.dragFile);
+      e.dataTransfer?.setData('text/plain', dragCard.dataset.dragFile);
+    }
+  });
+
+  desktopSurfaces = initDesktopSurfaces({
+    desktopStore,
+    getProfile: () => profileEngine.getProfile(),
+    studioPresets: STUDIO_PRESETS,
+    applyUiAdaptation,
+    resetOriginalOrganicUi,
+    rollbackUi: () => rpc.call('minosd.ui.rollback', {}).then(() => showToast('Modifica UI annullata')),
+    canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
+    getSnapshot: () => state.snapshot,
+    openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
+    getCurrentDetailView: () => state.detailViewId,
+    isInDetailMode: () => state.detailTargetMix > 0.5,
+    exitDetailToHub: () => exitDetailMode(),
+    rerenderStage: () => {
+      if (state.detailTargetMix > 0.5) renderGenerativePanel();
+    },
+    showToast,
+    closeHostPopovers: () => {
+      roomPopover.classList.remove('open');
+      networkPopover?.classList.remove('open');
+      devicesPopover?.classList.remove('open');
+      audioPopover?.classList.remove('open');
+      document.getElementById('stream-popover').classList.remove('open');
+      document.getElementById('sediment-popover').classList.remove('open');
+    },
+    omniInputEl,
+    submitAiPrompt: (p) => submitThought(p),
+  });
 
   rebuildBubbleNodes();
   renderHud();
