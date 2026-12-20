@@ -3505,6 +3505,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uxp-mcp-bridge",
+ "zbus 6.6.0",
 ]
 
 [[package]]

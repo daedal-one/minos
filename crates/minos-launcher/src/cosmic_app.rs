@@ -15,7 +15,14 @@
 //! 4. **MinOS AI & UXP Settings** (`settings_window`): normal decorated XDG toplevel window.
 
 use crate::agent::{AgentOutcome, confirm_tool_call, run_intent_with_history};
+use crate::ble_quickstart::{
+    execute_ble_quickstart_join, scan_ble_quickstart_candidates, stop_ble_quickstart_scan,
+    take_latest_ble_owner_hint,
+};
 use crate::chat::{ChatRole, ChatStore};
+use crate::firstboot_net::{
+    NetworkSummary, WifiNetwork, connect_wifi_network, query_network_summary, scan_wifi_networks,
+};
 use crate::hud::{
     FocusedWindow, HudAction, HudActionSource, fetch_hud_actions, filter_hud_actions,
     invoke_craft_hud_action, invoke_libcosmic_hud_action, spawn_focus_tracker,
@@ -27,9 +34,10 @@ use crate::intent::{
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{
-    AgentStatusSummary, EnrolInvite, FabricMembership, PairingCandidate, PairingStatus,
-    UxpIdentity, active_join_sas, agent_status_via_socket, default_agent_socket,
-    join_via_agent_socket, pair_peer_via_socket, pairing_status_via_socket,
+    AgentStatusSummary, EnrolInvite, FabricMembership, MirroredFabricProfile, PairingCandidate,
+    PairingStatus, UxpIdentity, active_join_sas, agent_status_via_socket, default_agent_socket,
+    detect_local_user_profile, join_via_agent_socket, mirror_profile_via_socket,
+    pair_peer_via_socket, pairing_status_via_socket, publish_profile_via_socket,
     start_pairing_via_socket, stop_pairing_via_socket,
 };
 use crate::voice::{
@@ -55,7 +63,7 @@ use cosmic::widget::{
 };
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uxp_mcp_bridge::providers::cosmic::CosmicProvider;
 use uxp_mcp_bridge::providers::ToolProvider;
 use uxp_mcp_bridge::providers::sys::{DesktopApp, discover_desktop_apps, launch_desktop_app};
@@ -96,6 +104,14 @@ enum SettingsPage {
 pub enum UxpSetupMode {
     Standalone,
     Join,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstBootStep {
+    ChoosePath,
+    AddDevicePair,
+    AddDeviceAccount,
+    CreateNewAccount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,11 +169,25 @@ pub struct MinosApp {
     uxp_join_sas: Option<String>,
     uxp_pairing_active: bool,
     uxp_pairing_candidates: Vec<PairingCandidate>,
+    uxp_ble_scan_inflight: bool,
+    uxp_last_ble_scan: Option<Instant>,
     uxp_show_manual_invite: bool,
     uxp_identity: Option<UxpIdentity>,
     hardware_trust_summary: Option<String>,
     // First-Boot Encrypted Account Creation (`--first-boot`)
     first_boot: bool,
+    fb_step: FirstBootStep,
+    fb_paired_peer: Option<String>,
+    fb_mirrored_authoritative: bool,
+    fb_edit_mirrored: bool,
+    fb_net_summary: NetworkSummary,
+    fb_wifi_open: bool,
+    fb_wifi_scanning: bool,
+    fb_wifi_connecting: bool,
+    fb_wifi_networks: Vec<WifiNetwork>,
+    fb_wifi_selected_ssid: Option<String>,
+    fb_wifi_password: String,
+    fb_wifi_status: String,
     fb_real_name: String,
     fb_username: String,
     fb_username_touched: bool,
@@ -215,11 +245,22 @@ pub enum Message {
     UxpCreateIdentity,
     UxpTogglePairingMode,
     UxpPairingUpdated(Result<PairingStatus, String>),
+    UxpBleScanFinished,
     UxpPollPairing,
     UxpPairCandidate(String),
     UxpToggleManualInvite,
     UxpJoinFinished(Result<(String, String, String, Option<AgentStatusSummary>), String>),
     HardwareVaultEscrowed(Option<String>),
+    FbSelectPath(FirstBootStep),
+    FbProfileMirrored(MirroredFabricProfile),
+    FbToggleEditMirrored,
+    FbNetworkUpdated(NetworkSummary, Option<Result<Vec<WifiNetwork>, String>>),
+    FbWifiToggle,
+    FbWifiScan,
+    FbWifiSelectSsid(String),
+    FbWifiPasswordChanged(String),
+    FbWifiConnect,
+    FbWifiConnected(Result<String, String>),
     FbRealNameChanged(String),
     FbUsernameChanged(String),
     FbPasswordChanged(String),
@@ -350,10 +391,24 @@ impl cosmic::Application for MinosApp {
             uxp_join_sas: None,
             uxp_pairing_active: false,
             uxp_pairing_candidates: Vec::new(),
+            uxp_ble_scan_inflight: false,
+            uxp_last_ble_scan: None,
             uxp_show_manual_invite: false,
             uxp_identity,
             hardware_trust_summary: read_hardware_trust_summary(),
             first_boot,
+            fb_step: FirstBootStep::ChoosePath,
+            fb_paired_peer: None,
+            fb_mirrored_authoritative: false,
+            fb_edit_mirrored: false,
+            fb_net_summary: NetworkSummary::default(),
+            fb_wifi_open: false,
+            fb_wifi_scanning: false,
+            fb_wifi_connecting: false,
+            fb_wifi_networks: Vec::new(),
+            fb_wifi_selected_ssid: None,
+            fb_wifi_password: String::new(),
+            fb_wifi_status: String::new(),
             fb_real_name: String::new(),
             fb_username: String::new(),
             fb_username_touched: false,
@@ -578,8 +633,19 @@ impl cosmic::Application for MinosApp {
                 if self.uxp_joining {
                     return Task::none();
                 }
+                let is_ble_quickstart = self
+                    .uxp_pairing_candidates
+                    .iter()
+                    .find(|c| c.device_id == device_id)
+                    .is_some_and(|c| c.medium == "ble" && c.invite_uri.is_none());
                 self.uxp_joining = true;
                 self.uxp_join_sas = None;
+                if is_ble_quickstart {
+                    self.uxp_status =
+                        "Connecting via Bluetooth Quick Start — check your other device…".into();
+                    let joiner_name = self.uxp_device_name.trim().to_string();
+                    return spawn_ble_quickstart_join_task(device_id, joiner_name);
+                }
                 self.uxp_status = "Connecting to selected device…".into();
                 return spawn_join_rpc_task(move || {
                     pair_peer_via_socket(&default_agent_socket(), &device_id)
@@ -631,6 +697,15 @@ impl cosmic::Application for MinosApp {
                     Err(e) => self.uxp_status = format!("✗ {e}"),
                 }
             }
+            Message::UxpBleScanFinished => {
+                self.uxp_ble_scan_inflight = false;
+                if self.uxp_pairing_active
+                    && let Some(status) = pairing_status_via_socket(&default_agent_socket())
+                {
+                    self.uxp_pairing_active = status.active;
+                    self.uxp_pairing_candidates = status.candidates;
+                }
+            }
             Message::UxpPollPairing => {
                 let sock = default_agent_socket();
                 if self.uxp_pairing_active {
@@ -643,6 +718,18 @@ impl cosmic::Application for MinosApp {
                     if let Some(sas) = active_join_sas(&sock) {
                         self.uxp_join_sas = Some(sas);
                         self.uxp_status = "Waiting for approval on your other device…".into();
+                    }
+                } else if self.uxp_pairing_active && !self.uxp_ble_scan_inflight {
+                    let due = self
+                        .uxp_last_ble_scan
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(3500));
+                    if due {
+                        self.uxp_ble_scan_inflight = true;
+                        self.uxp_last_ble_scan = Some(Instant::now());
+                        return cosmic::task::future(async move {
+                            let _ = scan_ble_quickstart_candidates(&sock).await;
+                            cosmic::Action::App(Message::UxpBleScanFinished)
+                        });
                     }
                 }
             }
@@ -695,8 +782,23 @@ impl cosmic::Application for MinosApp {
                             let _ = id.save_to(&UxpIdentity::default_path());
                             self.uxp_identity = Some(id);
                         }
+                        if self.first_boot {
+                            self.fb_paired_peer = Some(peer.clone());
+                            self.uxp_status = format!(
+                                "✓ Connected to {peer} — mirroring your account info…"
+                            );
+                            return mirror_firstboot_profile_task(peer);
+                        }
                         self.uxp_status = format!(
                             "✓ Connected to {peer} — clipboard sync & UXP OS updates active. Escrowing hardware vault…"
+                        );
+                        spawn_publish_local_profile(
+                            self.ai_enabled,
+                            self.provider,
+                            self.model_name.clone(),
+                            self.auto_intent,
+                            self.confirm_comms,
+                            self.voice_offload,
                         );
                         return trigger_hardware_vault_escrow_task();
                     }
@@ -717,6 +819,178 @@ impl cosmic::Application for MinosApp {
                             "Escrowing hardware vault…",
                             "Hardware vault escrowed to your UXP fabric.",
                         );
+                    }
+                }
+            }
+            Message::FbSelectPath(step) => {
+                self.fb_status.clear();
+                self.fb_step = step;
+                match step {
+                    FirstBootStep::AddDevicePair => {
+                        self.uxp_mode = UxpSetupMode::Join;
+                        self.uxp_pairing_candidates.clear();
+                        self.uxp_join_sas = None;
+                        self.uxp_status = "Opening Pairing Mode…".into();
+                        return Task::batch([
+                            refresh_firstboot_network_task(false),
+                            start_pairing_task(&self.uxp_device_name),
+                        ]);
+                    }
+                    FirstBootStep::ChoosePath | FirstBootStep::CreateNewAccount => {
+                        if self.uxp_pairing_active {
+                            self.uxp_pairing_active = false;
+                            self.uxp_pairing_candidates.clear();
+                            return stop_pairing_task();
+                        }
+                    }
+                    FirstBootStep::AddDeviceAccount => {}
+                }
+            }
+            Message::FbProfileMirrored(profile) => {
+                if let Some(peer) = profile.source_peer.clone() {
+                    self.fb_paired_peer = Some(peer);
+                }
+                if let Some(real) = profile.real_name.clone() {
+                    self.fb_real_name = real;
+                }
+                if let Some(user) = profile.username.clone() {
+                    self.fb_username = user;
+                    self.fb_username_touched = true;
+                }
+                self.fb_mirrored_authoritative =
+                    profile.authoritative_user && !self.fb_username.trim().is_empty();
+                self.fb_edit_mirrored = !self.fb_mirrored_authoritative;
+
+                // Mirror non-secret AI preferences if present on the fabric.
+                let mut has_ai_prefs = false;
+                if let Some(en) = profile.ai_enabled {
+                    self.ai_enabled = en;
+                    has_ai_prefs = true;
+                }
+                if let Some(ref prov_str) = profile.ai_provider
+                    && let Ok(p) = serde_json::from_value::<ProviderKind>(
+                        serde_json::Value::String(prov_str.clone()),
+                    )
+                {
+                    self.provider = p;
+                    self.model_name = p.default_model().into();
+                    has_ai_prefs = true;
+                }
+                if let Some(ref m) = profile.ai_model
+                    && !m.trim().is_empty()
+                {
+                    self.model_name = m.trim().to_string();
+                    has_ai_prefs = true;
+                }
+                if let Some(ai) = profile.auto_intent {
+                    self.auto_intent = ai;
+                    has_ai_prefs = true;
+                }
+                if let Some(cc) = profile.confirm_comms {
+                    self.confirm_comms = cc;
+                    has_ai_prefs = true;
+                }
+                if let Some(vo) = profile.voice_offload {
+                    self.voice_offload = vo;
+                    has_ai_prefs = true;
+                }
+                if has_ai_prefs {
+                    let mut cfg = AgentConfig::default_for(self.provider, String::new());
+                    cfg.ai_enabled = self.ai_enabled;
+                    if !self.model_name.trim().is_empty() {
+                        cfg.model = self.model_name.trim().into();
+                    }
+                    cfg.intent_mode = if self.auto_intent {
+                        IntentMode::Automatic
+                    } else {
+                        IntentMode::ExplicitOnly
+                    };
+                    cfg.always_confirm_comms = self.confirm_comms;
+                    cfg.voice_auto_offload = self.voice_offload;
+                    let _ = cfg.save_to(&AgentConfig::default_path());
+                }
+
+                self.fb_status.clear();
+                self.fb_step = FirstBootStep::AddDeviceAccount;
+            }
+            Message::FbToggleEditMirrored => {
+                self.fb_edit_mirrored = !self.fb_edit_mirrored;
+            }
+            Message::FbNetworkUpdated(summary, wifi_res) => {
+                self.fb_wifi_scanning = false;
+                self.fb_net_summary = summary;
+                match wifi_res {
+                    Some(Ok(nets)) => {
+                        self.fb_wifi_networks = nets;
+                        self.fb_wifi_status.clear();
+                    }
+                    Some(Err(e)) => {
+                        self.fb_wifi_status = e;
+                    }
+                    None => {}
+                }
+            }
+            Message::FbWifiToggle => {
+                self.fb_wifi_open = !self.fb_wifi_open;
+                if self.fb_wifi_open && self.fb_wifi_networks.is_empty() {
+                    self.fb_wifi_scanning = true;
+                    self.fb_wifi_status = "Scanning nearby Wi-Fi networks…".into();
+                    return refresh_firstboot_network_task(true);
+                }
+            }
+            Message::FbWifiScan => {
+                if !self.fb_wifi_scanning {
+                    self.fb_wifi_scanning = true;
+                    self.fb_wifi_status = "Scanning nearby Wi-Fi networks…".into();
+                    return refresh_firstboot_network_task(true);
+                }
+            }
+            Message::FbWifiSelectSsid(ssid) => {
+                let is_open = self
+                    .fb_wifi_networks
+                    .iter()
+                    .find(|n| n.ssid == ssid)
+                    .is_some_and(|n| !n.secured);
+                self.fb_wifi_selected_ssid = Some(ssid.clone());
+                self.fb_wifi_password.clear();
+                self.fb_wifi_status.clear();
+                if is_open && !self.fb_wifi_connecting {
+                    self.fb_wifi_connecting = true;
+                    self.fb_wifi_status = format!("Connecting to {ssid}…");
+                    return connect_firstboot_wifi_task(ssid, String::new());
+                }
+            }
+            Message::FbWifiPasswordChanged(pw) => {
+                self.fb_wifi_password = pw;
+            }
+            Message::FbWifiConnect => {
+                if self.fb_wifi_connecting {
+                    return Task::none();
+                }
+                let Some(ssid) = self.fb_wifi_selected_ssid.clone() else {
+                    self.fb_wifi_status = "Select a Wi-Fi network first.".into();
+                    return Task::none();
+                };
+                let pw = self.fb_wifi_password.clone();
+                self.fb_wifi_connecting = true;
+                self.fb_wifi_status = format!("Connecting to {ssid}…");
+                return connect_firstboot_wifi_task(ssid, pw);
+            }
+            Message::FbWifiConnected(res) => {
+                self.fb_wifi_connecting = false;
+                match res {
+                    Ok(msg) => {
+                        self.fb_wifi_status = format!("✓ {msg}");
+                        self.fb_wifi_password.clear();
+                        self.fb_wifi_open = false;
+                        self.uxp_status = "Connected to Wi-Fi — refreshing Pairing Mode…".into();
+                        return Task::batch([
+                            refresh_firstboot_network_task(false),
+                            start_pairing_task(&self.uxp_device_name),
+                        ]);
+                    }
+                    Err(e) => {
+                        self.fb_wifi_status = format!("✗ {e}");
                     }
                 }
             }
@@ -756,8 +1030,11 @@ impl cosmic::Application for MinosApp {
                 let username = self.fb_username.trim().to_string();
                 let real_name = self.fb_real_name.trim().to_string();
                 let password = self.fb_password.clone();
+                let adopt_pairing = self.fb_step == FirstBootStep::AddDeviceAccount
+                    && self.fb_paired_peer.is_some();
                 if username.is_empty() {
                     self.fb_status = "Please choose a username (e.g. carlo).".into();
+                    self.fb_edit_mirrored = true;
                     return Task::none();
                 }
                 if password.chars().count() < 4 {
@@ -769,11 +1046,44 @@ impl cosmic::Application for MinosApp {
                     return Task::none();
                 }
                 self.fb_creating = true;
-                self.fb_status =
-                    "Creating encrypted LUKS2 home container (systemd-homed)…".into();
+                self.fb_status = if adopt_pairing {
+                    "Creating encrypted LUKS2 home & escrowing hardware recovery vault to UXP…".into()
+                } else {
+                    "Creating encrypted LUKS2 home container (systemd-homed)…".into()
+                };
+                let profile_to_publish = if adopt_pairing {
+                    Some(MirroredFabricProfile {
+                        username: Some(username.clone()),
+                        real_name: Some(if real_name.is_empty() {
+                            username.clone()
+                        } else {
+                            real_name.clone()
+                        }),
+                        source_peer: None,
+                        authoritative_user: true,
+                        ai_enabled: Some(self.ai_enabled),
+                        ai_provider: serde_json::to_value(self.provider)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string)),
+                        ai_model: Some(self.model_name.clone()),
+                        auto_intent: Some(self.auto_intent),
+                        confirm_comms: Some(self.confirm_comms),
+                        voice_offload: Some(self.voice_offload),
+                    })
+                } else {
+                    None
+                };
                 return cosmic::task::future(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        request_firstboot_account_creation(&username, &real_name, &password)
+                        if let Some(ref prof) = profile_to_publish {
+                            let _ = publish_profile_via_socket(&default_agent_socket(), prof);
+                        }
+                        request_firstboot_account_creation(
+                            &username,
+                            &real_name,
+                            &password,
+                            adopt_pairing,
+                        )
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
@@ -842,6 +1152,14 @@ impl cosmic::Application for MinosApp {
                 cfg.always_confirm_comms = self.confirm_comms;
                 cfg.voice_auto_offload = self.voice_offload;
                 let _ = cfg.save_to(&AgentConfig::default_path());
+                spawn_publish_local_profile(
+                    self.ai_enabled,
+                    self.provider,
+                    self.model_name.clone(),
+                    self.auto_intent,
+                    self.confirm_comms,
+                    self.voice_offload,
+                );
 
                 let mut tasks = vec![self.close_settings_window()];
                 if self.ai_enabled {
@@ -2173,12 +2491,421 @@ impl MinosApp {
     }
 
     fn view_firstboot_account(&self) -> Element<'_, Message> {
+        match self.fb_step {
+            FirstBootStep::ChoosePath => self.view_firstboot_choice(),
+            FirstBootStep::AddDevicePair => self.view_firstboot_add_device_pair(),
+            FirstBootStep::AddDeviceAccount => self.view_firstboot_add_device_account(),
+            FirstBootStep::CreateNewAccount => self.view_firstboot_create_new(),
+        }
+    }
+
+    fn view_firstboot_choice(&self) -> Element<'_, Message> {
+        let mut col = column::with_capacity(12)
+            .spacing(16)
+            .padding(28)
+            .push(text::title2("Welcome to MinOS"))
+            .push(text::body("How would you like to set up this device?"));
+
+        if let Some(ref hw) = self.hardware_trust_summary {
+            col = col.push(
+                container(text::caption(format!("Hardware Trust · {hw}")))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .class(theme::Container::Card),
+            );
+        }
+
+        let add_device_card = container(
+            column::with_capacity(3)
+                .spacing(8)
+                .width(Length::Fill)
+                .push(text::title4("Add this to my devices"))
+                .push(text::caption(
+                    "Pair with one of your existing MinOS or UXP devices to mirror your account info and escrow your hardware recovery keys automatically.",
+                ))
+                .push(
+                    button::suggested("Add this to my devices")
+                        .on_press(Message::FbSelectPath(FirstBootStep::AddDevicePair)),
+                ),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .class(theme::Container::Card);
+
+        let create_account_card = container(
+            column::with_capacity(3)
+                .spacing(8)
+                .width(Length::Fill)
+                .push(text::title4("Create a new account"))
+                .push(text::caption(
+                    "Choose this if you never used a MinOS or UXP-enabled device before.",
+                ))
+                .push(
+                    button::standard("Create a new account")
+                        .on_press(Message::FbSelectPath(FirstBootStep::CreateNewAccount)),
+                ),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .class(theme::Container::Card);
+
+        col.push(add_device_card).push(create_account_card).into()
+    }
+
+    fn view_firstboot_wifi_panel(&self) -> Element<'_, Message> {
+        let net_label = if self.fb_net_summary.label.is_empty() {
+            "Checking network…".to_string()
+        } else {
+            format!("Network · {}", self.fb_net_summary.label)
+        };
+        let toggle_label = if self.fb_wifi_open {
+            "Hide Wi-Fi"
+        } else {
+            "Wi-Fi…"
+        };
+        let header = row::with_capacity(2)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(column::with_capacity(1).width(Length::Fill).push(text::caption(net_label)))
+            .push(button::text(toggle_label).on_press(Message::FbWifiToggle));
+
+        let mut box_col = column::with_capacity(10).spacing(8).push(header);
+
+        if self.fb_wifi_open {
+            let scan_lbl = if self.fb_wifi_scanning {
+                "Scanning…"
+            } else {
+                "Rescan"
+            };
+            box_col = box_col.push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(
+                        column::with_capacity(1)
+                            .width(Length::Fill)
+                            .push(text::caption("Select a Wi-Fi network to discover LAN UXP peers:")),
+                    )
+                    .push(button::standard(scan_lbl).on_press(Message::FbWifiScan)),
+            );
+
+            if self.fb_wifi_networks.is_empty() && !self.fb_wifi_scanning {
+                box_col = box_col.push(text::caption("No Wi-Fi networks found yet."));
+            } else {
+                for net in &self.fb_wifi_networks {
+                    let lock = if net.secured { "Secured" } else { "Open" };
+                    let active = if net.in_use { " · Connected" } else { "" };
+                    let label = format!("{} ({}%, {lock}{active})", net.ssid, net.signal);
+                    let is_selected =
+                        self.fb_wifi_selected_ssid.as_deref() == Some(net.ssid.as_str());
+                    let btn: Element<'_, Message> = if is_selected {
+                        button::suggested(label)
+                            .on_press(Message::FbWifiSelectSsid(net.ssid.clone()))
+                            .into()
+                    } else {
+                        button::standard(label)
+                            .on_press(Message::FbWifiSelectSsid(net.ssid.clone()))
+                            .into()
+                    };
+                    box_col = box_col.push(btn);
+                }
+            }
+
+            if let Some(ref ssid) = self.fb_wifi_selected_ssid {
+                let needs_pw = self
+                    .fb_wifi_networks
+                    .iter()
+                    .find(|n| &n.ssid == ssid)
+                    .map(|n| n.secured)
+                    .unwrap_or(true);
+                if needs_pw {
+                    let conn_btn = if self.fb_wifi_connecting {
+                        button::suggested("Connecting…")
+                    } else {
+                        button::suggested("Connect").on_press(Message::FbWifiConnect)
+                    };
+                    box_col = box_col.push(
+                        row::with_capacity(2)
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .push(
+                                text_input::secure_input(
+                                    "Wi-Fi password…",
+                                    &self.fb_wifi_password,
+                                    None,
+                                    true,
+                                )
+                                .on_input(Message::FbWifiPasswordChanged)
+                                .on_submit(|_| Message::FbWifiConnect),
+                            )
+                            .push(conn_btn),
+                    );
+                }
+            }
+
+            if !self.fb_wifi_status.is_empty() {
+                box_col = box_col.push(text::caption(&self.fb_wifi_status));
+            }
+        }
+
+        container(box_col)
+            .padding(10)
+            .width(Length::Fill)
+            .class(theme::Container::Card)
+            .into()
+    }
+
+    fn view_firstboot_add_device_pair(&self) -> Element<'_, Message> {
+        let mut col = column::with_capacity(18)
+            .spacing(12)
+            .padding(28)
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(
+                        button::text("← Back")
+                            .on_press(Message::FbSelectPath(FirstBootStep::ChoosePath)),
+                    ),
+            )
+            .push(text::title2("Add This to My Devices"))
+            .push(text::caption(
+                "Open Pairing Mode on one of your existing UXP or MinOS devices, then select it below. If this laptop isn't online yet, Bluetooth Quick Start will connect your Wi-Fi and mirror your account automatically.",
+            ))
+            .push(self.view_firstboot_wifi_panel())
+            .push(text::title4("Name for this device"))
+            .push(
+                text_input::text_input("e.g. minos-laptop", &self.uxp_device_name)
+                    .on_input(Message::UxpDeviceNameChanged),
+            );
+
+        let toggle_label = if self.uxp_pairing_active {
+            "Restart Pairing Scan"
+        } else {
+            "Open Pairing Mode"
+        };
+        let toggle_msg = if self.uxp_pairing_active {
+            Message::UxpModeSelected(UxpSetupMode::Join)
+        } else {
+            Message::UxpTogglePairingMode
+        };
+        col = col.push(
+            row::with_capacity(2)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(
+                    column::with_capacity(1)
+                        .width(Length::Fill)
+                        .push(text::title4("Nearby UXP Devices")),
+                )
+                .push(button::standard(toggle_label).on_press(toggle_msg)),
+        );
+
+        if self.uxp_pairing_active {
+            if self.uxp_pairing_candidates.is_empty() {
+                col = col.push(text::caption("Searching for devices in Pairing Mode…"));
+            } else {
+                for cand in &self.uxp_pairing_candidates {
+                    let short_id: String = cand.device_id.chars().take(12).collect();
+                    let meta = format!("{short_id} · {}", friendly_medium(&cand.medium));
+                    let mut cand_row = row::with_capacity(2)
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(
+                            column::with_capacity(2)
+                                .spacing(2)
+                                .width(Length::Fill)
+                                .push(text::body(&cand.device_name))
+                                .push(text::caption(meta)),
+                        );
+                    if cand.role == "invite" {
+                        let pair_btn = if self.uxp_joining {
+                            button::suggested("Pairing…")
+                        } else {
+                            button::suggested("Pair")
+                                .on_press(Message::UxpPairCandidate(cand.device_id.clone()))
+                        };
+                        cand_row = cand_row.push(pair_btn);
+                    } else {
+                        cand_row = cand_row.push(text::caption("Looking to join"));
+                    }
+                    col = col.push(
+                        container(cand_row)
+                            .padding(10)
+                            .width(Length::Fill)
+                            .class(theme::Container::Card),
+                    );
+                }
+            }
+        }
+
+        if let Some(sas) = &self.uxp_join_sas {
+            col = col.push(
+                container(
+                    column::with_capacity(2)
+                        .spacing(4)
+                        .push(text::title3(format!("Confirmation code: {sas}")))
+                        .push(text::caption(
+                            "Check that this 6-digit code matches the approval prompt on your other device.",
+                        )),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .class(theme::Container::Card),
+            );
+        }
+
+        if !self.uxp_status.is_empty() {
+            col = col.push(text::caption(&self.uxp_status));
+        }
+
+        let link_toggle = if self.uxp_show_manual_invite {
+            "Hide invite link"
+        } else {
+            "Paste invite link instead"
+        };
+        col = col.push(button::text(link_toggle).on_press(Message::UxpToggleManualInvite));
+
+        if self.uxp_show_manual_invite {
+            let link_btn = if self.uxp_joining {
+                button::standard("Connecting…")
+            } else {
+                button::standard("Join with Link").on_press(Message::UxpCreateIdentity)
+            };
+            col = col
+                .push(
+                    text_input::text_input("uxp-enrol:…", &self.uxp_invite)
+                        .on_input(Message::UxpInviteChanged),
+                )
+                .push(link_btn);
+        }
+
+        col.into()
+    }
+
+    fn view_firstboot_add_device_account(&self) -> Element<'_, Message> {
+        let peer_name = self
+            .fb_paired_peer
+            .as_deref()
+            .unwrap_or("your UXP fabric");
+
         let mut col = column::with_capacity(16)
             .spacing(12)
             .padding(28)
-            .push(text::title2("Welcome to MinOS · Create Your Account"))
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(
+                        button::text("← Back to Pairing")
+                            .on_press(Message::FbSelectPath(FirstBootStep::AddDevicePair)),
+                    ),
+            )
+            .push(text::title2("Device Paired · Confirm Local Unlock"));
+
+        let summary_title = if !self.fb_username.trim().is_empty() {
+            let disp = if self.fb_real_name.trim().is_empty() {
+                self.fb_username.trim()
+            } else {
+                self.fb_real_name.trim()
+            };
+            format!("✓ Mirrored from {peer_name}: {disp} (@{})", self.fb_username.trim())
+        } else {
+            format!("✓ Paired with {peer_name}")
+        };
+        let edit_lbl = if self.fb_edit_mirrored {
+            "Hide details"
+        } else {
+            "Edit"
+        };
+
+        let mut mirrored_card = row::with_capacity(2)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(
+                column::with_capacity(2)
+                    .spacing(2)
+                    .width(Length::Fill)
+                    .push(text::body(summary_title))
+                    .push(text::caption(
+                        "Your UXP fabric membership & hardware recovery vault will carry over automatically into your encrypted home.",
+                    )),
+            );
+        if self.fb_mirrored_authoritative {
+            mirrored_card =
+                mirrored_card.push(button::text(edit_lbl).on_press(Message::FbToggleEditMirrored));
+        }
+
+        col = col.push(
+            container(mirrored_card)
+                .padding(12)
+                .width(Length::Fill)
+                .class(theme::Container::Card),
+        );
+
+        if self.fb_edit_mirrored || self.fb_username.trim().is_empty() {
+            col = col
+                .push(text::title4("Full Name"))
+                .push(
+                    text_input::text_input("e.g. Carlo", &self.fb_real_name)
+                        .on_input(Message::FbRealNameChanged),
+                )
+                .push(text::title4("Username"))
+                .push(
+                    text_input::text_input("e.g. carlo", &self.fb_username)
+                        .on_input(Message::FbUsernameChanged),
+                );
+        }
+
+        let submit_btn = if self.fb_creating {
+            button::suggested("Creating Encrypted Home…")
+        } else {
+            button::suggested("Finish Setup & Sign In").on_press(Message::FbCreateAccount)
+        };
+
+        col = col
+            .push(text::title4("Local Login & Home Encryption Password"))
             .push(text::caption(
-                "Your home folder is stored in its own LUKS2-encrypted systemd-homed container on /mnt/state/home and suspends encryption keys automatically when your laptop sleeps. After signing in, you can pair with your UXP Fabric in one click to escrow your hardware recovery keys.",
+                "Choose the local password that unlocks this device's LUKS2-encrypted systemd-homed container (never transmitted over the network).",
+            ))
+            .push(
+                text_input::secure_input("Choose a password…", &self.fb_password, None, true)
+                    .on_input(Message::FbPasswordChanged),
+            )
+            .push(
+                text_input::secure_input(
+                    "Confirm password…",
+                    &self.fb_password_confirm,
+                    None,
+                    true,
+                )
+                .on_input(Message::FbPasswordConfirmChanged)
+                .on_submit(|_| Message::FbCreateAccount),
+            );
+
+        if !self.fb_status.is_empty() {
+            col = col.push(text::caption(&self.fb_status));
+        }
+
+        col.push(submit_btn).into()
+    }
+
+    fn view_firstboot_create_new(&self) -> Element<'_, Message> {
+        let mut col = column::with_capacity(18)
+            .spacing(12)
+            .padding(28)
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(
+                        button::text("← Back")
+                            .on_press(Message::FbSelectPath(FirstBootStep::ChoosePath)),
+                    ),
+            )
+            .push(text::title2("Create Your Account"))
+            .push(text::caption(
+                "Your home folder is stored in its own LUKS2-encrypted systemd-homed container on /mnt/state/home and suspends encryption keys automatically when your laptop sleeps.",
             ));
 
         if let Some(ref hw) = self.hardware_trust_summary {
@@ -2496,17 +3223,25 @@ fn friendly_medium(medium: &str) -> &'static str {
 fn start_pairing_task(device_name: &str) -> Task<Message> {
     let dev_name = device_name.trim().to_string();
     cosmic::task::future(async move {
+        let sock = default_agent_socket();
+        let sock_for_start = sock.clone();
         let res = tokio::task::spawn_blocking(move || {
             let arg = if dev_name.is_empty() {
                 None
             } else {
                 Some(dev_name.as_str())
             };
-            start_pairing_via_socket(&default_agent_socket(), "join", 120, arg)
+            start_pairing_via_socket(&sock_for_start, "join", 120, arg)
         })
         .await;
         let msg = match res {
-            Ok(Ok(status)) => Message::UxpPairingUpdated(Ok(status)),
+            Ok(Ok(mut status)) => {
+                let _ = scan_ble_quickstart_candidates(&sock).await;
+                if let Some(refreshed) = pairing_status_via_socket(&sock) {
+                    status = refreshed;
+                }
+                Message::UxpPairingUpdated(Ok(status))
+            }
             Ok(Err(e)) => Message::UxpPairingUpdated(Err(e.to_string())),
             Err(e) => Message::UxpPairingUpdated(Err(e.to_string())),
         };
@@ -2516,6 +3251,7 @@ fn start_pairing_task(device_name: &str) -> Task<Message> {
 
 fn stop_pairing_task() -> Task<Message> {
     cosmic::task::future(async move {
+        stop_ble_quickstart_scan().await;
         let _ = tokio::task::spawn_blocking(move || {
             let _ = stop_pairing_via_socket(&default_agent_socket());
         })
@@ -2526,6 +3262,47 @@ fn stop_pairing_task() -> Task<Message> {
             expires_at: None,
             candidates: Vec::new(),
         })))
+    })
+}
+
+fn spawn_ble_quickstart_join_task(host_device_id: String, joiner_name: String) -> Task<Message> {
+    cosmic::task::future(async move {
+        let sock = default_agent_socket();
+        let name_opt = if joiner_name.is_empty() {
+            None
+        } else {
+            Some(joiner_name.as_str())
+        };
+        let join_res = execute_ble_quickstart_join(&host_device_id, name_opt, &sock).await;
+        let msg = match join_res {
+            Ok(val) => {
+                let sock_status = sock.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    agent_status_via_socket(&sock_status).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                let peer = val
+                    .get("joined_peer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("fabric peer")
+                    .to_string();
+                let peer_id = val
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fabric_id = val
+                    .get("fabric_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Message::UxpJoinFinished(Ok((peer, peer_id, fabric_id, summary)))
+            }
+            Err(e) => Message::UxpJoinFinished(Err(e.to_string())),
+        };
+        cosmic::Action::App(msg)
     })
 }
 
@@ -2745,6 +3522,88 @@ fn read_hardware_trust_summary() -> Option<String> {
     None
 }
 
+fn mirror_firstboot_profile_task(peer_name: String) -> Task<Message> {
+    cosmic::task::future(async move {
+        let profile = tokio::task::spawn_blocking(move || {
+            let mut prof = mirror_profile_via_socket(&default_agent_socket(), Some(&peer_name));
+            if let Some(ble_hint) = take_latest_ble_owner_hint() {
+                if !prof.authoritative_user
+                    && let Some(u) = ble_hint.username
+                {
+                    prof.username = Some(u);
+                    prof.authoritative_user = true;
+                }
+                if prof.real_name.is_none()
+                    && let Some(r) = ble_hint.real_name
+                {
+                    prof.real_name = Some(r);
+                }
+            }
+            prof
+        })
+        .await
+        .unwrap_or_default();
+        cosmic::Action::App(Message::FbProfileMirrored(profile))
+    })
+}
+
+fn refresh_firstboot_network_task(force_wifi_scan: bool) -> Task<Message> {
+    cosmic::task::future(async move {
+        let (summary, nets) = tokio::task::spawn_blocking(move || {
+            let sum = query_network_summary();
+            let wifi = if force_wifi_scan || (!sum.online && sum.wifi_available) {
+                Some(scan_wifi_networks(force_wifi_scan))
+            } else {
+                None
+            };
+            (sum, wifi)
+        })
+        .await
+        .unwrap_or_else(|e| (NetworkSummary::default(), Some(Err(e.to_string()))));
+        cosmic::Action::App(Message::FbNetworkUpdated(summary, nets))
+    })
+}
+
+fn connect_firstboot_wifi_task(ssid: String, password: String) -> Task<Message> {
+    cosmic::task::future(async move {
+        let res = tokio::task::spawn_blocking(move || connect_wifi_network(&ssid, &password))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        cosmic::Action::App(Message::FbWifiConnected(res))
+    })
+}
+
+fn spawn_publish_local_profile(
+    ai_enabled: bool,
+    provider: ProviderKind,
+    model_name: String,
+    auto_intent: bool,
+    confirm_comms: bool,
+    voice_offload: bool,
+) {
+    tokio::task::spawn_blocking(move || {
+        let (username, real_name) = detect_local_user_profile();
+        if username.is_none() && real_name.is_none() {
+            return;
+        }
+        let prof = MirroredFabricProfile {
+            username: username.clone(),
+            real_name: real_name.or(username),
+            source_peer: None,
+            authoritative_user: true,
+            ai_enabled: Some(ai_enabled),
+            ai_provider: serde_json::to_value(provider)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string)),
+            ai_model: Some(model_name),
+            auto_intent: Some(auto_intent),
+            confirm_comms: Some(confirm_comms),
+            voice_offload: Some(voice_offload),
+        };
+        let _ = publish_profile_via_socket(&default_agent_socket(), &prof);
+    });
+}
+
 fn trigger_hardware_vault_escrow_task() -> Task<Message> {
     cosmic::task::future(async move {
         let summary = tokio::task::spawn_blocking(|| {
@@ -2765,6 +3624,7 @@ fn request_firstboot_account_creation(
     username: &str,
     real_name: &str,
     password: &str,
+    adopt_uxp_pairing: bool,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -2777,6 +3637,7 @@ fn request_firstboot_account_creation(
         "username": username,
         "real_name": real_name,
         "password": password,
+        "adopt_uxp_pairing": adopt_uxp_pairing,
     });
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
@@ -2807,6 +3668,7 @@ fn request_firstboot_account_creation(
     _username: &str,
     _real_name: &str,
     _password: &str,
+    _adopt_uxp_pairing: bool,
 ) -> Result<(), String> {
     Err("Unix domain sockets required".into())
 }

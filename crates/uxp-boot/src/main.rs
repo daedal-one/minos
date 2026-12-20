@@ -889,9 +889,15 @@ fn is_unix_socket(_path: &std::path::Path) -> bool {
 
 fn discover_active_uxp_agent_sockets() -> Vec<PathBuf> {
     let mut socks = Vec::new();
+    if let Ok(sock) = env::var("UXP_AGENT_SOCKET") {
+        let p = PathBuf::from(sock);
+        if is_unix_socket(&p) {
+            socks.push(p);
+        }
+    }
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(xdg).join("uxp-agent.sock");
-        if is_unix_socket(&p) {
+        if is_unix_socket(&p) && !socks.contains(&p) {
             socks.push(p);
         }
     }
@@ -902,6 +908,10 @@ fn discover_active_uxp_agent_sockets() -> Vec<PathBuf> {
                 socks.push(p);
             }
         }
+    }
+    let setup_sock = PathBuf::from("/run/minos-setup/home/uxp/uxp-agent.sock");
+    if is_unix_socket(&setup_sock) && !socks.contains(&setup_sock) {
+        socks.push(setup_sock);
     }
     socks
 }
@@ -938,19 +948,16 @@ fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
         println!("escrow=skipped reason=no_hardware_vault");
         return Ok(());
     };
-    if !force && existing.escrowed_to_fabric.is_some() {
-        println!(
-            "escrow=already_complete fabric={}",
-            existing.escrowed_to_fabric.unwrap_or_default()
-        );
-        return Ok(());
-    }
 
     let candidates = match agent_socket {
         Some(s) => vec![s],
         None => discover_active_uxp_agent_sockets(),
     };
     if candidates.is_empty() {
+        if !force && let Some(fab) = existing.escrowed_to_fabric {
+            println!("escrow=already_complete fabric={fab}");
+            return Ok(());
+        }
         return Err(BootError::Command(
             "no active uxp-agent.sock found under /run/user".into(),
         ));
@@ -958,6 +965,14 @@ fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
 
     let mut last_err = None;
     for sock in candidates {
+        if !force
+            && let Some(ref prev_fab) = existing.escrowed_to_fabric
+            && let Ok((cur_fab, _)) = uxp_boot::secure_boot::query_agent_fabric_identity(&sock)
+            && prev_fab == &cur_fab
+        {
+            println!("escrow=already_complete fabric={cur_fab}");
+            return Ok(());
+        }
         match escrow_hardware_vault_to_uxp_fabric(&state_dir, &sock, now_unix()) {
             Ok(rec) => {
                 println!(
@@ -969,6 +984,10 @@ fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
             }
             Err(e) => last_err = Some(e),
         }
+    }
+    if !force && let Some(fab) = existing.escrowed_to_fabric {
+        println!("escrow=already_complete fabric={fab}");
+        return Ok(());
     }
     Err(last_err.unwrap_or_else(|| BootError::Command("UXP vault escrow failed".into())))
 }
