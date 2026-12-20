@@ -44,11 +44,11 @@ if rsync --info=progress2 --version >/dev/null 2>&1; then
   RSYNC_PROGRESS=(--info=progress2)
 fi
 
-# 1. Ensure Generation 1 OS-Publisher-signed repository exists in ~/UXP-Shared/os
-if [ ! -f "$REPO_DIR/releases/gen-1.json" ]; then
-  if [ -n "$REMOTE_HOST" ] && ssh "$REMOTE_HOST" '[ -f "$HOME/.cache/minos-os-repo/releases/gen-1.json" ]'; then
+# 1. Ensure an OS-Publisher-signed repository exists in ~/UXP-Shared/os
+if [ ! -f "$REPO_DIR/channels/x86_64-linux/stable.json" ] && [ ! -f "$REPO_DIR/releases/gen-1.json" ]; then
+  if [ -n "$REMOTE_HOST" ] && ssh "$REMOTE_HOST" '[ -f "$HOME/.cache/minos-os-repo/channels/x86_64-linux/stable.json" ] || [ -f "$HOME/.cache/minos-os-repo/releases/gen-1.json" ]'; then
     REMOTE_REPO="$(ssh "$REMOTE_HOST" 'printf "%s" "$HOME/.cache/minos-os-repo"')"
-    echo "Resuming Generation 1 sync from remote cache ($REMOTE_HOST:$REMOTE_REPO) -> $REPO_DIR..."
+    echo "Resuming signed OS repository sync from remote cache ($REMOTE_HOST:$REMOTE_REPO) -> $REPO_DIR..."
     mkdir -p "$REPO_DIR"
     rsync -a "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
   else
@@ -80,13 +80,13 @@ else
   ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' && chmod 0700 '$REMOTE_BASE'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
-  LOCAL_GEN1_REL="$(cat "$REPO_ABS/releases/gen-1.json")"
-  REMOTE_GEN1_REL="$(ssh "$REMOTE_HOST" "cat '$REMOTE_REPO/releases/gen-1.json' 2>/dev/null || true")"
-  if [ "$LOCAL_GEN1_REL" != "$REMOTE_GEN1_REL" ]; then
+  LOCAL_REPO_SIG="$(cat "$REPO_ABS/channels/x86_64-linux/stable.json" "$REPO_ABS/releases/gen-1.json" 2>/dev/null || true)"
+  REMOTE_REPO_SIG="$(ssh "$REMOTE_HOST" "cat '$REMOTE_REPO/channels/x86_64-linux/stable.json' '$REMOTE_REPO/releases/gen-1.json' 2>/dev/null || true")"
+  if [ -z "$LOCAL_REPO_SIG" ] || [ "$LOCAL_REPO_SIG" != "$REMOTE_REPO_SIG" ]; then
     echo "Syncing local $REPO_ABS -> remote cache ($REMOTE_REPO)..."
     rsync -a "${RSYNC_PROGRESS[@]}" "$REPO_ABS/" "$REMOTE_HOST:$REMOTE_REPO/"
   else
-    echo "Remote repo cache ($REMOTE_REPO) already matches signed Generation 1 — skipping upload!"
+    echo "Remote repo cache ($REMOTE_REPO) already matches local signed OS channel — skipping upload!"
   fi
 
   REMOTE_ISO="$(ssh "$REMOTE_HOST" "bash -s -- $(printf '%q' "$REMOTE_BASE") $(printf '%q' "$REMOTE_REPO")" <<'REMOTE_EOF'

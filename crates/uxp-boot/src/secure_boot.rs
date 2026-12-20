@@ -538,7 +538,7 @@ fn connect_uxp_agent_socket(agent_socket: &Path) -> Result<std::os::unix::net::U
 }
 
 #[cfg(unix)]
-fn query_agent_fabric_identity(agent_socket: &Path) -> Result<(String, String), BootError> {
+pub fn query_agent_fabric_identity(agent_socket: &Path) -> Result<(String, String), BootError> {
     const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
     let mut stream = connect_uxp_agent_socket(agent_socket)?;
@@ -565,6 +565,15 @@ fn query_agent_fabric_identity(agent_socket: &Path) -> Result<(String, String), 
         .filter(|s| !s.is_empty())
         .ok_or_else(|| BootError::Command("uxp-agent is not enrolled in a fabric yet".into()))?
         .to_string();
+    let has_remote_peer = res
+        .get("peers")
+        .and_then(|p| p.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    if !has_remote_peer {
+        return Err(BootError::Command(
+            "uxp-agent has no paired fabric peers yet; deferring off-device vault escrow".into(),
+        ));
+    }
     let device_id = res
         .get("device_id")
         .and_then(|x| x.as_str())
@@ -574,7 +583,7 @@ fn query_agent_fabric_identity(agent_socket: &Path) -> Result<(String, String), 
 }
 
 #[cfg(not(unix))]
-fn query_agent_fabric_identity(_agent_socket: &Path) -> Result<(String, String), BootError> {
+pub fn query_agent_fabric_identity(_agent_socket: &Path) -> Result<(String, String), BootError> {
     Err(BootError::Command("Unix sockets required for uxp-agent escrow".into()))
 }
 
