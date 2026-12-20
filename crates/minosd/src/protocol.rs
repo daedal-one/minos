@@ -1,6 +1,7 @@
 //! Wire protocol envelopes, canonical state schemas, error codes, and live `DaemonEvent`
 //! definitions for `minosd` (`minosd/v1`).
 
+use crate::cosmic_theme::CosmicThemeState;
 use crate::ui_guardrails::{UiCspMeta, UiProfile};
 use minos_harness::{HarnessKind, ModelTier};
 use serde::{Deserialize, Serialize};
@@ -683,4 +684,6 @@ pub struct DaemonStateSnapshot {
     pub active_leases: Vec<CapabilityLease>,
     pub ui_profile: UiProfile,
     pub ui_revision: u64,
+    #[serde(default)]
+    pub cosmic_theme: CosmicThemeState,
 }

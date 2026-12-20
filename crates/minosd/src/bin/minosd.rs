@@ -4,7 +4,7 @@
 use minos_harness::HarnessKind;
 use minosd::{
     MinosStateStore, POP_UNDO_WINDOW_MS, PeerRole, ServerConfig, default_minosd_socket_path,
-    spawn_server,
+    resolve_cosmic_config_root, spawn_server,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -160,6 +160,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    let has_custom_data_dir = cli.data_dir.is_some();
     let resolved_data_dir = match cli.data_dir {
         Some(d) => d,
         None => match MinosStateStore::default_data_dir() {
@@ -186,11 +187,18 @@ async fn main() -> ExitCode {
         }
     };
 
-    let store = match MinosStateStore::open_with_options(
+    let explicit_cosmic_dir = if !has_custom_data_dir {
+        Some(resolve_cosmic_config_root(&resolved_data_dir))
+    } else {
+        None
+    };
+
+    let store = match MinosStateStore::open_with_cosmic_dir(
         &resolved_data_dir,
         resolved_sock.clone(),
         POP_UNDO_WINDOW_MS,
         cli.prefer_external_harnesses,
+        explicit_cosmic_dir,
     ) {
         Ok(s) => s,
         Err(e) => {
