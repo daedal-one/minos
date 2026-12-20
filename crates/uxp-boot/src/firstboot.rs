@@ -454,6 +454,61 @@ fn handover_firstboot_uxp_state(
     );
 }
 
+fn hash_password_sha512_crypt(password: &str) -> Result<String, String> {
+    let mut child = Command::new("openssl")
+        .args(["passwd", "-6", "-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed spawning openssl passwd: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut payload = format!("{password}\n");
+        let write_res = stdin.write_all(payload.as_bytes());
+        payload.zeroize();
+        write_res.map_err(|e| format!("Failed piping password to openssl: {e}"))?;
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for openssl passwd: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("openssl passwd failed: {stderr}"));
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !hash.starts_with("$6$") {
+        return Err("openssl passwd did not return a SHA-512 crypt hash".into());
+    }
+    Ok(hash)
+}
+
+fn build_homed_identity_json(
+    user: &str,
+    real_name: &str,
+    image_path: &Path,
+    hashed_password: &str,
+    plaintext_password: &str,
+) -> String {
+    serde_json::json!({
+        "userName": user,
+        "realName": real_name,
+        "disposition": "regular",
+        "storage": "luks",
+        "fileSystemType": "ext4",
+        "imagePath": image_path.to_string_lossy(),
+        "memberOf": ["wheel", "users", "video", "audio", "networkmanager", "input"],
+        "privileged": {
+            "hashedPassword": [hashed_password]
+        },
+        "secret": {
+            "password": [plaintext_password]
+        }
+    })
+    .to_string()
+}
+
 fn provision_homed_account(req: &mut FirstBootUserRequest, state_dir: &Path) -> Result<(), String> {
     let (user, real_name) = validate_firstboot_request(req)?;
 
@@ -474,24 +529,69 @@ fn provision_homed_account(req: &mut FirstBootUserRequest, state_dir: &Path) -> 
         .unwrap_or(false);
 
     if !inspect_ok {
-        let out = Command::new("homectl")
-            .arg("create")
-            .arg(&user)
-            .arg("--no-ask-password")
-            .arg("--storage=luks")
-            .arg("--fs-type=ext4")
-            .arg(format!("--image-path={}", image_path.display()))
-            .arg(format!("--real-name={real_name}"))
-            .arg("--member-of=wheel,users,video,audio,networkmanager,input")
-            .env("NEWPASSWORD", &req.password)
-            .stdin(Stdio::null())
-            .output();
-        req.password.zeroize();
-        let out = out.map_err(|e| format!("Failed running homectl: {e}"))?;
+        let mut hashed_pw = hash_password_sha512_crypt(&req.password)?;
+        let mut identity_json =
+            build_homed_identity_json(&user, &real_name, &image_path, &hashed_pw, &req.password);
+        hashed_pw.zeroize();
+
+        let mut child = Command::new("homectl")
+            .args(["create", "--identity=-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                identity_json.zeroize();
+                req.password.zeroize();
+                format!("Failed running homectl: {e}")
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let write_res = stdin.write_all(identity_json.as_bytes());
+            identity_json.zeroize();
+            if let Err(e) = write_res {
+                req.password.zeroize();
+                let _ = child.wait();
+                return Err(format!("Failed writing homed identity to homectl: {e}"));
+            }
+        } else {
+            identity_json.zeroize();
+        }
+
+        let out = child.wait_with_output().map_err(|e| {
+            req.password.zeroize();
+            format!("Failed waiting for homectl create: {e}")
+        })?;
 
         if !out.status.success() {
+            req.password.zeroize();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("homectl create failed: {stderr}"));
+        }
+
+        // Verify the newly created LUKS2 systemd-homed account actually authenticates with the
+        // chosen password before marking setup complete and handing off to cosmic-greeter.
+        let auth_out = Command::new("homectl")
+            .args(["authenticate", &user])
+            .env("PASSWORD", &req.password)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output();
+        req.password.zeroize();
+        match auth_out {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "Account created, but password verification failed: {stderr}"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Account created, but failed running homectl authenticate: {e}"
+                ));
+            }
         }
     } else {
         req.password.zeroize();
@@ -674,5 +774,27 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn builds_homed_identity_json_with_hashed_and_secret_password() {
+        let json_str = build_homed_identity_json(
+            "carlo",
+            "Carlo",
+            Path::new("/mnt/state/home/carlo.home"),
+            "$6$rounds=5000$saltsalt$hashvalue",
+            "correct-horse-battery",
+        );
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["userName"], "carlo");
+        assert_eq!(v["realName"], "Carlo");
+        assert_eq!(v["storage"], "luks");
+        assert_eq!(v["fileSystemType"], "ext4");
+        assert_eq!(v["imagePath"], "/mnt/state/home/carlo.home");
+        assert_eq!(
+            v["privileged"]["hashedPassword"][0],
+            "$6$rounds=5000$saltsalt$hashvalue"
+        );
+        assert_eq!(v["secret"]["password"][0], "correct-horse-battery");
     }
 }

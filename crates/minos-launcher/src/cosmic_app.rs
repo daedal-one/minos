@@ -195,6 +195,7 @@ pub struct MinosApp {
     fb_password_confirm: String,
     fb_creating: bool,
     fb_status: String,
+    fb_osk_visible: bool,
     // Transient Launcher state
     query: String,
     inline_status: String,
@@ -267,6 +268,7 @@ pub enum Message {
     FbPasswordConfirmChanged(String),
     FbCreateAccount,
     FbAccountCreated(Result<(), String>),
+    FbToggleOsk,
     SaveSettings,
     // Launcher
     QueryChanged(String),
@@ -416,6 +418,7 @@ impl cosmic::Application for MinosApp {
             fb_password_confirm: String::new(),
             fb_creating: false,
             fb_status: String::new(),
+            fb_osk_visible: first_boot && !detect_physical_keyboard(),
             query: String::new(),
             inline_status: String::new(),
             working: false,
@@ -1020,6 +1023,10 @@ impl cosmic::Application for MinosApp {
             Message::FbUsernameChanged(v) => {
                 self.fb_username_touched = true;
                 self.fb_username = v;
+            }
+            Message::FbToggleOsk => {
+                self.fb_osk_visible = !self.fb_osk_visible;
+                set_osk_visible(self.fb_osk_visible);
             }
             Message::FbPasswordChanged(v) => self.fb_password = v,
             Message::FbPasswordConfirmChanged(v) => self.fb_password_confirm = v,
@@ -2491,12 +2498,35 @@ impl MinosApp {
     }
 
     fn view_firstboot_account(&self) -> Element<'_, Message> {
-        match self.fb_step {
+        let osk_btn = if self.fb_osk_visible {
+            button::suggested("Hide Keyboard").on_press(Message::FbToggleOsk)
+        } else {
+            button::standard("On-Screen Keyboard").on_press(Message::FbToggleOsk)
+        };
+        let top_bar = container(
+            row::with_capacity(2)
+                .align_y(Alignment::Center)
+                .push(
+                    container(text::caption("MinOS · First-Boot Setup"))
+                        .width(Length::Fill),
+                )
+                .push(osk_btn),
+        )
+        .padding([12, 28, 0, 28])
+        .width(Length::Fill);
+
+        let body = match self.fb_step {
             FirstBootStep::ChoosePath => self.view_firstboot_choice(),
             FirstBootStep::AddDevicePair => self.view_firstboot_add_device_pair(),
             FirstBootStep::AddDeviceAccount => self.view_firstboot_add_device_account(),
             FirstBootStep::CreateNewAccount => self.view_firstboot_create_new(),
-        }
+        };
+
+        column::with_capacity(2)
+            .spacing(0)
+            .push(top_bar)
+            .push(body)
+            .into()
     }
 
     fn view_firstboot_choice(&self) -> Element<'_, Message> {
@@ -3671,6 +3701,94 @@ fn request_firstboot_account_creation(
     _adopt_uxp_pairing: bool,
 ) -> Result<(), String> {
     Err("Unix domain sockets required".into())
+}
+
+/// Detect whether at least one physical typing keyboard is currently connected via Linux sysfs
+/// (`/sys/class/input/event*/device`), ignoring virtual keyboards (`wvkbd`, `BUS_VIRTUAL`),
+/// power/sleep buttons, and hotkeys.
+fn detect_physical_keyboard() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let Ok(key_caps) = std::fs::read_to_string(dev_dir.join("capabilities/key")) else {
+            continue;
+        };
+        let dev_name = std::fs::read_to_string(dev_dir.join("name"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        const IGNORED: &[&str] = &[
+            "virtual", "wvkbd", "power", "sleep", "video", "consumer", "hotkey", "wmi", "acpi",
+            "gpio", "button", "avrcp",
+        ];
+        if IGNORED.iter().any(|tok| dev_name.contains(tok)) {
+            continue;
+        }
+        let bustype = std::fs::read_to_string(dev_dir.join("id/bustype"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if bustype == "0006" {
+            continue;
+        }
+        let Some(last_word) = key_caps.split_whitespace().last() else {
+            continue;
+        };
+        let low32 = if last_word.len() > 8 {
+            &last_word[last_word.len() - 8..]
+        } else {
+            last_word
+        };
+        if let Ok(bits) = u32::from_str_radix(low32, 16)
+            && (bits & 0x1003_0000) == 0x1003_0000
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Show (`SIGUSR2`) or hide (`SIGUSR1`) the Wayland on-screen keyboard (`wvkbd-mobintl`).
+/// If showing and `wvkbd-mobintl` is not running yet, launches it with the Daedal dark palette.
+fn set_osk_visible(visible: bool) {
+    let sig = if visible { "USR2" } else { "USR1" };
+    if let Ok(pid) = std::env::var("MINOS_OSK_PID") {
+        let pid = pid.trim();
+        if !pid.is_empty()
+            && std::process::Command::new("kill")
+                .args([&format!("-{sig}"), pid])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    let signaled = std::process::Command::new("pkill")
+        .args([&format!("-{sig}"), "wvkbd-mobintl"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !signaled && visible {
+        let _ = std::process::Command::new("wvkbd-mobintl")
+            .args([
+                "-H", "300", "-L", "260", "--bg", "0b0e14", "--fg", "151b26", "--fg-sp", "1e293b",
+                "--press", "38bdf8", "--press-sp", "5e71ec", "--text", "f8fafc", "--text-sp",
+                "9ba7b8",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 pub fn run(flags: LaunchFlags) -> cosmic::iced::Result {
