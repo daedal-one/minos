@@ -28,49 +28,8 @@ let
     export XDG_SESSION_TYPE=wayland
     export XCURSOR_THEME="''${XCURSOR_THEME:-Pop}"
     export MINOS_FIRST_BOOT=1
-
-    # Auto-detect whether a physical typing keyboard is attached (e.g. Minisforum V3 detachable
-    # keyboard cover or USB/BT keyboard). When none is attached, show the Wayland OSK immediately;
-    # otherwise start it hidden so the user can still toggle it with 1 tap in the onboarding header.
-    has_physical_keyboard() {
-      for dev in /sys/class/input/event*/device; do
-        [ -r "$dev/capabilities/key" ] || continue
-        name="$(tr '[:upper:]' '[:lower:]' < "$dev/name" 2>/dev/null || true)"
-        case "$name" in
-          *virtual*|*wvkbd*|*power*|*sleep*|*video*|*consumer*|*hotkey*|*wmi*|*acpi*|*gpio*|*button*|*avrcp*)
-            continue
-            ;;
-        esac
-        bustype="$(cat "$dev/id/bustype" 2>/dev/null || true)"
-        [ "$bustype" = "0006" ] && continue
-        # Check lowest 32 bits of key bitmask for QWERTY keys + Enter (bits 16, 17, 28)
-        last_word="$(awk '{print $NF}' "$dev/capabilities/key" 2>/dev/null || true)"
-        [ -n "$last_word" ] || continue
-        low32="''${last_word: -8}"
-        val=$(( 16#''${low32} ))
-        if [ $(( val & 0x10030000 )) -eq $(( 0x10030000 )) ]; then
-          return 0
-        fi
-      done
-      return 1
-    }
-
-    OSK_PID=""
-    if command -v wvkbd-mobintl >/dev/null 2>&1; then
-      OSK_ARGS=(-H 300 -L 260 --bg 0b0e14 --fg 151b26 --fg-sp 1e293b --press 38bdf8 --press-sp 5e71ec --text f8fafc --text-sp 9ba7b8)
-      if has_physical_keyboard; then
-        OSK_ARGS+=(--hidden)
-      fi
-      wvkbd-mobintl "''${OSK_ARGS[@]}" >/run/minos-setup/home/wvkbd.log 2>&1 &
-      OSK_PID="$!"
-      export MINOS_OSK_PID="$OSK_PID"
-    fi
-
     ${minosLauncherPkg}/bin/minos-launcher --first-boot
     rc=$?
-    if [ -n "$OSK_PID" ]; then
-      kill -TERM "$OSK_PID" 2>/dev/null || true
-    fi
     # Terminate the ephemeral cosmic-comp compositor so greetd transitions straight to cosmic-greeter.
     kill -TERM "$PPID" 2>/dev/null || true
     exit "$rc"
