@@ -115,6 +115,38 @@ pub enum FirstBootStep {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FbOskField {
+    WifiPassword,
+    DeviceName,
+    InviteLink,
+    RealName,
+    Username,
+    Password,
+    PasswordConfirm,
+}
+
+impl FbOskField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WifiPassword => "Wi-Fi Password",
+            Self::DeviceName => "Device Name",
+            Self::InviteLink => "Invite Link",
+            Self::RealName => "Full Name",
+            Self::Username => "Username",
+            Self::Password => "Password",
+            Self::PasswordConfirm => "Confirm",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FbOskLayer {
+    Lower,
+    Upper,
+    Symbols,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchTarget {
     InlineLauncher,
     ChatDrawer,
@@ -196,6 +228,8 @@ pub struct MinosApp {
     fb_creating: bool,
     fb_status: String,
     fb_osk_visible: bool,
+    fb_osk_field: FbOskField,
+    fb_osk_layer: FbOskLayer,
     // Transient Launcher state
     query: String,
     inline_status: String,
@@ -269,6 +303,12 @@ pub enum Message {
     FbCreateAccount,
     FbAccountCreated(Result<(), String>),
     FbToggleOsk,
+    FbOskSelectField(FbOskField),
+    FbOskKey(String),
+    FbOskBackspace,
+    FbOskToggleShift,
+    FbOskToggleSymbols,
+    FbOskNextField,
     SaveSettings,
     // Launcher
     QueryChanged(String),
@@ -419,6 +459,8 @@ impl cosmic::Application for MinosApp {
             fb_creating: false,
             fb_status: String::new(),
             fb_osk_visible: first_boot && !detect_physical_keyboard(),
+            fb_osk_field: FbOskField::RealName,
+            fb_osk_layer: FbOskLayer::Lower,
             query: String::new(),
             inline_status: String::new(),
             working: false,
@@ -962,8 +1004,10 @@ impl cosmic::Application for MinosApp {
                     self.fb_wifi_status = format!("Connecting to {ssid}…");
                     return connect_firstboot_wifi_task(ssid, String::new());
                 }
+                self.fb_osk_field = FbOskField::WifiPassword;
             }
             Message::FbWifiPasswordChanged(pw) => {
+                self.fb_osk_field = FbOskField::WifiPassword;
                 self.fb_wifi_password = pw;
             }
             Message::FbWifiConnect => {
@@ -1026,10 +1070,58 @@ impl cosmic::Application for MinosApp {
             }
             Message::FbToggleOsk => {
                 self.fb_osk_visible = !self.fb_osk_visible;
-                set_osk_visible(self.fb_osk_visible);
+                self.sync_firstboot_osk_field();
             }
-            Message::FbPasswordChanged(v) => self.fb_password = v,
-            Message::FbPasswordConfirmChanged(v) => self.fb_password_confirm = v,
+            Message::FbOskSelectField(field) => {
+                self.fb_osk_field = field;
+            }
+            Message::FbOskToggleShift => {
+                self.fb_osk_layer = match self.fb_osk_layer {
+                    FbOskLayer::Lower => FbOskLayer::Upper,
+                    FbOskLayer::Upper | FbOskLayer::Symbols => FbOskLayer::Lower,
+                };
+            }
+            Message::FbOskToggleSymbols => {
+                self.fb_osk_layer = match self.fb_osk_layer {
+                    FbOskLayer::Symbols => FbOskLayer::Lower,
+                    FbOskLayer::Lower | FbOskLayer::Upper => FbOskLayer::Symbols,
+                };
+            }
+            Message::FbOskKey(ch) => {
+                self.sync_firstboot_osk_field();
+                self.apply_osk_text(&ch);
+                if self.fb_osk_layer == FbOskLayer::Upper {
+                    self.fb_osk_layer = FbOskLayer::Lower;
+                }
+            }
+            Message::FbOskBackspace => {
+                self.sync_firstboot_osk_field();
+                self.apply_osk_backspace();
+            }
+            Message::FbOskNextField => {
+                let fields = self.active_firstboot_osk_fields();
+                if let Some(pos) = fields.iter().position(|f| *f == self.fb_osk_field) {
+                    if pos + 1 < fields.len() {
+                        self.fb_osk_field = fields[pos + 1];
+                    } else if self.fb_osk_field == FbOskField::WifiPassword {
+                        return self.update(Message::FbWifiConnect);
+                    } else if self.fb_osk_field == FbOskField::PasswordConfirm {
+                        return self.update(Message::FbCreateAccount);
+                    } else {
+                        self.fb_osk_field = fields[0];
+                    }
+                } else if let Some(&first) = fields.first() {
+                    self.fb_osk_field = first;
+                }
+            }
+            Message::FbPasswordChanged(v) => {
+                self.fb_osk_field = FbOskField::Password;
+                self.fb_password = v;
+            }
+            Message::FbPasswordConfirmChanged(v) => {
+                self.fb_osk_field = FbOskField::PasswordConfirm;
+                self.fb_password_confirm = v;
+            }
             Message::FbCreateAccount => {
                 if self.fb_creating {
                     return Task::none();
@@ -2490,10 +2582,247 @@ impl MinosApp {
             SettingsPage::Uxp => self.view_uxp_settings(),
             SettingsPage::Ai => self.view_ai_settings(),
         };
-        container(scrollable(inner).width(Length::Fill).height(Length::Fill))
+        let scroll = scrollable(inner).width(Length::Fill).height(Length::Fill);
+        let content: Element<'_, Message> = if self.page == SettingsPage::Account
+            && self.fb_osk_visible
+            && !self.active_firstboot_osk_fields().is_empty()
+        {
+            column::with_capacity(2)
+                .spacing(0)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(scroll)
+                .push(self.view_firstboot_osk())
+                .into()
+        } else {
+            scroll.into()
+        };
+        container(content)
             .class(theme::Container::Background)
             .width(Length::Fill)
             .height(Length::Fill)
+            .into()
+    }
+
+    fn active_firstboot_osk_fields(&self) -> Vec<FbOskField> {
+        let mut fields = Vec::new();
+        match self.fb_step {
+            FirstBootStep::ChoosePath => {}
+            FirstBootStep::AddDevicePair => {
+                if self.fb_wifi_open && self.fb_wifi_selected_ssid.is_some() {
+                    fields.push(FbOskField::WifiPassword);
+                }
+                fields.push(FbOskField::DeviceName);
+                if self.uxp_show_manual_invite {
+                    fields.push(FbOskField::InviteLink);
+                }
+            }
+            FirstBootStep::AddDeviceAccount => {
+                if self.fb_edit_mirrored {
+                    fields.push(FbOskField::RealName);
+                    fields.push(FbOskField::Username);
+                }
+                fields.push(FbOskField::Password);
+                fields.push(FbOskField::PasswordConfirm);
+            }
+            FirstBootStep::CreateNewAccount => {
+                fields.push(FbOskField::RealName);
+                fields.push(FbOskField::Username);
+                fields.push(FbOskField::Password);
+                fields.push(FbOskField::PasswordConfirm);
+            }
+        }
+        fields
+    }
+
+    fn sync_firstboot_osk_field(&mut self) {
+        let fields = self.active_firstboot_osk_fields();
+        if !fields.contains(&self.fb_osk_field)
+            && let Some(&first) = fields.first()
+        {
+            self.fb_osk_field = first;
+        }
+    }
+
+    fn apply_osk_text(&mut self, text: &str) {
+        match self.fb_osk_field {
+            FbOskField::WifiPassword => self.fb_wifi_password.push_str(text),
+            FbOskField::DeviceName => self.uxp_device_name.push_str(text),
+            FbOskField::InviteLink => self.uxp_invite.push_str(text),
+            FbOskField::RealName => {
+                self.fb_real_name.push_str(text);
+                if !self.fb_username_touched {
+                    let derived: String = self
+                        .fb_real_name
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .map(|c| c.to_ascii_lowercase())
+                        .take(24)
+                        .collect();
+                    if !derived.is_empty()
+                        && derived
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                    {
+                        self.fb_username = derived;
+                    }
+                }
+            }
+            FbOskField::Username => {
+                self.fb_username_touched = true;
+                self.fb_username.push_str(text);
+            }
+            FbOskField::Password => self.fb_password.push_str(text),
+            FbOskField::PasswordConfirm => self.fb_password_confirm.push_str(text),
+        }
+    }
+
+    fn apply_osk_backspace(&mut self) {
+        match self.fb_osk_field {
+            FbOskField::WifiPassword => {
+                self.fb_wifi_password.pop();
+            }
+            FbOskField::DeviceName => {
+                self.uxp_device_name.pop();
+            }
+            FbOskField::InviteLink => {
+                self.uxp_invite.pop();
+            }
+            FbOskField::RealName => {
+                self.fb_real_name.pop();
+            }
+            FbOskField::Username => {
+                self.fb_username_touched = true;
+                self.fb_username.pop();
+            }
+            FbOskField::Password => {
+                self.fb_password.pop();
+            }
+            FbOskField::PasswordConfirm => {
+                self.fb_password_confirm.pop();
+            }
+        }
+    }
+
+    fn view_firstboot_osk(&self) -> Element<'_, Message> {
+        let fields = self.active_firstboot_osk_fields();
+        let active_field = if fields.contains(&self.fb_osk_field) {
+            self.fb_osk_field
+        } else {
+            fields.first().copied().unwrap_or(FbOskField::RealName)
+        };
+
+        let mut field_row = row::with_capacity(fields.len() + 1)
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(text::caption("Typing into:"));
+        for f in fields {
+            let btn: Element<'_, Message> = if f == active_field {
+                button::suggested(f.label())
+                    .on_press(Message::FbOskSelectField(f))
+                    .into()
+            } else {
+                button::standard(f.label())
+                    .on_press(Message::FbOskSelectField(f))
+                    .into()
+            };
+            field_row = field_row.push(btn);
+        }
+
+        let (r1, r2, r3): (&[&str], &[&str], &[&str]) = match self.fb_osk_layer {
+            FbOskLayer::Lower => (
+                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+                &["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+                &["z", "x", "c", "v", "b", "n", "m"],
+            ),
+            FbOskLayer::Upper => (
+                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+                &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+                &["Z", "X", "C", "V", "B", "N", "M"],
+            ),
+            FbOskLayer::Symbols => (
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
+                &["-", "_", "=", "+", ".", "/", ":", "?"],
+            ),
+        };
+
+        let make_key = |label: &'static str, msg: Message, portion: u16, suggested: bool| {
+            let inner = container(text::body(label))
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+            let cls = if suggested {
+                theme::Button::Suggested
+            } else {
+                theme::Button::Standard
+            };
+            button::custom(inner)
+                .width(Length::FillPortion(portion))
+                .padding([8, 4])
+                .class(cls)
+                .on_press(msg)
+        };
+
+        let make_key_row = |keys: &[&'static str]| {
+            let mut r = row::with_capacity(keys.len()).spacing(4).width(Length::Fill);
+            for &k in keys {
+                r = r.push(make_key(k, Message::FbOskKey(k.to_string()), 1, false));
+            }
+            r
+        };
+
+        let shift_label = match self.fb_osk_layer {
+            FbOskLayer::Upper => "SHIFT",
+            _ => "Shift",
+        };
+        let shift_btn = make_key(
+            shift_label,
+            Message::FbOskToggleShift,
+            2,
+            self.fb_osk_layer == FbOskLayer::Upper,
+        );
+
+        let mut row3 = row::with_capacity(r3.len() + 2)
+            .spacing(4)
+            .width(Length::Fill)
+            .push(shift_btn);
+        for &k in r3 {
+            row3 = row3.push(make_key(k, Message::FbOskKey(k.to_string()), 1, false));
+        }
+        row3 = row3.push(make_key("Del", Message::FbOskBackspace, 2, false));
+
+        let sym_label = if self.fb_osk_layer == FbOskLayer::Symbols {
+            "ABC"
+        } else {
+            "123"
+        };
+        let row4 = row::with_capacity(5)
+            .spacing(4)
+            .width(Length::Fill)
+            .push(make_key(sym_label, Message::FbOskToggleSymbols, 2, false))
+            .push(make_key("-", Message::FbOskKey("-".into()), 1, false))
+            .push(make_key("Space", Message::FbOskKey(" ".into()), 5, false))
+            .push(make_key(".", Message::FbOskKey(".".into()), 1, false))
+            .push(make_key("Next", Message::FbOskNextField, 2, true));
+
+        let kb = column::with_capacity(5)
+            .spacing(6)
+            .width(Length::Fill)
+            .push(field_row)
+            .push(make_key_row(r1))
+            .push(make_key_row(r2))
+            .push(row3)
+            .push(row4);
+
+        container(kb)
+            .padding(10)
+            .width(Length::Fill)
+            .class(theme::Container::Card)
             .into()
     }
 
@@ -3754,41 +4083,6 @@ fn detect_physical_keyboard() -> bool {
         }
     }
     false
-}
-
-/// Show (`SIGUSR2`) or hide (`SIGUSR1`) the Wayland on-screen keyboard (`wvkbd-mobintl`).
-/// If showing and `wvkbd-mobintl` is not running yet, launches it with the Daedal dark palette.
-fn set_osk_visible(visible: bool) {
-    let sig = if visible { "USR2" } else { "USR1" };
-    if let Ok(pid) = std::env::var("MINOS_OSK_PID") {
-        let pid = pid.trim();
-        if !pid.is_empty()
-            && std::process::Command::new("kill")
-                .args([&format!("-{sig}"), pid])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        {
-            return;
-        }
-    }
-    let signaled = std::process::Command::new("pkill")
-        .args([&format!("-{sig}"), "wvkbd-mobintl"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !signaled && visible {
-        let _ = std::process::Command::new("wvkbd-mobintl")
-            .args([
-                "-H", "300", "-L", "260", "--bg", "0b0e14", "--fg", "151b26", "--fg-sp", "1e293b",
-                "--press", "38bdf8", "--press-sp", "5e71ec", "--text", "f8fafc", "--text-sp",
-                "9ba7b8",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
 }
 
 pub fn run(flags: LaunchFlags) -> cosmic::iced::Result {
