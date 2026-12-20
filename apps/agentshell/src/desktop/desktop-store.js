@@ -1,152 +1,148 @@
 /**
- * MinOS AgentShell — Usable Desktop Domain Store (`src/desktop/desktop-store.js`)
+ * MinOS AgentShell — Lean Desktop Orchestration Store (`src/desktop/desktop-store.js`)
  *
- * Pure, deterministic state & actions powering real daily desktop workflows:
- * 1. Unified App & File Launcher (`minos-launcher` continuum in Orizzonte)
- * 2. Virtual File System, `ArtCraft` Native/Stage Documents (`WordCraft`, `PdfCraft`,
- *    `PhotoCraft`, `VectorCraft`) with live Orizzonte AI co-editing, and USB Stick
- *    hotplug, atomic copy, and safe eject (`udisks2` semantics)
- * 3. Calendar & Today Agenda (`pim.*`) + Live Video Call Stage
- * 4. Unified Messages & Phone Calls (`comms.*` + `@phone` sync)
- * 5. Media / YouTube / WebApp Stage + Automatic Corner Picture-in-Picture (`PiP`)
+ * AgentShell does NOT reimplement file managers, document editors, browsers, or media players.
+ * Instead it:
+ * 1. Resolves unified Orizzonte queries (`minos-launcher` continuum) to real native Wayland
+ *    applications (`wordcraft`, `pdfcraft`, `photocraft`, `vectorcraft`, `cosmic-files`,
+ *    `chromium`, `mpv`), workspace paths/URLs, or agent tasks (`minosd`).
+ * 2. Tracks real removable USB volumes (`minosd.usb.*` / `udisks2`), delegating GUI browsing
+ *    to native `cosmic-files` and agent file operations to bash / atomic POSIX copy.
+ * 3. Separates 100% human Communications (`comms.*`: chats & phone calls) from Calendar &
+ *    quiet grouped System Alerts (`Avvisi` / `org.freedesktop.Notifications`) under the Clock.
  */
 
-export const APP_CATALOG = [
+export const NATIVE_APP_CATALOG = [
   {
     id: 'wordcraft',
     name: 'WordCraft',
     category: 'craft',
-    badge: 'App nativa · Craft',
-    summary: 'Documenti, scrittura assistita, tabelle e contratti',
-    keywords: ['word', 'wordcraft', 'documento', 'scrivi', 'testo', 'contratto', 'doc', 'editor'],
+    badge: 'App Wayland · MCP',
+    summary: 'Editor nativo per documenti, contratti e scrittura assistita',
+    keywords: ['word', 'wordcraft', 'documento', 'scrivi', 'testo', 'contratto', 'doc', 'proposta'],
     supportsMcp: true,
+    defaultSlot: 'split_detail',
     icon: 'doc',
   },
   {
     id: 'pdfcraft',
     name: 'PdfCraft',
     category: 'craft',
-    badge: 'App nativa · Craft',
-    summary: 'Lettura, firma, evidenziazione e compressione PDF',
+    badge: 'App Wayland · MCP',
+    summary: 'Visore ed editor PDF nativo per firma, annotazioni e stampa',
     keywords: ['pdf', 'pdfcraft', 'firma', 'allegato', 'fattura', 'budget'],
     supportsMcp: true,
+    defaultSlot: 'split_detail',
     icon: 'pdf',
   },
   {
     id: 'photocraft',
     name: 'PhotoCraft',
     category: 'craft',
-    badge: 'App nativa · Craft',
-    summary: 'Ritocco fotografico, luce, colore ed esportazione rapida',
+    badge: 'App Wayland · MCP',
+    summary: 'Applicazione nativa per sviluppo e ritocco fotografico',
     keywords: ['photo', 'photocraft', 'foto', 'immagine', 'ritocco', 'png', 'jpg'],
     supportsMcp: true,
+    defaultSlot: 'split_detail',
     icon: 'image',
   },
   {
     id: 'vectorcraft',
     name: 'VectorCraft',
     category: 'craft',
-    badge: 'App nativa · Craft',
-    summary: 'Illustrazioni vettoriali, loghi, schemi e slide SVG',
+    badge: 'App Wayland · MCP',
+    summary: 'Applicazione nativa per grafica vettoriale e diagrammi SVG',
     keywords: ['vector', 'vectorcraft', 'svg', 'schema', 'slide', 'diagramma', 'logo'],
     supportsMcp: true,
+    defaultSlot: 'split_detail',
     icon: 'vector',
   },
   {
-    id: 'files',
-    name: 'File e Raccolta',
+    id: 'cosmic-files',
+    name: 'File (COSMIC Files)',
     category: 'files',
-    badge: 'Sistema',
-    summary: 'File recenti, cartelle, dispositivi e chiavette USB',
-    keywords: ['file', 'files', 'cartelle', 'raccolta', 'chiavetta', 'usb', 'disco', 'documenti'],
+    badge: 'App Wayland',
+    summary: 'Esplora cartelle e chiavette USB nell’app File nativa',
+    keywords: ['file', 'files', 'cosmic-files', 'cartelle', 'chiavetta', 'usb', 'disco', 'archivio'],
     supportsMcp: false,
+    defaultSlot: 'split_detail',
     icon: 'folder',
   },
   {
-    id: 'youtube',
-    name: 'YouTube & Video',
-    category: 'media',
-    badge: 'Web & Media · PiP',
-    summary: 'Guarda video a 60fps e continua in Picture-in-Picture',
-    keywords: ['youtube', 'video', 'guarda', 'riproduci', 'player', 'musica', 'stream', 'mpv'],
-    supportsMcp: false,
-    icon: 'play',
-  },
-  {
-    id: 'browser',
+    id: 'chromium',
     name: 'Browser Web',
     category: 'browser',
-    badge: 'WebApp',
-    summary: 'Navigazione web completa isolata nella stanza attiva',
-    keywords: ['browser', 'web', 'sito', 'internet', 'http', 'https', 'cerca online'],
+    badge: 'App Wayland',
+    summary: 'Apre siti web e applicazioni online nel browser nativo',
+    keywords: ['browser', 'chromium', 'firefox', 'web', 'sito', 'internet', 'youtube'],
     supportsMcp: false,
+    defaultSlot: 'split_detail',
     icon: 'globe',
   },
   {
-    id: 'calendar',
-    name: 'Calendario',
-    category: 'pim',
-    badge: 'Agenda & Call',
-    summary: 'Eventi della settimana, promemoria e accesso rapido alle call',
-    keywords: ['calendario', 'agenda', 'oggi', 'riunione', 'appuntamento', 'evento', 'orario'],
-    supportsMcp: true,
-    icon: 'calendar',
-  },
-  {
-    id: 'comms',
-    name: 'Messaggi e Chiamate',
-    category: 'comms',
-    badge: 'Telefono & Chat',
-    summary: 'Chat recenti da WhatsApp, Telegram, Teams e chiamate dal telefono',
-    keywords: ['messaggi', 'chat', 'chiamate', 'telefono', 'whatsapp', 'telegram', 'teams', 'chiama'],
-    supportsMcp: true,
-    icon: 'chat',
+    id: 'mpv',
+    name: 'Player Video (mpv)',
+    category: 'media',
+    badge: 'Wayland · PiP',
+    summary: 'Riproduzione video nativa VA-API con supporto Picture-in-Picture',
+    keywords: ['mpv', 'video', 'player', 'film', 'stream', 'pip'],
+    supportsMcp: false,
+    defaultSlot: 'corner_pip',
+    icon: 'play',
   },
   {
     id: 'settings',
     name: 'Impostazioni',
     category: 'system',
     badge: 'MinOS',
-    summary: 'Personalizza aspetto, disposizione, dispositivi e applicazioni',
-    keywords: ['impostazioni', 'personalizza', 'aspetto', 'tema', 'stile', 'layout', 'preferenze'],
+    summary: 'Stile organico o squadrato, disposizione, dispositivi e app',
+    keywords: ['impostazioni', 'personalizza', 'aspetto', 'squadrato', 'ordinato', 'tema', 'stile'],
     supportsMcp: false,
+    defaultSlot: 'split_detail',
     icon: 'sliders',
   },
 ];
 
-export const MEDIA_CATALOG = [
+export const WORKSPACE_RECENT_TARGETS = [
   {
-    id: 'yt-calm-tech',
-    title: 'Designing Calm Technology & Spatial Interfaces',
-    channel: 'Design & Systems Studio',
-    durationSec: 864,
-    durationLabel: '14:24',
-    views: '148K visualizzazioni · 4K 60fps',
-    palette: ['#0ea5e9', '#2ef2b8', '#6366f1'],
-    youtubeId: null,
-    chapters: ['00:00 Introduzione', '03:40 Oltre le finestre', '08:15 Attenzione calma', '12:10 Conclusioni'],
+    id: 'ref-budget-pdf',
+    name: 'Budget_Q4_v3.pdf',
+    path: '~/Spazi/Laif/Email-Davide/Budget_Q4_v3.pdf',
+    appId: 'pdfcraft',
+    sizeBytes: 4_820_000,
+    deviceLabel: 'Questo computer',
   },
   {
-    id: 'yt-rust-wayland',
-    title: 'Building Zero-Copy Wayland Compositors in Rust',
-    channel: 'Systems Craft',
-    durationSec: 1330,
-    durationLabel: '22:10',
-    views: '64K visualizzazioni · HD 60fps',
-    palette: ['#f59e0b', '#ec4899', '#8b5cf6'],
-    youtubeId: null,
-    chapters: ['00:00 Architettura DRM/KMS', '06:20 Layer-shell & XDG', '14:50 Hardware VA-API'],
+    id: 'ref-proposta-md',
+    name: 'Proposta_SearchBridge_2027.md',
+    path: '~/Spazi/Laif/SearchBridge/Proposta_SearchBridge_2027.md',
+    appId: 'wordcraft',
+    sizeBytes: 184_000,
+    deviceLabel: 'Questo computer',
   },
   {
-    id: 'yt-lofi-focus',
-    title: 'Deep Focus Ambient Session — Dolomiti Alba Live',
-    channel: ' Orizzonte Sound',
-    durationSec: 3600,
-    durationLabel: '60:00',
-    views: '312K visualizzazioni · Audio Hi-Res',
-    palette: ['#10b981', '#06b6d4', '#3b82f6'],
-    youtubeId: null,
-    chapters: ['00:00 Alba', '20:00 Quota 2400m', '42:00 Vento calmo'],
+    id: 'ref-foto-png',
+    name: 'Sopralluogo_Studio.png',
+    path: '/uxp/dev/phone/DCIM/Sopralluogo_Studio.png',
+    appId: 'photocraft',
+    sizeBytes: 6_450_000,
+    deviceLabel: 'Telefono',
+  },
+  {
+    id: 'ref-schema-svg',
+    name: 'Architettura_Flusso.svg',
+    path: '~/Spazi/Lavoro/Architettura_Flusso.svg',
+    appId: 'vectorcraft',
+    sizeBytes: 92_000,
+    deviceLabel: 'Portatile studio',
+  },
+  {
+    id: 'ref-fattura-pdf',
+    name: 'Fattura_Wolico_042.pdf',
+    path: '~/Spazi/Laif/Wolico/Fattura_Wolico_042.pdf',
+    appId: 'pdfcraft',
+    sizeBytes: 2_120_000,
+    deviceLabel: 'Questo computer',
   },
 ];
 
@@ -158,177 +154,42 @@ export function formatBytes(bytes) {
   return `${n} B`;
 }
 
+/**
+ * Automatic attention-relevance sizing (replaces manual user-selected `Focus %`!).
+ *Urgent items awaiting user input > actively running tasks > foreground/bound-app tasks > idle/parked.
+ */
+export function computeActivityRelevance(activity, isFocused = false) {
+  if (!activity || activity.popped || activity.isEmpty) return 15;
+  if (activity.awaitingApproval || activity.statusLabel === 'Conferma richiesta') return 95;
+  const hasNativeApp = Object.keys(activity.nativeApps || {}).length > 0;
+  if (activity.status === 'active' && isFocused) return 85;
+  if (activity.status === 'active') return 72;
+  if (isFocused || hasNativeApp) return 60;
+  if (activity.status === 'background') return 46;
+  return 30;
+}
+
 export function createDesktopStore() {
   return {
+    appearanceMode: 'organic', // 'organic' | 'ordered' (zero-GPU blocky & ordered mode)
     fullStage: false,
     settingsTab: 'appearance', // 'appearance' | 'layout' | 'devices' | 'apps'
     settingsOpen: false,
     calendarDrawerOpen: false,
     commsPopoverOpen: false,
-    filesFilter: 'recent', // 'recent' | 'room' | 'phone' | 'usb' | 'folders'
-    filesSplitUsb: false,
     selectedCalendarDate: '2026-12-20',
 
     volumes: [
       {
-        id: 'usb-kingston',
-        label: 'Chiavetta Kingston',
+        id: 'usb-kingston-32gb',
+        label: 'Kingston 32GB',
         mountPoint: '/run/media/carlo/Kingston 32GB',
         device: '/dev/sdb1',
         fsType: 'exFAT',
         totalBytes: 32_000_000_000,
         freeBytes: 24_800_000_000,
         mounted: true,
-        busyProgress: 0,
-        lastCopiedFileName: null,
-      },
-    ],
-
-    files: [
-      {
-        id: 'file-budget-pdf',
-        name: 'Budget_Q4_v3.pdf',
-        kind: 'pdf',
-        appId: 'pdfcraft',
-        sizeBytes: 4_820_000,
-        modifiedLabel: 'Oggi · 14:18',
-        location: 'room',
-        roomId: 'laif',
-        folder: 'Documenti/LAIF',
-        deviceLabel: 'Questo computer',
-        volumeId: null,
-        summary: 'Preventivo infrastruttura Q4 allegato da Davide',
-        pdfData: {
-          pages: 4,
-          highlight: true,
-          compressed: false,
-          signed: false,
-          rows: [
-            { label: 'Compute nodi core', val: '€ 11.400', highlight: false },
-            { label: 'Storage replica & backup', val: '€ 6.900 (+14%)', highlight: true },
-            { label: 'Rete & traffico CDN', val: '€ 3.700', highlight: false },
-          ],
-          total: '€ 22.000',
-        },
-      },
-      {
-        id: 'file-contratto-doc',
-        name: 'Proposta_SearchBridge_2027.md',
-        kind: 'doc',
-        appId: 'wordcraft',
-        sizeBytes: 184_000,
-        modifiedLabel: 'Oggi · 11:40',
-        location: 'room',
-        roomId: 'laif',
-        folder: 'Documenti/LAIF',
-        deviceLabel: 'Questo computer',
-        volumeId: null,
-        summary: 'Documento condiviso con sintesi esecutiva e SLA',
-        docData: {
-          heading: 'Proposta Architetturale SearchBridge v3',
-          lead: 'Sintesi comparativa per la consegna di giovedì mattina a Davide.',
-          paragraphs: [
-            'L’adozione del motore ibrido riduce la latenza sulle query complesse del 34%, mantenendo invariato il budget mensile di calcolo.',
-            'Per la voce Storage abbiamo predisposto la compattazione automatica degli snapshot oltre i 30 giorni, riallineando i costi al piano Q4.',
-          ],
-          table: [
-            ['Voce', 'Attuale', 'Con SearchBridge v3'],
-            ['Latenza p95', '118 ms', '62 ms (−47%)'],
-            ['Costo Storage Q4', '€ 6.900', '€ 5.400'],
-          ],
-        },
-      },
-      {
-        id: 'file-foto-studio',
-        name: 'Mockup_Stanza_Studio.png',
-        kind: 'image',
-        appId: 'photocraft',
-        sizeBytes: 6_450_000,
-        modifiedLabel: 'Ieri · 19:05',
-        location: 'phone',
-        roomId: 'personale',
-        folder: 'Foto/Telefono',
-        deviceLabel: 'Telefono',
-        volumeId: null,
-        summary: 'Scatto sincronizzato dal telefono pronto per il ritocco',
-        photoData: {
-          exposure: 6,
-          contrast: 12,
-          warmth: 8,
-          saturation: 10,
-          preset: 'Naturale',
-        },
-      },
-      {
-        id: 'file-schema-svg',
-        name: 'Schema_Flusso_LAIF.svg',
-        kind: 'vector',
-        appId: 'vectorcraft',
-        sizeBytes: 92_000,
-        modifiedLabel: 'Ieri · 16:30',
-        location: 'room',
-        roomId: 'lavoro',
-        folder: 'Progetti/Architettura',
-        deviceLabel: 'Portatile studio',
-        volumeId: null,
-        summary: 'Diagramma vettoriale a 3 nodi per le slide di giovedì',
-        vectorData: {
-          accent: '#2ef2b8',
-          secondary: '#4f9cff',
-          strokeWidth: 2.5,
-          nodes: ['Ingresso Mail & Teams', 'Sintesi & Verifica', 'Consegna Cliente'],
-        },
-      },
-      {
-        id: 'file-fattura-wolico',
-        name: 'Fattura_Wolico_042.pdf',
-        kind: 'pdf',
-        appId: 'pdfcraft',
-        sizeBytes: 2_120_000,
-        modifiedLabel: '18 dic · 17:20',
-        location: 'room',
-        roomId: 'laif',
-        folder: 'Amministrazione',
-        deviceLabel: 'Questo computer',
-        volumeId: null,
-        summary: 'Fattura Q4 piattaforma e modulo integrazioni',
-        pdfData: {
-          pages: 2,
-          highlight: true,
-          compressed: false,
-          signed: false,
-          rows: [
-            { label: 'Canone piattaforma Q4', val: '€ 4.200', highlight: false },
-            { label: 'Modulo integrazioni extra', val: '€ 950', highlight: true },
-            { label: 'IVA 22%', val: '€ 1.133', highlight: false },
-          ],
-          total: '€ 6.283',
-        },
-      },
-      {
-        id: 'file-usb-presentazione',
-        name: 'Slide_Kickoff_Cliente.pdf',
-        kind: 'pdf',
-        appId: 'pdfcraft',
-        sizeBytes: 8_400_000,
-        modifiedLabel: '15 dic · 10:12',
-        location: 'usb',
-        roomId: 'laif',
-        folder: 'Kingston 32GB',
-        deviceLabel: 'Chiavetta Kingston',
-        volumeId: 'usb-kingston',
-        summary: 'Copia già presente sulla chiavetta USB',
-        pdfData: {
-          pages: 12,
-          highlight: false,
-          compressed: true,
-          signed: true,
-          rows: [
-            { label: 'Obiettivi Q1', val: 'Approvati', highlight: false },
-            { label: 'Milestone rilascio', val: '15 Gennaio', highlight: true },
-          ],
-          total: '12 slide',
-        },
+        fileNames: ['Slide_Kickoff_Cliente.pdf'],
       },
     ],
 
@@ -336,63 +197,73 @@ export function createDesktopStore() {
       {
         id: 'ev-standup',
         date: '2026-12-20',
-        time: '09:30',
-        endTime: '10:00',
+        time: '12:30',
+        endTime: '13:00',
         title: 'Allineamento Davide · Budget & SearchBridge',
-        location: 'Videochiamata · Stanza Meet',
+        location: 'Videochiamata Meet',
+        url: 'https://meet.jit.si/minos-davide-q4',
         color: '#2ef2b8',
         canJoinCall: true,
-        participants: ['Davide R.', 'Marta B.'],
       },
       {
         id: 'ev-review',
         date: '2026-12-20',
-        time: '14:30',
-        endTime: '15:15',
-        title: 'Revisione design & benchmark latenza',
-        location: 'Studio / Condivisione schermo',
+        time: '15:30',
+        endTime: '16:15',
+        title: 'Revisione benchmark latenza',
+        location: 'Condivisione schermo',
+        url: 'https://meet.jit.si/minos-searchbridge',
         color: '#4f9cff',
         canJoinCall: true,
-        participants: ['Team Ricerca'],
       },
       {
-        id: 'ev-dentist',
+        id: 'ev-dinner',
         date: '2026-12-20',
-        time: '18:00',
-        endTime: '19:00',
-        title: 'Cena di fine anno con amici',
-        location: 'Navigli · Milano',
+        time: '20:30',
+        endTime: '22:30',
+        title: 'Cena sui Navigli',
+        location: 'Milano',
+        url: null,
         color: '#fbbf24',
         canJoinCall: false,
-        participants: ['Marco', 'Elena', 'Sara'],
-      },
-      {
-        id: 'ev-tomorrow',
-        date: '2026-12-21',
-        time: '11:00',
-        endTime: '11:45',
-        title: 'Consegna finale deck Q4 al cliente',
-        location: 'Videochiamata',
-        color: '#a78bfa',
-        canJoinCall: true,
-        participants: ['Davide R.', 'Cliente'],
       },
     ],
 
+    // Quiet grouped non-human system alerts (`org.freedesktop.Notifications`), kept under Clock — NEVER mixed into Comms!
+    systemAlerts: [
+      {
+        id: 'sys-alert-1',
+        source: 'Sistema',
+        time: '11:20',
+        title: 'Aggiornamento MinOS scaricato',
+        body: 'Verrà applicato automaticamente al prossimo riavvio.',
+        read: false,
+      },
+      {
+        id: 'sys-alert-2',
+        source: 'Bluetooth',
+        time: '10:05',
+        title: 'Batteria tastiera wireless al 18%',
+        body: 'Autonomia stimata: ~3 giorni.',
+        read: false,
+      },
+    ],
+
+    // 100% Human-only communications (`comms.*` + `@phone`)
     commsThreads: [
       {
         id: 'chat-davide',
         contact: 'Davide R.',
         avatar: 'DR',
         channel: 'WhatsApp · Telefono',
+        appUrl: 'https://web.whatsapp.com',
         color: '#2ef2b8',
-        time: '09:04',
+        time: '11:42',
         unread: 2,
-        online: true,
         phone: '+39 348 512 9041',
         messages: [
-          { from: 'them', time: '09:02', text: 'Ciao Carlo! Hai avuto modo di dare un occhio alla riga storage del PDF?' },
-          { from: 'them', time: '09:04', text: 'Se riesci mettimi anche una copia sulla chiavetta prima che ci vediamo alle 9:30.' },
+          { from: 'them', time: '11:40', text: 'Ciao Carlo! Hai controllato la riga storage del PDF?' },
+          { from: 'them', time: '11:42', text: 'Se riesci mettimene una copia sulla chiavetta prima della call.' },
         ],
       },
       {
@@ -400,13 +271,13 @@ export function createDesktopStore() {
         contact: 'Marta B.',
         avatar: 'MB',
         channel: 'Teams',
+        appUrl: 'https://teams.microsoft.com',
         color: '#4f9cff',
-        time: 'Ieri',
+        time: '10:15',
         unread: 1,
-        online: true,
         phone: '+39 335 801 4420',
         messages: [
-          { from: 'them', time: '18:14', text: 'Ho caricato i 3 vocali della riunione fornitori, quando vuoi li sintetizziamo.' },
+          { from: 'them', time: '10:15', text: 'Ho caricato i 3 vocali della riunione fornitori.' },
         ],
       },
       {
@@ -414,55 +285,29 @@ export function createDesktopStore() {
         contact: 'Elena',
         avatar: 'EL',
         channel: 'Telegram · Telefono',
+        appUrl: 'https://web.telegram.org',
         color: '#f472b6',
         time: 'Ieri',
         unread: 0,
-        online: false,
         phone: '+39 340 229 1183',
         messages: [
           { from: 'me', time: '19:40', text: 'Prenotato per 4 alle 20:30 sui Navigli!' },
-          { from: 'them', time: '19:42', text: 'Perfetto, a domani sera ✨' },
+          { from: 'them', time: '19:42', text: 'Perfetto, a stasera!' },
         ],
       },
     ],
 
     callLogs: [
-      { id: 'call-1', contact: 'Davide R.', kind: 'missed', time: '08:52', via: 'Telefono', duration: 'Chiamata persa' },
-      { id: 'call-2', contact: 'Marta B.', kind: 'incoming', time: 'Ieri · 17:10', via: 'Teams Audio', duration: '11 min' },
-      { id: 'call-3', contact: 'Studio Commercialista', kind: 'outgoing', time: '18 dic', via: 'Telefono', duration: '4 min' },
+      { id: 'call-1', contact: 'Davide R.', kind: 'missed', time: '11:38', via: 'Telefono' },
+      { id: 'call-2', contact: 'Marta B.', kind: 'incoming', time: 'Ieri · 17:10', via: 'Teams Audio' },
     ],
-
-    activeCommsThreadId: 'chat-davide',
-    activeCall: null, // { title, participants, muted, cameraOn, startedAtMs }
-
-    media: {
-      activeVideoId: 'yt-calm-tech',
-      playing: false,
-      progressSec: 128,
-      customYoutubeUrl: null,
-      customTitle: null,
-      pipActive: false,
-      pipX: null,
-      pipY: null,
-    },
-
-    browser: {
-      url: 'https://it.wikipedia.org/wiki/Calm_technology',
-      title: 'Calm technology — Wikipedia',
-      history: [
-        { title: 'Calm technology — Wikipedia', url: 'https://it.wikipedia.org/wiki/Calm_technology' },
-        { title: 'Hacker News', url: 'https://news.ycombinator.com' },
-        { title: 'Previsioni Meteo Milano', url: 'https://meteo.it/milano' },
-      ],
-    },
-
-    activeFileId: 'file-contratto-doc',
   };
 }
 
 /**
- * Progressive-disclosure unified search (`minos-launcher` continuum):
- * Matches Apps, Files (including USB), Video/YouTube intents, Web URLs, and AI tasks.
+ * Unified `minos-launcher` continuum in Orizzonte:
+ * Resolves to real native Wayland apps (`wordcraft`, `cosmic-files`, `chromium`, `mpv`),
+ * real files/URLs, or an agent task (`bash` / `craft.*` MCP via `minosd`).
  */
 export function searchLauncherItems(rawQuery, desktopStore) {
   const q = String(rawQuery || '').trim();
@@ -470,14 +315,15 @@ export function searchLauncherItems(rawQuery, desktopStore) {
   const results = [];
 
   if (!q) {
-    // Calm default quick-picks when launcher opens empty
-    ['files', 'wordcraft', 'youtube', 'calendar', 'comms'].forEach((id) => {
-      const app = APP_CATALOG.find((a) => a.id === id);
+    ['cosmic-files', 'wordcraft', 'pdfcraft', 'chromium', 'settings'].forEach((id) => {
+      const app = NATIVE_APP_CATALOG.find((a) => a.id === id);
       if (app) {
         results.push({
-          type: 'app',
+          type: 'native-app',
           id: `app-${app.id}`,
           appId: app.id,
+          target: null,
+          stageSlot: app.defaultSlot,
           title: app.name,
           subtitle: app.summary,
           badge: app.badge,
@@ -489,56 +335,57 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     return results;
   }
 
-  // 1. Direct URL or domain check
+  // 1. Direct URL or YouTube link -> real native `chromium` (or `mpv` for direct video/YouTube PiP)
   if (/^(https?:\/\/\S+|([a-z0-9-]+\.)+(it|com|org|net|io|dev|ai|app|tv|be)(\/\S*)?)$/i.test(q)) {
     const normalizedUrl = /^https?:\/\//i.test(q) ? q : `https://${q}`;
     const isYt = /youtube\.com|youtu\.be/i.test(normalizedUrl);
     results.push({
-      type: isYt ? 'youtube-url' : 'url',
+      type: 'native-app',
       id: `url-${normalizedUrl}`,
-      url: normalizedUrl,
-      title: isYt ? `Riproduci da YouTube: ${q}` : `Apri sito web: ${normalizedUrl}`,
-      subtitle: isYt ? 'Apre il player video con supporto Picture-in-Picture' : 'Apre nel Browser Web integrato',
-      badge: isYt ? 'YouTube · PiP' : 'Web',
-      enterHint: isYt ? '↵ Guarda video' : '↵ Apri pagina',
+      appId: 'chromium',
+      target: normalizedUrl,
+      stageSlot: 'split_detail',
+      title: isYt ? `Apri YouTube nel Browser: ${q}` : `Apri nel Browser: ${normalizedUrl}`,
+      subtitle: 'Finestra Wayland nativa accelerata (VA-API / PiP)',
+      badge: 'Browser Wayland',
+      enterHint: '↵ Apri nel Browser',
       icon: isYt ? 'play' : 'globe',
     });
   }
 
-  // 2. Natural YouTube / Video watch intent
-  if (/(youtube|guarda\s+video|metti\s+un\s+video|riproduci\s+video)/i.test(lower)) {
-    const matchedMedia =
-      MEDIA_CATALOG.find((m) => lower.split(/\s+/).some((w) => w.length > 3 && m.title.toLowerCase().includes(w))) ||
-      MEDIA_CATALOG[0];
+  // 2. Natural YouTube / Video watch request -> launches real `chromium` at YouTube search (or `mpv`)
+  if (/(youtube|guarda\s+video|cerca\s+su\s+youtube)/i.test(lower)) {
+    const searchQ = q.replace(/su\s+youtube|youtube|guarda\s+video|cerca/gi, '').trim();
+    const ytUrl = searchQ
+      ? `https://www.youtube.com/results?search_query=${encodeURIComponent(searchQ)}`
+      : 'https://www.youtube.com';
     results.push({
-      type: 'media',
-      id: `media-${matchedMedia.id}`,
-      videoId: matchedMedia.id,
-      queryTitle: q,
-      title: `Guarda: ${matchedMedia.title}`,
-      subtitle: `${matchedMedia.channel} · ${matchedMedia.durationLabel} · Picture-in-Picture attivo`,
-      badge: 'YouTube & Video',
-      enterHint: '↵ Riproduci ora',
+      type: 'native-app',
+      id: `yt-${ytUrl}`,
+      appId: 'chromium',
+      target: ytUrl,
+      stageSlot: 'split_detail',
+      title: searchQ ? `YouTube: “${searchQ}”` : 'Apri YouTube',
+      subtitle: 'Apre la finestra Wayland nativa del Browser con supporto PiP del compositore',
+      badge: 'App Wayland',
+      enterHint: '↵ Apri YouTube',
       icon: 'play',
     });
   }
 
-  // 3. Installed / Built-in Apps
-  for (const app of APP_CATALOG) {
-    const score =
-      app.name.toLowerCase().startsWith(lower)
-        ? 3
-        : app.name.toLowerCase().includes(lower)
-          ? 2
-          : app.keywords.some((k) => k.includes(lower) || (lower.length >= 3 && lower.includes(k)))
-            ? 1
-            : 0;
-    if (score > 0) {
+  // 3. Native desktop apps (`WordCraft`, `PdfCraft`, `PhotoCraft`, `VectorCraft`, `COSMIC Files`, `Chromium`, `mpv`)
+  for (const app of NATIVE_APP_CATALOG) {
+    const matches =
+      app.name.toLowerCase().includes(lower) ||
+      app.id.toLowerCase().includes(lower) ||
+      app.keywords.some((k) => k.includes(lower) || (lower.length >= 3 && lower.includes(k)));
+    if (matches) {
       results.push({
-        type: 'app',
-        score,
+        type: app.id === 'settings' ? 'settings' : 'native-app',
         id: `app-${app.id}`,
         appId: app.id,
+        target: null,
+        stageSlot: app.defaultSlot,
         title: app.name,
         subtitle: app.summary,
         badge: app.badge,
@@ -548,207 +395,125 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     }
   }
 
-  // 4. Files across computer, phone, and mounted USB sticks
-  const mountedUsbIds = new Set(
-    (desktopStore?.volumes || []).filter((v) => v.mounted).map((v) => v.id)
-  );
-  for (const file of desktopStore?.files || []) {
-    if (file.volumeId && !mountedUsbIds.has(file.volumeId)) continue;
-    if (
-      file.name.toLowerCase().includes(lower) ||
-      file.summary.toLowerCase().includes(lower) ||
-      file.folder.toLowerCase().includes(lower)
-    ) {
-      const appName = APP_CATALOG.find((a) => a.id === file.appId)?.name || 'Editor';
+  // 4. Workspace & Device files -> opens directly in its real native ArtCraft app (`WordCraft`, `PdfCraft`, etc.)
+  for (const f of WORKSPACE_RECENT_TARGETS) {
+    if (f.name.toLowerCase().includes(lower) || f.path.toLowerCase().includes(lower)) {
+      const app = NATIVE_APP_CATALOG.find((a) => a.id === f.appId);
       results.push({
-        type: 'file',
-        id: `file-${file.id}`,
-        fileId: file.id,
-        appId: file.appId,
-        title: file.name,
-        subtitle: `${file.deviceLabel} · ${formatBytes(file.sizeBytes)} · ${file.modifiedLabel}`,
-        badge: appName,
-        enterHint: `↵ Modifica in ${appName}`,
-        icon: file.kind === 'image' ? 'image' : file.kind === 'vector' ? 'vector' : file.kind === 'pdf' ? 'pdf' : 'doc',
+        type: 'native-app',
+        id: `file-${f.id}`,
+        appId: f.appId,
+        target: f.path,
+        stageSlot: 'split_detail',
+        title: f.name,
+        subtitle: `${f.deviceLabel} · ${formatBytes(f.sizeBytes)} · ${f.path}`,
+        badge: app?.name || f.appId,
+        enterHint: `↵ Apri in ${app?.name || f.appId}`,
+        icon: app?.icon || 'doc',
       });
     }
   }
 
-  // 5. Always append the AI / Assistant continuum action so Enter on a natural sentence is explicit
+  // 5. Mounted USB volume -> opens real `cosmic-files` at `/run/media/...`
+  const usb = (desktopStore?.volumes || []).find((v) => v.mounted);
+  if (usb && /(usb|chiavetta|kingston)/i.test(lower)) {
+    results.push({
+      type: 'native-app',
+      id: `usb-${usb.id}`,
+      appId: 'cosmic-files',
+      target: usb.mountPoint,
+      stageSlot: 'split_detail',
+      title: `${usb.label} (${formatBytes(usb.freeBytes)} liberi)`,
+      subtitle: `Apre ${usb.mountPoint} in COSMIC Files`,
+      badge: 'COSMIC Files',
+      enterHint: '↵ Apri cartella USB',
+      icon: 'folder',
+    });
+  }
+
+  // 6. Always append the AI / bash / MCP task continuum option
   results.push({
     type: 'ai',
     id: 'ai-intent',
     prompt: q,
     title: `Chiedi a MinOS: “${q}”`,
-    subtitle: 'Esegue l’azione nella stanza attiva o genera una vista su misura',
-    badge: 'Assistente',
-    enterHint: '↵ Invia a MinOS',
+    subtitle: 'L’agente opera via bash / MCP nell’attività corrente',
+    badge: 'Agente',
+    enterHint: '↵ Esegui con MinOS',
     icon: 'sparkles',
   });
 
   return results.slice(0, 7);
 }
 
-/**
- * Copy a file onto a mounted removable USB volume (idempotent / safe atomic copy model).
- */
-export function copyFileToVolume(desktopStore, fileId, volumeId = 'usb-kingston') {
-  const vol = desktopStore.volumes.find((v) => v.id === volumeId && v.mounted);
-  if (!vol) {
-    return { ok: false, error: 'Nessuna chiavetta USB collegata' };
-  }
-  const src = desktopStore.files.find((f) => f.id === fileId);
-  if (!src) {
-    return { ok: false, error: 'File non trovato' };
-  }
-  if (src.volumeId === vol.id) {
-    return { ok: true, alreadyOnUsb: true, file: src, volume: vol };
-  }
-  if (vol.freeBytes < src.sizeBytes) {
-    return { ok: false, error: 'Spazio insufficiente sulla chiavetta USB' };
-  }
+export function stageCopyToUsbVolume(desktopStore, fileNameOrPath, sizeBytes = 2_400_000, volumeId = null) {
+  const vol = volumeId
+    ? desktopStore.volumes.find((v) => v.id === volumeId && v.mounted)
+    : desktopStore.volumes.find((v) => v.mounted);
+  if (!vol) return { ok: false, error: 'Nessuna chiavetta USB collegata' };
 
-  const existingCopy = desktopStore.files.find(
-    (f) => f.volumeId === vol.id && f.name.toLowerCase() === src.name.toLowerCase()
-  );
-  if (existingCopy) {
-    existingCopy.modifiedLabel = 'Adesso · Aggiornato';
-    existingCopy.sizeBytes = src.sizeBytes;
-    vol.lastCopiedFileName = existingCopy.name;
-    return { ok: true, updated: true, file: existingCopy, volume: vol };
+  const baseName = String(fileNameOrPath || '').split('/').pop() || 'Documento.pdf';
+  const existed = vol.fileNames.includes(baseName);
+  if (!existed) {
+    vol.fileNames.push(baseName);
+    vol.freeBytes = Math.max(0, vol.freeBytes - sizeBytes);
   }
-
-  const usbCopy = {
-    ...structuredClone(src),
-    id: `usb-copy-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    location: 'usb',
-    folder: vol.label,
-    deviceLabel: vol.label,
-    volumeId: vol.id,
-    modifiedLabel: 'Adesso · Copiato',
-  };
-  desktopStore.files.unshift(usbCopy);
-  vol.freeBytes = Math.max(0, vol.freeBytes - src.sizeBytes);
-  vol.lastCopiedFileName = usbCopy.name;
   return {
     ok: true,
-    file: usbCopy,
+    fileName: baseName,
     volume: vol,
+    existed,
     undo: () => {
-      const idx = desktopStore.files.findIndex((f) => f.id === usbCopy.id);
-      if (idx >= 0) {
-        desktopStore.files.splice(idx, 1);
-        vol.freeBytes += src.sizeBytes;
+      if (!existed) {
+        vol.fileNames = vol.fileNames.filter((n) => n !== baseName);
+        vol.freeBytes += sizeBytes;
       }
     },
   };
 }
 
-export function ejectVolume(desktopStore, volumeId = 'usb-kingston') {
-  const vol = desktopStore.volumes.find((v) => v.id === volumeId);
-  if (!vol || !vol.mounted) return { ok: false, error: 'Unità già rimossa' };
+export function ejectUsbVolumeLocal(desktopStore, volumeId = null) {
+  const vol = volumeId
+    ? desktopStore.volumes.find((v) => v.id === volumeId)
+    : desktopStore.volumes.find((v) => v.mounted);
+  if (!vol || !vol.mounted) return { ok: false, error: 'Unità già espulsa' };
   vol.mounted = false;
-  if (desktopStore.filesFilter === 'usb') {
-    desktopStore.filesFilter = 'recent';
-  }
-  desktopStore.filesSplitUsb = false;
   return { ok: true, volume: vol };
 }
 
-export function mountVolume(desktopStore, volumeId = 'usb-kingston') {
-  const vol = desktopStore.volumes.find((v) => v.id === volumeId);
+export function mountUsbVolumeLocal(desktopStore, volumeId = null) {
+  const vol = volumeId
+    ? desktopStore.volumes.find((v) => v.id === volumeId)
+    : desktopStore.volumes[0];
   if (!vol) return { ok: false };
   vol.mounted = true;
   return { ok: true, volume: vol };
 }
 
-/**
- * Co-edit an open ArtCraft document (`WordCraft`, `PdfCraft`, `PhotoCraft`, `VectorCraft`)
- * directly from a natural-language request in Orizzonte.
- */
-export function applyCraftAiEdit(desktopStore, fileId, rawPrompt) {
-  const file = desktopStore.files.find((f) => f.id === fileId);
-  if (!file) return null;
-  const p = String(rawPrompt || '').trim();
-  const lower = p.toLowerCase();
-
-  if (file.appId === 'wordcraft' && file.docData) {
-    if (/(tabella|riga|voce|costo)/i.test(lower)) {
-      file.docData.table.push(['Backup georeplicato', 'Incluso', 'Incluso (RPO 15m)']);
-      file.modifiedLabel = 'Adesso · Modificato con WordCraft';
-      return 'Aggiunta riga alla tabella in WordCraft';
-    }
-    if (/(titolo|intestazione|incisiv|formale)/i.test(lower)) {
-      file.docData.heading = 'Piano Esecutivo SearchBridge v3 — Consegna Q4';
-      file.modifiedLabel = 'Adesso · Titolo aggiornato';
-      return 'Titolo aggiornato in WordCraft';
-    }
-    file.docData.paragraphs.push(p);
-    file.modifiedLabel = 'Adesso · Paragrafo aggiunto';
-    return 'Paragrafo inserito nel documento WordCraft';
-  }
-
-  if (file.appId === 'pdfcraft' && file.pdfData) {
-    if (/(firma|approva)/i.test(lower)) {
-      file.pdfData.signed = true;
-      file.modifiedLabel = 'Adesso · Firmato';
-      return `Firma applicata a ${file.name}`;
-    }
-    if (/(comprim|legger|riduci)/i.test(lower)) {
-      file.pdfData.compressed = true;
-      file.modifiedLabel = 'Adesso · Compresso';
-      return `${file.name} compresso (−74%)`;
-    }
-    file.pdfData.highlight = true;
-    return `Evidenziazione aggiornata su ${file.name}`;
-  }
-
-  if (file.appId === 'photocraft' && file.photoData) {
-    if (/(caldo|warm|tramonto)/i.test(lower)) {
-      file.photoData.warmth = 28;
-      file.photoData.preset = 'Caldo editoriale';
-    } else if (/(contrasto|nitid|vivido)/i.test(lower)) {
-      file.photoData.contrast = 26;
-      file.photoData.saturation = 20;
-      file.photoData.preset = 'Nitido';
-    } else if (/(bianco e nero|mono)/i.test(lower)) {
-      file.photoData.saturation = -100;
-      file.photoData.contrast = 22;
-      file.photoData.preset = 'Monocromo';
-    } else {
-      file.photoData.exposure = Math.min(35, file.photoData.exposure + 10);
-      file.photoData.preset = 'Luminoso';
-    }
-    file.modifiedLabel = 'Adesso · Ritoccato in PhotoCraft';
-    return `Filtro "${file.photoData.preset}" applicato in PhotoCraft`;
-  }
-
-  if (file.appId === 'vectorcraft' && file.vectorData) {
-    file.vectorData.nodes.push(p.length > 28 ? `${p.slice(0, 26)}…` : p);
-    file.modifiedLabel = 'Adesso · Nodo aggiunto';
-    return 'Nuovo nodo aggiunto allo schema VectorCraft';
-  }
-
-  return null;
-}
-
-export function addCalendarEvent(desktopStore, { title, time = '16:00', endTime = '16:30', date = null, canJoinCall = false }) {
+export function addCalendarEvent(desktopStore, { title, time = '16:00', endTime = '16:30', date = null, url = null }) {
   const cleanTitle = String(title || '').trim();
   if (!cleanTitle) return null;
+  const canJoinCall = Boolean(url) || /call|meet|riunione|video/i.test(cleanTitle);
   const ev = {
     id: `ev-${Date.now()}`,
     date: date || desktopStore.selectedCalendarDate || '2026-12-20',
     time,
     endTime,
     title: cleanTitle,
-    location: canJoinCall ? 'Videochiamata' : 'Promemoria personale',
+    location: canJoinCall ? 'Videochiamata' : 'Promemoria',
+    url: url || (canJoinCall ? 'https://meet.jit.si/minos-call' : null),
     color: '#2ef2b8',
     canJoinCall,
-    participants: ['Tu'],
   };
   desktopStore.calendarEvents.push(ev);
   desktopStore.calendarEvents.sort((a, b) => a.time.localeCompare(b.time));
   return ev;
+}
+
+export function markAllSystemAlertsRead(desktopStore) {
+  (desktopStore.systemAlerts || []).forEach((a) => {
+    a.read = true;
+  });
 }
 
 export function sendCommsReply(desktopStore, threadId, text) {
@@ -765,8 +530,12 @@ export function sendCommsReply(desktopStore, threadId, text) {
   return msg;
 }
 
-export function totalUnreadComms(desktopStore) {
+export function totalUnreadHumanComms(desktopStore) {
   const chatUnread = (desktopStore.commsThreads || []).reduce((acc, t) => acc + (t.unread || 0), 0);
   const missedCalls = (desktopStore.callLogs || []).filter((c) => c.kind === 'missed').length;
   return chatUnread + missedCalls;
+}
+
+export function totalUnreadSystemAlerts(desktopStore) {
+  return (desktopStore.systemAlerts || []).filter((a) => !a.read).length;
 }

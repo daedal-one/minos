@@ -3,50 +3,75 @@ import assert from 'node:assert/strict';
 
 import {
   addCalendarEvent,
-  applyCraftAiEdit,
-  copyFileToVolume,
+  computeActivityRelevance,
   createDesktopStore,
-  ejectVolume,
+  ejectUsbVolumeLocal,
   formatBytes,
-  mountVolume,
+  markAllSystemAlertsRead,
+  mountUsbVolumeLocal,
+  NATIVE_APP_CATALOG,
   searchLauncherItems,
   sendCommsReply,
-  totalUnreadComms,
+  stageCopyToUsbVolume,
+  totalUnreadHumanComms,
+  totalUnreadSystemAlerts,
 } from '../src/desktop/desktop-store.js';
-import { extractYoutubeEmbedId } from '../src/desktop/desktop-surfaces.js';
 
-test('Orizzonte unified launcher matches Craft apps, files, YouTube/URLs, and preserves AI continuum', () => {
+test('Orizzonte unified launcher resolves real Wayland apps, files, URLs, YouTube, and AI continuum without web clones', () => {
   const store = createDesktopStore();
 
   const defaults = searchLauncherItems('', store);
   assert.equal(defaults.length, 5);
-  assert.equal(defaults[0].type, 'app');
+  assert.equal(defaults[0].type, 'native-app');
+  assert.equal(defaults[0].appId, 'cosmic-files');
+  assert.ok(NATIVE_APP_CATALOG.some((a) => a.id === 'wordcraft' && a.supportsMcp));
 
   const craftMatches = searchLauncherItems('wordcraft', store);
-  assert.equal(craftMatches[0].type, 'app');
+  assert.equal(craftMatches[0].type, 'native-app');
   assert.equal(craftMatches[0].appId, 'wordcraft');
   assert.equal(craftMatches[craftMatches.length - 1].type, 'ai');
 
   const fileMatches = searchLauncherItems('Budget_Q4', store);
-  assert.ok(fileMatches.some((m) => m.type === 'file' && m.fileId === 'file-budget-pdf'));
+  assert.ok(
+    fileMatches.some(
+      (m) => m.type === 'native-app' && m.appId === 'pdfcraft' && m.target?.includes('Budget_Q4_v3.pdf')
+    )
+  );
 
   const ytUrlMatches = searchLauncherItems('https://youtu.be/dQw4w9WgXcQ', store);
-  assert.equal(ytUrlMatches[0].type, 'youtube-url');
-  assert.equal(extractYoutubeEmbedId('https://youtu.be/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
-  assert.equal(extractYoutubeEmbedId('https://www.youtube.com/watch?v=abc123XYZ_-'), 'abc123XYZ_-');
+  assert.equal(ytUrlMatches[0].type, 'native-app');
+  assert.equal(ytUrlMatches[0].appId, 'chromium');
+  assert.equal(ytUrlMatches[0].target, 'https://youtu.be/dQw4w9WgXcQ');
 
   const webUrlMatches = searchLauncherItems('news.ycombinator.com', store);
-  assert.equal(webUrlMatches[0].type, 'url');
-  assert.equal(webUrlMatches[0].url, 'https://news.ycombinator.com');
+  assert.equal(webUrlMatches[0].type, 'native-app');
+  assert.equal(webUrlMatches[0].appId, 'chromium');
+  assert.equal(webUrlMatches[0].target, 'https://news.ycombinator.com');
+});
+
+test('Automatic attention-relevance sizing prioritizes approvals, active work, and bound native apps without manual Focus %', () => {
+  const idleParked = computeActivityRelevance({ status: 'parked', nativeApps: {} }, false);
+  const bgRunning = computeActivityRelevance({ status: 'background', nativeApps: {} }, false);
+  const withNativeApp = computeActivityRelevance(
+    { status: 'paused', nativeApps: { 'native-1': { app_id: 'wordcraft' } } },
+    false
+  );
+  const activeFocused = computeActivityRelevance({ status: 'active', nativeApps: {} }, true);
+  const awaitingApproval = computeActivityRelevance({ status: 'active', awaitingApproval: true }, false);
+
+  assert.ok(awaitingApproval > activeFocused);
+  assert.ok(activeFocused > withNativeApp);
+  assert.ok(withNativeApp > bgRunning);
+  assert.ok(bgRunning > idleParked);
 });
 
 test('USB stick copy, Undo, safe eject, and remount update volume space and launcher visibility', () => {
   const store = createDesktopStore();
   const initialFree = store.volumes[0].freeBytes;
 
-  const res = copyFileToVolume(store, 'file-budget-pdf', 'usb-kingston');
+  const res = stageCopyToUsbVolume(store, '~/Spazi/Laif/Budget_Q4_v3.pdf', 4_820_000);
   assert.equal(res.ok, true);
-  assert.equal(res.file.volumeId, 'usb-kingston');
+  assert.equal(res.fileName, 'Budget_Q4_v3.pdf');
   assert.ok(store.volumes[0].freeBytes < initialFree);
   assert.equal(formatBytes(32_000_000_000), '32,0 GB');
 
@@ -54,54 +79,40 @@ test('USB stick copy, Undo, safe eject, and remount update volume space and laun
   res.undo();
   assert.equal(store.volumes[0].freeBytes, initialFree);
 
-  // Safe eject hides USB files from launcher search until remounted
-  assert.ok(searchLauncherItems('Slide_Kickoff', store).some((m) => m.type === 'file'));
-  const ej = ejectVolume(store, 'usb-kingston');
+  // Safe eject hides USB mount shortcut from launcher search until remounted
+  assert.ok(searchLauncherItems('chiavetta usb', store).some((m) => m.appId === 'cosmic-files' && m.target));
+  const ej = ejectUsbVolumeLocal(store, 'usb-kingston-32gb');
   assert.equal(ej.ok, true);
-  assert.ok(!searchLauncherItems('Slide_Kickoff', store).some((m) => m.type === 'file'));
+  assert.ok(!searchLauncherItems('chiavetta usb', store).some((m) => Boolean(m.target)));
 
-  mountVolume(store, 'usb-kingston');
-  assert.ok(searchLauncherItems('Slide_Kickoff', store).some((m) => m.type === 'file'));
+  mountUsbVolumeLocal(store, 'usb-kingston-32gb');
+  assert.ok(searchLauncherItems('chiavetta usb', store).some((m) => m.appId === 'cosmic-files' && m.target));
 });
 
-test('ArtCraft live AI co-editing updates WordCraft, PdfCraft, PhotoCraft, and VectorCraft documents', () => {
+test('Human Comms stay strictly separated from Clock System Alerts (Avvisi)', () => {
   const store = createDesktopStore();
+  assert.equal(store.appearanceMode, 'organic');
 
-  const docRowsBefore = store.files.find((f) => f.id === 'file-contratto-doc').docData.table.length;
-  const wcMsg = applyCraftAiEdit(store, 'file-contratto-doc', 'Aggiungi una riga alla tabella costi');
-  assert.ok(wcMsg.includes('WordCraft'));
-  assert.equal(
-    store.files.find((f) => f.id === 'file-contratto-doc').docData.table.length,
-    docRowsBefore + 1
-  );
+  const unreadHumanBefore = totalUnreadHumanComms(store);
+  const unreadAlertsBefore = totalUnreadSystemAlerts(store);
+  assert.ok(unreadHumanBefore >= 3);
+  assert.equal(unreadAlertsBefore, 2);
 
-  const pdfMsg = applyCraftAiEdit(store, 'file-budget-pdf', 'Firma questo PDF');
-  assert.ok(pdfMsg.includes('Firma'));
-  assert.equal(store.files.find((f) => f.id === 'file-budget-pdf').pdfData.signed, true);
-
-  const photoMsg = applyCraftAiEdit(store, 'file-foto-studio', 'Rendi i toni più caldo tramonto');
-  assert.ok(photoMsg.includes('PhotoCraft'));
-  assert.equal(store.files.find((f) => f.id === 'file-foto-studio').photoData.preset, 'Caldo editoriale');
-
-  const vecMsg = applyCraftAiEdit(store, 'file-schema-svg', 'Archiviazione su USB');
-  assert.ok(vecMsg.includes('VectorCraft'));
-  assert.equal(store.files.find((f) => f.id === 'file-schema-svg').vectorData.nodes.length, 4);
-});
-
-test('Calendar event creation and unified Comms replies update unread badge state', () => {
-  const store = createDesktopStore();
-  const unreadBefore = totalUnreadComms(store);
-  assert.ok(unreadBefore >= 3);
-
-  const reply = sendCommsReply(store, 'chat-davide', 'Ciao Davide, PDF firmato e copiato sulla chiavetta!');
+  // Replying to human chat decreases human Comms unread count without touching System Alerts
+  const reply = sendCommsReply(store, 'chat-davide', 'Ciao Davide, PDF copiato sulla chiavetta!');
   assert.ok(reply);
-  assert.equal(totalUnreadComms(store), unreadBefore - 2);
+  assert.equal(totalUnreadHumanComms(store), unreadHumanBefore - 2);
+  assert.equal(totalUnreadSystemAlerts(store), 2);
+
+  // Clearing System Alerts in Clock drawer leaves human Comms untouched
+  markAllSystemAlertsRead(store);
+  assert.equal(totalUnreadSystemAlerts(store), 0);
+  assert.equal(totalUnreadHumanComms(store), unreadHumanBefore - 2);
 
   const added = addCalendarEvent(store, {
     title: 'Demo AgentShell Desktop',
     time: '17:00',
     endTime: '17:30',
-    canJoinCall: true,
   });
   assert.equal(added.title, 'Demo AgentShell Desktop');
   assert.ok(store.calendarEvents.some((e) => e.id === added.id));

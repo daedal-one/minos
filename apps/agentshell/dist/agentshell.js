@@ -8899,141 +8899,136 @@ ${cmdOut}minos$ `;
   };
 
   // minos/apps/agentshell/src/desktop/desktop-store.js
-  var APP_CATALOG = [
+  var NATIVE_APP_CATALOG = [
     {
       id: "wordcraft",
       name: "WordCraft",
       category: "craft",
-      badge: "App nativa \xB7 Craft",
-      summary: "Documenti, scrittura assistita, tabelle e contratti",
-      keywords: ["word", "wordcraft", "documento", "scrivi", "testo", "contratto", "doc", "editor"],
+      badge: "App Wayland \xB7 MCP",
+      summary: "Editor nativo per documenti, contratti e scrittura assistita",
+      keywords: ["word", "wordcraft", "documento", "scrivi", "testo", "contratto", "doc", "proposta"],
       supportsMcp: true,
+      defaultSlot: "split_detail",
       icon: "doc"
     },
     {
       id: "pdfcraft",
       name: "PdfCraft",
       category: "craft",
-      badge: "App nativa \xB7 Craft",
-      summary: "Lettura, firma, evidenziazione e compressione PDF",
+      badge: "App Wayland \xB7 MCP",
+      summary: "Visore ed editor PDF nativo per firma, annotazioni e stampa",
       keywords: ["pdf", "pdfcraft", "firma", "allegato", "fattura", "budget"],
       supportsMcp: true,
+      defaultSlot: "split_detail",
       icon: "pdf"
     },
     {
       id: "photocraft",
       name: "PhotoCraft",
       category: "craft",
-      badge: "App nativa \xB7 Craft",
-      summary: "Ritocco fotografico, luce, colore ed esportazione rapida",
+      badge: "App Wayland \xB7 MCP",
+      summary: "Applicazione nativa per sviluppo e ritocco fotografico",
       keywords: ["photo", "photocraft", "foto", "immagine", "ritocco", "png", "jpg"],
       supportsMcp: true,
+      defaultSlot: "split_detail",
       icon: "image"
     },
     {
       id: "vectorcraft",
       name: "VectorCraft",
       category: "craft",
-      badge: "App nativa \xB7 Craft",
-      summary: "Illustrazioni vettoriali, loghi, schemi e slide SVG",
+      badge: "App Wayland \xB7 MCP",
+      summary: "Applicazione nativa per grafica vettoriale e diagrammi SVG",
       keywords: ["vector", "vectorcraft", "svg", "schema", "slide", "diagramma", "logo"],
       supportsMcp: true,
+      defaultSlot: "split_detail",
       icon: "vector"
     },
     {
-      id: "files",
-      name: "File e Raccolta",
+      id: "cosmic-files",
+      name: "File (COSMIC Files)",
       category: "files",
-      badge: "Sistema",
-      summary: "File recenti, cartelle, dispositivi e chiavette USB",
-      keywords: ["file", "files", "cartelle", "raccolta", "chiavetta", "usb", "disco", "documenti"],
+      badge: "App Wayland",
+      summary: "Esplora cartelle e chiavette USB nell\u2019app File nativa",
+      keywords: ["file", "files", "cosmic-files", "cartelle", "chiavetta", "usb", "disco", "archivio"],
       supportsMcp: false,
+      defaultSlot: "split_detail",
       icon: "folder"
     },
     {
-      id: "youtube",
-      name: "YouTube & Video",
-      category: "media",
-      badge: "Web & Media \xB7 PiP",
-      summary: "Guarda video a 60fps e continua in Picture-in-Picture",
-      keywords: ["youtube", "video", "guarda", "riproduci", "player", "musica", "stream", "mpv"],
-      supportsMcp: false,
-      icon: "play"
-    },
-    {
-      id: "browser",
+      id: "chromium",
       name: "Browser Web",
       category: "browser",
-      badge: "WebApp",
-      summary: "Navigazione web completa isolata nella stanza attiva",
-      keywords: ["browser", "web", "sito", "internet", "http", "https", "cerca online"],
+      badge: "App Wayland",
+      summary: "Apre siti web e applicazioni online nel browser nativo",
+      keywords: ["browser", "chromium", "firefox", "web", "sito", "internet", "youtube"],
       supportsMcp: false,
+      defaultSlot: "split_detail",
       icon: "globe"
     },
     {
-      id: "calendar",
-      name: "Calendario",
-      category: "pim",
-      badge: "Agenda & Call",
-      summary: "Eventi della settimana, promemoria e accesso rapido alle call",
-      keywords: ["calendario", "agenda", "oggi", "riunione", "appuntamento", "evento", "orario"],
-      supportsMcp: true,
-      icon: "calendar"
-    },
-    {
-      id: "comms",
-      name: "Messaggi e Chiamate",
-      category: "comms",
-      badge: "Telefono & Chat",
-      summary: "Chat recenti da WhatsApp, Telegram, Teams e chiamate dal telefono",
-      keywords: ["messaggi", "chat", "chiamate", "telefono", "whatsapp", "telegram", "teams", "chiama"],
-      supportsMcp: true,
-      icon: "chat"
+      id: "mpv",
+      name: "Player Video (mpv)",
+      category: "media",
+      badge: "Wayland \xB7 PiP",
+      summary: "Riproduzione video nativa VA-API con supporto Picture-in-Picture",
+      keywords: ["mpv", "video", "player", "film", "stream", "pip"],
+      supportsMcp: false,
+      defaultSlot: "corner_pip",
+      icon: "play"
     },
     {
       id: "settings",
       name: "Impostazioni",
       category: "system",
       badge: "MinOS",
-      summary: "Personalizza aspetto, disposizione, dispositivi e applicazioni",
-      keywords: ["impostazioni", "personalizza", "aspetto", "tema", "stile", "layout", "preferenze"],
+      summary: "Stile organico o squadrato, disposizione, dispositivi e app",
+      keywords: ["impostazioni", "personalizza", "aspetto", "squadrato", "ordinato", "tema", "stile"],
       supportsMcp: false,
+      defaultSlot: "split_detail",
       icon: "sliders"
     }
   ];
-  var MEDIA_CATALOG = [
+  var WORKSPACE_RECENT_TARGETS = [
     {
-      id: "yt-calm-tech",
-      title: "Designing Calm Technology & Spatial Interfaces",
-      channel: "Design & Systems Studio",
-      durationSec: 864,
-      durationLabel: "14:24",
-      views: "148K visualizzazioni \xB7 4K 60fps",
-      palette: ["#0ea5e9", "#2ef2b8", "#6366f1"],
-      youtubeId: null,
-      chapters: ["00:00 Introduzione", "03:40 Oltre le finestre", "08:15 Attenzione calma", "12:10 Conclusioni"]
+      id: "ref-budget-pdf",
+      name: "Budget_Q4_v3.pdf",
+      path: "~/Spazi/Laif/Email-Davide/Budget_Q4_v3.pdf",
+      appId: "pdfcraft",
+      sizeBytes: 482e4,
+      deviceLabel: "Questo computer"
     },
     {
-      id: "yt-rust-wayland",
-      title: "Building Zero-Copy Wayland Compositors in Rust",
-      channel: "Systems Craft",
-      durationSec: 1330,
-      durationLabel: "22:10",
-      views: "64K visualizzazioni \xB7 HD 60fps",
-      palette: ["#f59e0b", "#ec4899", "#8b5cf6"],
-      youtubeId: null,
-      chapters: ["00:00 Architettura DRM/KMS", "06:20 Layer-shell & XDG", "14:50 Hardware VA-API"]
+      id: "ref-proposta-md",
+      name: "Proposta_SearchBridge_2027.md",
+      path: "~/Spazi/Laif/SearchBridge/Proposta_SearchBridge_2027.md",
+      appId: "wordcraft",
+      sizeBytes: 184e3,
+      deviceLabel: "Questo computer"
     },
     {
-      id: "yt-lofi-focus",
-      title: "Deep Focus Ambient Session \u2014 Dolomiti Alba Live",
-      channel: " Orizzonte Sound",
-      durationSec: 3600,
-      durationLabel: "60:00",
-      views: "312K visualizzazioni \xB7 Audio Hi-Res",
-      palette: ["#10b981", "#06b6d4", "#3b82f6"],
-      youtubeId: null,
-      chapters: ["00:00 Alba", "20:00 Quota 2400m", "42:00 Vento calmo"]
+      id: "ref-foto-png",
+      name: "Sopralluogo_Studio.png",
+      path: "/uxp/dev/phone/DCIM/Sopralluogo_Studio.png",
+      appId: "photocraft",
+      sizeBytes: 645e4,
+      deviceLabel: "Telefono"
+    },
+    {
+      id: "ref-schema-svg",
+      name: "Architettura_Flusso.svg",
+      path: "~/Spazi/Lavoro/Architettura_Flusso.svg",
+      appId: "vectorcraft",
+      sizeBytes: 92e3,
+      deviceLabel: "Portatile studio"
+    },
+    {
+      id: "ref-fattura-pdf",
+      name: "Fattura_Wolico_042.pdf",
+      path: "~/Spazi/Laif/Wolico/Fattura_Wolico_042.pdf",
+      appId: "pdfcraft",
+      sizeBytes: 212e4,
+      deviceLabel: "Questo computer"
     }
   ];
   function formatBytes(bytes) {
@@ -9043,239 +9038,109 @@ ${cmdOut}minos$ `;
     if (n >= 1e3) return `${Math.round(n / 1e3)} KB`;
     return `${n} B`;
   }
+  function computeActivityRelevance(activity, isFocused = false) {
+    if (!activity || activity.popped || activity.isEmpty) return 15;
+    if (activity.awaitingApproval || activity.statusLabel === "Conferma richiesta") return 95;
+    const hasNativeApp = Object.keys(activity.nativeApps || {}).length > 0;
+    if (activity.status === "active" && isFocused) return 85;
+    if (activity.status === "active") return 72;
+    if (isFocused || hasNativeApp) return 60;
+    if (activity.status === "background") return 46;
+    return 30;
+  }
   function createDesktopStore() {
     return {
+      appearanceMode: "organic",
+      // 'organic' | 'ordered' (zero-GPU blocky & ordered mode)
       fullStage: false,
       settingsTab: "appearance",
       // 'appearance' | 'layout' | 'devices' | 'apps'
       settingsOpen: false,
       calendarDrawerOpen: false,
       commsPopoverOpen: false,
-      filesFilter: "recent",
-      // 'recent' | 'room' | 'phone' | 'usb' | 'folders'
-      filesSplitUsb: false,
       selectedCalendarDate: "2026-12-20",
       volumes: [
         {
-          id: "usb-kingston",
-          label: "Chiavetta Kingston",
+          id: "usb-kingston-32gb",
+          label: "Kingston 32GB",
           mountPoint: "/run/media/carlo/Kingston 32GB",
           device: "/dev/sdb1",
           fsType: "exFAT",
           totalBytes: 32e9,
           freeBytes: 248e8,
           mounted: true,
-          busyProgress: 0,
-          lastCopiedFileName: null
-        }
-      ],
-      files: [
-        {
-          id: "file-budget-pdf",
-          name: "Budget_Q4_v3.pdf",
-          kind: "pdf",
-          appId: "pdfcraft",
-          sizeBytes: 482e4,
-          modifiedLabel: "Oggi \xB7 14:18",
-          location: "room",
-          roomId: "laif",
-          folder: "Documenti/LAIF",
-          deviceLabel: "Questo computer",
-          volumeId: null,
-          summary: "Preventivo infrastruttura Q4 allegato da Davide",
-          pdfData: {
-            pages: 4,
-            highlight: true,
-            compressed: false,
-            signed: false,
-            rows: [
-              { label: "Compute nodi core", val: "\u20AC 11.400", highlight: false },
-              { label: "Storage replica & backup", val: "\u20AC 6.900 (+14%)", highlight: true },
-              { label: "Rete & traffico CDN", val: "\u20AC 3.700", highlight: false }
-            ],
-            total: "\u20AC 22.000"
-          }
-        },
-        {
-          id: "file-contratto-doc",
-          name: "Proposta_SearchBridge_2027.md",
-          kind: "doc",
-          appId: "wordcraft",
-          sizeBytes: 184e3,
-          modifiedLabel: "Oggi \xB7 11:40",
-          location: "room",
-          roomId: "laif",
-          folder: "Documenti/LAIF",
-          deviceLabel: "Questo computer",
-          volumeId: null,
-          summary: "Documento condiviso con sintesi esecutiva e SLA",
-          docData: {
-            heading: "Proposta Architetturale SearchBridge v3",
-            lead: "Sintesi comparativa per la consegna di gioved\xEC mattina a Davide.",
-            paragraphs: [
-              "L\u2019adozione del motore ibrido riduce la latenza sulle query complesse del 34%, mantenendo invariato il budget mensile di calcolo.",
-              "Per la voce Storage abbiamo predisposto la compattazione automatica degli snapshot oltre i 30 giorni, riallineando i costi al piano Q4."
-            ],
-            table: [
-              ["Voce", "Attuale", "Con SearchBridge v3"],
-              ["Latenza p95", "118 ms", "62 ms (\u221247%)"],
-              ["Costo Storage Q4", "\u20AC 6.900", "\u20AC 5.400"]
-            ]
-          }
-        },
-        {
-          id: "file-foto-studio",
-          name: "Mockup_Stanza_Studio.png",
-          kind: "image",
-          appId: "photocraft",
-          sizeBytes: 645e4,
-          modifiedLabel: "Ieri \xB7 19:05",
-          location: "phone",
-          roomId: "personale",
-          folder: "Foto/Telefono",
-          deviceLabel: "Telefono",
-          volumeId: null,
-          summary: "Scatto sincronizzato dal telefono pronto per il ritocco",
-          photoData: {
-            exposure: 6,
-            contrast: 12,
-            warmth: 8,
-            saturation: 10,
-            preset: "Naturale"
-          }
-        },
-        {
-          id: "file-schema-svg",
-          name: "Schema_Flusso_LAIF.svg",
-          kind: "vector",
-          appId: "vectorcraft",
-          sizeBytes: 92e3,
-          modifiedLabel: "Ieri \xB7 16:30",
-          location: "room",
-          roomId: "lavoro",
-          folder: "Progetti/Architettura",
-          deviceLabel: "Portatile studio",
-          volumeId: null,
-          summary: "Diagramma vettoriale a 3 nodi per le slide di gioved\xEC",
-          vectorData: {
-            accent: "#2ef2b8",
-            secondary: "#4f9cff",
-            strokeWidth: 2.5,
-            nodes: ["Ingresso Mail & Teams", "Sintesi & Verifica", "Consegna Cliente"]
-          }
-        },
-        {
-          id: "file-fattura-wolico",
-          name: "Fattura_Wolico_042.pdf",
-          kind: "pdf",
-          appId: "pdfcraft",
-          sizeBytes: 212e4,
-          modifiedLabel: "18 dic \xB7 17:20",
-          location: "room",
-          roomId: "laif",
-          folder: "Amministrazione",
-          deviceLabel: "Questo computer",
-          volumeId: null,
-          summary: "Fattura Q4 piattaforma e modulo integrazioni",
-          pdfData: {
-            pages: 2,
-            highlight: true,
-            compressed: false,
-            signed: false,
-            rows: [
-              { label: "Canone piattaforma Q4", val: "\u20AC 4.200", highlight: false },
-              { label: "Modulo integrazioni extra", val: "\u20AC 950", highlight: true },
-              { label: "IVA 22%", val: "\u20AC 1.133", highlight: false }
-            ],
-            total: "\u20AC 6.283"
-          }
-        },
-        {
-          id: "file-usb-presentazione",
-          name: "Slide_Kickoff_Cliente.pdf",
-          kind: "pdf",
-          appId: "pdfcraft",
-          sizeBytes: 84e5,
-          modifiedLabel: "15 dic \xB7 10:12",
-          location: "usb",
-          roomId: "laif",
-          folder: "Kingston 32GB",
-          deviceLabel: "Chiavetta Kingston",
-          volumeId: "usb-kingston",
-          summary: "Copia gi\xE0 presente sulla chiavetta USB",
-          pdfData: {
-            pages: 12,
-            highlight: false,
-            compressed: true,
-            signed: true,
-            rows: [
-              { label: "Obiettivi Q1", val: "Approvati", highlight: false },
-              { label: "Milestone rilascio", val: "15 Gennaio", highlight: true }
-            ],
-            total: "12 slide"
-          }
+          fileNames: ["Slide_Kickoff_Cliente.pdf"]
         }
       ],
       calendarEvents: [
         {
           id: "ev-standup",
           date: "2026-12-20",
-          time: "09:30",
-          endTime: "10:00",
+          time: "12:30",
+          endTime: "13:00",
           title: "Allineamento Davide \xB7 Budget & SearchBridge",
-          location: "Videochiamata \xB7 Stanza Meet",
+          location: "Videochiamata Meet",
+          url: "https://meet.jit.si/minos-davide-q4",
           color: "#2ef2b8",
-          canJoinCall: true,
-          participants: ["Davide R.", "Marta B."]
+          canJoinCall: true
         },
         {
           id: "ev-review",
           date: "2026-12-20",
-          time: "14:30",
-          endTime: "15:15",
-          title: "Revisione design & benchmark latenza",
-          location: "Studio / Condivisione schermo",
+          time: "15:30",
+          endTime: "16:15",
+          title: "Revisione benchmark latenza",
+          location: "Condivisione schermo",
+          url: "https://meet.jit.si/minos-searchbridge",
           color: "#4f9cff",
-          canJoinCall: true,
-          participants: ["Team Ricerca"]
+          canJoinCall: true
         },
         {
-          id: "ev-dentist",
+          id: "ev-dinner",
           date: "2026-12-20",
-          time: "18:00",
-          endTime: "19:00",
-          title: "Cena di fine anno con amici",
-          location: "Navigli \xB7 Milano",
+          time: "20:30",
+          endTime: "22:30",
+          title: "Cena sui Navigli",
+          location: "Milano",
+          url: null,
           color: "#fbbf24",
-          canJoinCall: false,
-          participants: ["Marco", "Elena", "Sara"]
-        },
-        {
-          id: "ev-tomorrow",
-          date: "2026-12-21",
-          time: "11:00",
-          endTime: "11:45",
-          title: "Consegna finale deck Q4 al cliente",
-          location: "Videochiamata",
-          color: "#a78bfa",
-          canJoinCall: true,
-          participants: ["Davide R.", "Cliente"]
+          canJoinCall: false
         }
       ],
+      // Quiet grouped non-human system alerts (`org.freedesktop.Notifications`), kept under Clock — NEVER mixed into Comms!
+      systemAlerts: [
+        {
+          id: "sys-alert-1",
+          source: "Sistema",
+          time: "11:20",
+          title: "Aggiornamento MinOS scaricato",
+          body: "Verr\xE0 applicato automaticamente al prossimo riavvio.",
+          read: false
+        },
+        {
+          id: "sys-alert-2",
+          source: "Bluetooth",
+          time: "10:05",
+          title: "Batteria tastiera wireless al 18%",
+          body: "Autonomia stimata: ~3 giorni.",
+          read: false
+        }
+      ],
+      // 100% Human-only communications (`comms.*` + `@phone`)
       commsThreads: [
         {
           id: "chat-davide",
           contact: "Davide R.",
           avatar: "DR",
           channel: "WhatsApp \xB7 Telefono",
+          appUrl: "https://web.whatsapp.com",
           color: "#2ef2b8",
-          time: "09:04",
+          time: "11:42",
           unread: 2,
-          online: true,
           phone: "+39 348 512 9041",
           messages: [
-            { from: "them", time: "09:02", text: "Ciao Carlo! Hai avuto modo di dare un occhio alla riga storage del PDF?" },
-            { from: "them", time: "09:04", text: "Se riesci mettimi anche una copia sulla chiavetta prima che ci vediamo alle 9:30." }
+            { from: "them", time: "11:40", text: "Ciao Carlo! Hai controllato la riga storage del PDF?" },
+            { from: "them", time: "11:42", text: "Se riesci mettimene una copia sulla chiavetta prima della call." }
           ]
         },
         {
@@ -9283,13 +9148,13 @@ ${cmdOut}minos$ `;
           contact: "Marta B.",
           avatar: "MB",
           channel: "Teams",
+          appUrl: "https://teams.microsoft.com",
           color: "#4f9cff",
-          time: "Ieri",
+          time: "10:15",
           unread: 1,
-          online: true,
           phone: "+39 335 801 4420",
           messages: [
-            { from: "them", time: "18:14", text: "Ho caricato i 3 vocali della riunione fornitori, quando vuoi li sintetizziamo." }
+            { from: "them", time: "10:15", text: "Ho caricato i 3 vocali della riunione fornitori." }
           ]
         },
         {
@@ -9297,45 +9162,21 @@ ${cmdOut}minos$ `;
           contact: "Elena",
           avatar: "EL",
           channel: "Telegram \xB7 Telefono",
+          appUrl: "https://web.telegram.org",
           color: "#f472b6",
           time: "Ieri",
           unread: 0,
-          online: false,
           phone: "+39 340 229 1183",
           messages: [
             { from: "me", time: "19:40", text: "Prenotato per 4 alle 20:30 sui Navigli!" },
-            { from: "them", time: "19:42", text: "Perfetto, a domani sera \u2728" }
+            { from: "them", time: "19:42", text: "Perfetto, a stasera!" }
           ]
         }
       ],
       callLogs: [
-        { id: "call-1", contact: "Davide R.", kind: "missed", time: "08:52", via: "Telefono", duration: "Chiamata persa" },
-        { id: "call-2", contact: "Marta B.", kind: "incoming", time: "Ieri \xB7 17:10", via: "Teams Audio", duration: "11 min" },
-        { id: "call-3", contact: "Studio Commercialista", kind: "outgoing", time: "18 dic", via: "Telefono", duration: "4 min" }
-      ],
-      activeCommsThreadId: "chat-davide",
-      activeCall: null,
-      // { title, participants, muted, cameraOn, startedAtMs }
-      media: {
-        activeVideoId: "yt-calm-tech",
-        playing: false,
-        progressSec: 128,
-        customYoutubeUrl: null,
-        customTitle: null,
-        pipActive: false,
-        pipX: null,
-        pipY: null
-      },
-      browser: {
-        url: "https://it.wikipedia.org/wiki/Calm_technology",
-        title: "Calm technology \u2014 Wikipedia",
-        history: [
-          { title: "Calm technology \u2014 Wikipedia", url: "https://it.wikipedia.org/wiki/Calm_technology" },
-          { title: "Hacker News", url: "https://news.ycombinator.com" },
-          { title: "Previsioni Meteo Milano", url: "https://meteo.it/milano" }
-        ]
-      },
-      activeFileId: "file-contratto-doc"
+        { id: "call-1", contact: "Davide R.", kind: "missed", time: "11:38", via: "Telefono" },
+        { id: "call-2", contact: "Marta B.", kind: "incoming", time: "Ieri \xB7 17:10", via: "Teams Audio" }
+      ]
     };
   }
   function searchLauncherItems(rawQuery, desktopStore) {
@@ -9343,13 +9184,15 @@ ${cmdOut}minos$ `;
     const lower = q.toLowerCase();
     const results = [];
     if (!q) {
-      ["files", "wordcraft", "youtube", "calendar", "comms"].forEach((id) => {
-        const app = APP_CATALOG.find((a) => a.id === id);
+      ["cosmic-files", "wordcraft", "pdfcraft", "chromium", "settings"].forEach((id) => {
+        const app = NATIVE_APP_CATALOG.find((a) => a.id === id);
         if (app) {
           results.push({
-            type: "app",
+            type: "native-app",
             id: `app-${app.id}`,
             appId: app.id,
+            target: null,
+            stageSlot: app.defaultSlot,
             title: app.name,
             subtitle: app.summary,
             badge: app.badge,
@@ -9364,38 +9207,43 @@ ${cmdOut}minos$ `;
       const normalizedUrl = /^https?:\/\//i.test(q) ? q : `https://${q}`;
       const isYt = /youtube\.com|youtu\.be/i.test(normalizedUrl);
       results.push({
-        type: isYt ? "youtube-url" : "url",
+        type: "native-app",
         id: `url-${normalizedUrl}`,
-        url: normalizedUrl,
-        title: isYt ? `Riproduci da YouTube: ${q}` : `Apri sito web: ${normalizedUrl}`,
-        subtitle: isYt ? "Apre il player video con supporto Picture-in-Picture" : "Apre nel Browser Web integrato",
-        badge: isYt ? "YouTube \xB7 PiP" : "Web",
-        enterHint: isYt ? "\u21B5 Guarda video" : "\u21B5 Apri pagina",
+        appId: "chromium",
+        target: normalizedUrl,
+        stageSlot: "split_detail",
+        title: isYt ? `Apri YouTube nel Browser: ${q}` : `Apri nel Browser: ${normalizedUrl}`,
+        subtitle: "Finestra Wayland nativa accelerata (VA-API / PiP)",
+        badge: "Browser Wayland",
+        enterHint: "\u21B5 Apri nel Browser",
         icon: isYt ? "play" : "globe"
       });
     }
-    if (/(youtube|guarda\s+video|metti\s+un\s+video|riproduci\s+video)/i.test(lower)) {
-      const matchedMedia = MEDIA_CATALOG.find((m) => lower.split(/\s+/).some((w) => w.length > 3 && m.title.toLowerCase().includes(w))) || MEDIA_CATALOG[0];
+    if (/(youtube|guarda\s+video|cerca\s+su\s+youtube)/i.test(lower)) {
+      const searchQ = q.replace(/su\s+youtube|youtube|guarda\s+video|cerca/gi, "").trim();
+      const ytUrl = searchQ ? `https://www.youtube.com/results?search_query=${encodeURIComponent(searchQ)}` : "https://www.youtube.com";
       results.push({
-        type: "media",
-        id: `media-${matchedMedia.id}`,
-        videoId: matchedMedia.id,
-        queryTitle: q,
-        title: `Guarda: ${matchedMedia.title}`,
-        subtitle: `${matchedMedia.channel} \xB7 ${matchedMedia.durationLabel} \xB7 Picture-in-Picture attivo`,
-        badge: "YouTube & Video",
-        enterHint: "\u21B5 Riproduci ora",
+        type: "native-app",
+        id: `yt-${ytUrl}`,
+        appId: "chromium",
+        target: ytUrl,
+        stageSlot: "split_detail",
+        title: searchQ ? `YouTube: \u201C${searchQ}\u201D` : "Apri YouTube",
+        subtitle: "Apre la finestra Wayland nativa del Browser con supporto PiP del compositore",
+        badge: "App Wayland",
+        enterHint: "\u21B5 Apri YouTube",
         icon: "play"
       });
     }
-    for (const app of APP_CATALOG) {
-      const score = app.name.toLowerCase().startsWith(lower) ? 3 : app.name.toLowerCase().includes(lower) ? 2 : app.keywords.some((k) => k.includes(lower) || lower.length >= 3 && lower.includes(k)) ? 1 : 0;
-      if (score > 0) {
+    for (const app of NATIVE_APP_CATALOG) {
+      const matches = app.name.toLowerCase().includes(lower) || app.id.toLowerCase().includes(lower) || app.keywords.some((k) => k.includes(lower) || lower.length >= 3 && lower.includes(k));
+      if (matches) {
         results.push({
-          type: "app",
-          score,
+          type: app.id === "settings" ? "settings" : "native-app",
           id: `app-${app.id}`,
           appId: app.id,
+          target: null,
+          stageSlot: app.defaultSlot,
           title: app.name,
           subtitle: app.summary,
           badge: app.badge,
@@ -9404,180 +9252,107 @@ ${cmdOut}minos$ `;
         });
       }
     }
-    const mountedUsbIds = new Set(
-      (desktopStore?.volumes || []).filter((v) => v.mounted).map((v) => v.id)
-    );
-    for (const file of desktopStore?.files || []) {
-      if (file.volumeId && !mountedUsbIds.has(file.volumeId)) continue;
-      if (file.name.toLowerCase().includes(lower) || file.summary.toLowerCase().includes(lower) || file.folder.toLowerCase().includes(lower)) {
-        const appName = APP_CATALOG.find((a) => a.id === file.appId)?.name || "Editor";
+    for (const f of WORKSPACE_RECENT_TARGETS) {
+      if (f.name.toLowerCase().includes(lower) || f.path.toLowerCase().includes(lower)) {
+        const app = NATIVE_APP_CATALOG.find((a) => a.id === f.appId);
         results.push({
-          type: "file",
-          id: `file-${file.id}`,
-          fileId: file.id,
-          appId: file.appId,
-          title: file.name,
-          subtitle: `${file.deviceLabel} \xB7 ${formatBytes(file.sizeBytes)} \xB7 ${file.modifiedLabel}`,
-          badge: appName,
-          enterHint: `\u21B5 Modifica in ${appName}`,
-          icon: file.kind === "image" ? "image" : file.kind === "vector" ? "vector" : file.kind === "pdf" ? "pdf" : "doc"
+          type: "native-app",
+          id: `file-${f.id}`,
+          appId: f.appId,
+          target: f.path,
+          stageSlot: "split_detail",
+          title: f.name,
+          subtitle: `${f.deviceLabel} \xB7 ${formatBytes(f.sizeBytes)} \xB7 ${f.path}`,
+          badge: app?.name || f.appId,
+          enterHint: `\u21B5 Apri in ${app?.name || f.appId}`,
+          icon: app?.icon || "doc"
         });
       }
+    }
+    const usb = (desktopStore?.volumes || []).find((v) => v.mounted);
+    if (usb && /(usb|chiavetta|kingston)/i.test(lower)) {
+      results.push({
+        type: "native-app",
+        id: `usb-${usb.id}`,
+        appId: "cosmic-files",
+        target: usb.mountPoint,
+        stageSlot: "split_detail",
+        title: `${usb.label} (${formatBytes(usb.freeBytes)} liberi)`,
+        subtitle: `Apre ${usb.mountPoint} in COSMIC Files`,
+        badge: "COSMIC Files",
+        enterHint: "\u21B5 Apri cartella USB",
+        icon: "folder"
+      });
     }
     results.push({
       type: "ai",
       id: "ai-intent",
       prompt: q,
       title: `Chiedi a MinOS: \u201C${q}\u201D`,
-      subtitle: "Esegue l\u2019azione nella stanza attiva o genera una vista su misura",
-      badge: "Assistente",
-      enterHint: "\u21B5 Invia a MinOS",
+      subtitle: "L\u2019agente opera via bash / MCP nell\u2019attivit\xE0 corrente",
+      badge: "Agente",
+      enterHint: "\u21B5 Esegui con MinOS",
       icon: "sparkles"
     });
     return results.slice(0, 7);
   }
-  function copyFileToVolume(desktopStore, fileId, volumeId = "usb-kingston") {
-    const vol = desktopStore.volumes.find((v) => v.id === volumeId && v.mounted);
-    if (!vol) {
-      return { ok: false, error: "Nessuna chiavetta USB collegata" };
+  function stageCopyToUsbVolume(desktopStore, fileNameOrPath, sizeBytes = 24e5, volumeId = null) {
+    const vol = volumeId ? desktopStore.volumes.find((v) => v.id === volumeId && v.mounted) : desktopStore.volumes.find((v) => v.mounted);
+    if (!vol) return { ok: false, error: "Nessuna chiavetta USB collegata" };
+    const baseName = String(fileNameOrPath || "").split("/").pop() || "Documento.pdf";
+    const existed = vol.fileNames.includes(baseName);
+    if (!existed) {
+      vol.fileNames.push(baseName);
+      vol.freeBytes = Math.max(0, vol.freeBytes - sizeBytes);
     }
-    const src = desktopStore.files.find((f) => f.id === fileId);
-    if (!src) {
-      return { ok: false, error: "File non trovato" };
-    }
-    if (src.volumeId === vol.id) {
-      return { ok: true, alreadyOnUsb: true, file: src, volume: vol };
-    }
-    if (vol.freeBytes < src.sizeBytes) {
-      return { ok: false, error: "Spazio insufficiente sulla chiavetta USB" };
-    }
-    const existingCopy = desktopStore.files.find(
-      (f) => f.volumeId === vol.id && f.name.toLowerCase() === src.name.toLowerCase()
-    );
-    if (existingCopy) {
-      existingCopy.modifiedLabel = "Adesso \xB7 Aggiornato";
-      existingCopy.sizeBytes = src.sizeBytes;
-      vol.lastCopiedFileName = existingCopy.name;
-      return { ok: true, updated: true, file: existingCopy, volume: vol };
-    }
-    const usbCopy = {
-      ...structuredClone(src),
-      id: `usb-copy-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      location: "usb",
-      folder: vol.label,
-      deviceLabel: vol.label,
-      volumeId: vol.id,
-      modifiedLabel: "Adesso \xB7 Copiato"
-    };
-    desktopStore.files.unshift(usbCopy);
-    vol.freeBytes = Math.max(0, vol.freeBytes - src.sizeBytes);
-    vol.lastCopiedFileName = usbCopy.name;
     return {
       ok: true,
-      file: usbCopy,
+      fileName: baseName,
       volume: vol,
+      existed,
       undo: () => {
-        const idx = desktopStore.files.findIndex((f) => f.id === usbCopy.id);
-        if (idx >= 0) {
-          desktopStore.files.splice(idx, 1);
-          vol.freeBytes += src.sizeBytes;
+        if (!existed) {
+          vol.fileNames = vol.fileNames.filter((n) => n !== baseName);
+          vol.freeBytes += sizeBytes;
         }
       }
     };
   }
-  function ejectVolume(desktopStore, volumeId = "usb-kingston") {
-    const vol = desktopStore.volumes.find((v) => v.id === volumeId);
-    if (!vol || !vol.mounted) return { ok: false, error: "Unit\xE0 gi\xE0 rimossa" };
+  function ejectUsbVolumeLocal(desktopStore, volumeId = null) {
+    const vol = volumeId ? desktopStore.volumes.find((v) => v.id === volumeId) : desktopStore.volumes.find((v) => v.mounted);
+    if (!vol || !vol.mounted) return { ok: false, error: "Unit\xE0 gi\xE0 espulsa" };
     vol.mounted = false;
-    if (desktopStore.filesFilter === "usb") {
-      desktopStore.filesFilter = "recent";
-    }
-    desktopStore.filesSplitUsb = false;
     return { ok: true, volume: vol };
   }
-  function mountVolume(desktopStore, volumeId = "usb-kingston") {
-    const vol = desktopStore.volumes.find((v) => v.id === volumeId);
+  function mountUsbVolumeLocal(desktopStore, volumeId = null) {
+    const vol = volumeId ? desktopStore.volumes.find((v) => v.id === volumeId) : desktopStore.volumes[0];
     if (!vol) return { ok: false };
     vol.mounted = true;
     return { ok: true, volume: vol };
   }
-  function applyCraftAiEdit(desktopStore, fileId, rawPrompt) {
-    const file = desktopStore.files.find((f) => f.id === fileId);
-    if (!file) return null;
-    const p = String(rawPrompt || "").trim();
-    const lower = p.toLowerCase();
-    if (file.appId === "wordcraft" && file.docData) {
-      if (/(tabella|riga|voce|costo)/i.test(lower)) {
-        file.docData.table.push(["Backup georeplicato", "Incluso", "Incluso (RPO 15m)"]);
-        file.modifiedLabel = "Adesso \xB7 Modificato con WordCraft";
-        return "Aggiunta riga alla tabella in WordCraft";
-      }
-      if (/(titolo|intestazione|incisiv|formale)/i.test(lower)) {
-        file.docData.heading = "Piano Esecutivo SearchBridge v3 \u2014 Consegna Q4";
-        file.modifiedLabel = "Adesso \xB7 Titolo aggiornato";
-        return "Titolo aggiornato in WordCraft";
-      }
-      file.docData.paragraphs.push(p);
-      file.modifiedLabel = "Adesso \xB7 Paragrafo aggiunto";
-      return "Paragrafo inserito nel documento WordCraft";
-    }
-    if (file.appId === "pdfcraft" && file.pdfData) {
-      if (/(firma|approva)/i.test(lower)) {
-        file.pdfData.signed = true;
-        file.modifiedLabel = "Adesso \xB7 Firmato";
-        return `Firma applicata a ${file.name}`;
-      }
-      if (/(comprim|legger|riduci)/i.test(lower)) {
-        file.pdfData.compressed = true;
-        file.modifiedLabel = "Adesso \xB7 Compresso";
-        return `${file.name} compresso (\u221274%)`;
-      }
-      file.pdfData.highlight = true;
-      return `Evidenziazione aggiornata su ${file.name}`;
-    }
-    if (file.appId === "photocraft" && file.photoData) {
-      if (/(caldo|warm|tramonto)/i.test(lower)) {
-        file.photoData.warmth = 28;
-        file.photoData.preset = "Caldo editoriale";
-      } else if (/(contrasto|nitid|vivido)/i.test(lower)) {
-        file.photoData.contrast = 26;
-        file.photoData.saturation = 20;
-        file.photoData.preset = "Nitido";
-      } else if (/(bianco e nero|mono)/i.test(lower)) {
-        file.photoData.saturation = -100;
-        file.photoData.contrast = 22;
-        file.photoData.preset = "Monocromo";
-      } else {
-        file.photoData.exposure = Math.min(35, file.photoData.exposure + 10);
-        file.photoData.preset = "Luminoso";
-      }
-      file.modifiedLabel = "Adesso \xB7 Ritoccato in PhotoCraft";
-      return `Filtro "${file.photoData.preset}" applicato in PhotoCraft`;
-    }
-    if (file.appId === "vectorcraft" && file.vectorData) {
-      file.vectorData.nodes.push(p.length > 28 ? `${p.slice(0, 26)}\u2026` : p);
-      file.modifiedLabel = "Adesso \xB7 Nodo aggiunto";
-      return "Nuovo nodo aggiunto allo schema VectorCraft";
-    }
-    return null;
-  }
-  function addCalendarEvent(desktopStore, { title, time = "16:00", endTime = "16:30", date = null, canJoinCall = false }) {
+  function addCalendarEvent(desktopStore, { title, time = "16:00", endTime = "16:30", date = null, url = null }) {
     const cleanTitle = String(title || "").trim();
     if (!cleanTitle) return null;
+    const canJoinCall = Boolean(url) || /call|meet|riunione|video/i.test(cleanTitle);
     const ev = {
       id: `ev-${Date.now()}`,
       date: date || desktopStore.selectedCalendarDate || "2026-12-20",
       time,
       endTime,
       title: cleanTitle,
-      location: canJoinCall ? "Videochiamata" : "Promemoria personale",
+      location: canJoinCall ? "Videochiamata" : "Promemoria",
+      url: url || (canJoinCall ? "https://meet.jit.si/minos-call" : null),
       color: "#2ef2b8",
-      canJoinCall,
-      participants: ["Tu"]
+      canJoinCall
     };
     desktopStore.calendarEvents.push(ev);
     desktopStore.calendarEvents.sort((a, b) => a.time.localeCompare(b.time));
     return ev;
+  }
+  function markAllSystemAlertsRead(desktopStore) {
+    (desktopStore.systemAlerts || []).forEach((a) => {
+      a.read = true;
+    });
   }
   function sendCommsReply(desktopStore, threadId, text) {
     const clean = String(text || "").trim();
@@ -9592,10 +9367,13 @@ ${cmdOut}minos$ `;
     thread.time = hhmm;
     return msg;
   }
-  function totalUnreadComms(desktopStore) {
+  function totalUnreadHumanComms(desktopStore) {
     const chatUnread = (desktopStore.commsThreads || []).reduce((acc, t) => acc + (t.unread || 0), 0);
     const missedCalls = (desktopStore.callLogs || []).filter((c) => c.kind === "missed").length;
     return chatUnread + missedCalls;
+  }
+  function totalUnreadSystemAlerts(desktopStore) {
+    return (desktopStore.systemAlerts || []).filter((a) => !a.read).length;
   }
 
   // minos/apps/agentshell/src/desktop/desktop-surfaces.js
@@ -9611,47 +9389,16 @@ ${cmdOut}minos$ `;
     calendar: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2.5"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>',
     chat: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
     sliders: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+    grid: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>',
     sparkles: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.5 4.5 2.5 6.5 7 7-4.5.5-6.5 2.5-7 7-.5-4.5-2.5-6.5-7-7 4.5-.5 6.5-2.5 7-7Z"/></svg>',
     usb: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><path d="M4.7 19.3 19 5"/><path d="m21 3-3 1 2 2Z"/><path d="M9.26 7.68 5 12l2 5"/><path d="m10 14 5 2 3.5-3.5"/><path d="m18 12 1-1 1 1-1 1Z"/></svg>',
-    eject: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 5 5 14 19 14 12 5"/><line x1="5" y1="19" x2="19" y2="19"/></svg>'
+    eject: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 5 5 14 19 14 12 5"/><line x1="5" y1="19" x2="19" y2="19"/></svg>',
+    window: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>'
   };
-  var DOCKED_VIEW_IDS = /* @__PURE__ */ new Set([
-    "app-files",
-    "app-wordcraft",
-    "app-pdfcraft",
-    "app-photocraft",
-    "app-vectorcraft",
-    "app-youtube",
-    "app-browser",
-    "app-calendar",
-    "app-comms",
-    "app-call"
-  ]);
-  var DOCKED_TAB_META = {
-    "app-files": { label: "File e Raccolta", eyebrow: "Archivio & Dispositivi" },
-    "app-wordcraft": { label: "WordCraft", eyebrow: "Applicazione nativa \xB7 Craft" },
-    "app-pdfcraft": { label: "PdfCraft", eyebrow: "Applicazione nativa \xB7 Craft" },
-    "app-photocraft": { label: "PhotoCraft", eyebrow: "Applicazione nativa \xB7 Craft" },
-    "app-vectorcraft": { label: "VectorCraft", eyebrow: "Applicazione nativa \xB7 Craft" },
-    "app-youtube": { label: "YouTube & Video", eyebrow: "Media \xB7 60fps & Picture-in-Picture" },
-    "app-browser": { label: "Browser Web", eyebrow: "Navigazione Web" },
-    "app-calendar": { label: "Calendario", eyebrow: "Agenda & Riunioni" },
-    "app-comms": { label: "Messaggi & Chiamate", eyebrow: "Telefono & Chat sincronizzate" },
-    "app-call": { label: "Videochiamata", eyebrow: "In comunicazione \xB7 Audio/Video" }
-  };
-  function extractYoutubeEmbedId(rawUrl) {
-    const s = String(rawUrl || "").trim();
-    const m1 = s.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-    if (m1) return m1[1];
-    const m2 = s.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/);
-    if (m2) return m2[1];
-    const m3 = s.match(/youtube\.com\/embed\/([a-zA-Z0-9_-]{11})/);
-    if (m3) return m3[1];
-    return null;
-  }
   function initDesktopSurfaces(host) {
     const {
       desktopStore,
+      rpc,
       getProfile,
       studioPresets,
       applyUiAdaptation,
@@ -9659,9 +9406,10 @@ ${cmdOut}minos$ `;
       rollbackUi,
       canRollbackUi,
       getSnapshot,
-      openStageApp,
-      getCurrentDetailView,
-      isInDetailMode,
+      onAppearanceModeChanged,
+      launchNativeAppInActiveActivity,
+      setNativeAppSlot,
+      closeNativeAppInActivity,
       rerenderStage,
       showToast,
       closeHostPopovers,
@@ -9673,12 +9421,22 @@ ${cmdOut}minos$ `;
     const commsPopoverEl = document.getElementById("comms-popover");
     const usbPillEl = document.getElementById("usb-hotplug-pill");
     const launcherPopupEl = document.getElementById("launcher-popup");
-    const pipWindowEl = document.getElementById("pip-window");
     const stageExpandBtn = document.getElementById("stage-expand-btn");
     let launcherItems = [];
     let launcherSelectedIdx = 0;
     let launcherVisible = false;
-    let mediaAnimFrame = null;
+    function setAppearanceMode(mode, { announce = true } = {}) {
+      const next = mode === "ordered" ? "ordered" : "organic";
+      desktopStore.appearanceMode = next;
+      document.documentElement.setAttribute("data-appearance", next);
+      onAppearanceModeChanged?.(next);
+      if (announce) {
+        showToast(
+          next === "ordered" ? "Vista squadrata e ordinata attiva (WebGL disattivato)" : "Vista organica fluida attiva"
+        );
+      }
+      if (desktopStore.settingsOpen) renderSettingsSheet();
+    }
     function closeContextMenu() {
       ctxMenuEl?.classList.remove("open");
     }
@@ -9688,24 +9446,25 @@ ${cmdOut}minos$ `;
       closeCalendarDrawer();
       closeCommsPopover();
       hideLauncher();
+      const isOrdered = desktopStore.appearanceMode === "ordered";
       const usbVol = desktopStore.volumes[0];
       const usbMounted = Boolean(usbVol?.mounted);
       ctxMenuEl.innerHTML = `
+      <button type="button" class="ctx-menu-item" data-ctx="toggle-appearance">
+        <span class="ctx-menu-item-left">${isOrdered ? DESKTOP_ICONS.sparkles : DESKTOP_ICONS.grid}<span>${isOrdered ? "Passa a vista organica" : "Passa a vista squadrata e ordinata"}</span></span>
+      </button>
       <button type="button" class="ctx-menu-item" data-ctx="personalize">
         <span class="ctx-menu-item-left">${DESKTOP_ICONS.sliders}<span>Personalizza aspetto\u2026</span></span>
       </button>
-      <button type="button" class="ctx-menu-item" data-ctx="layout">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.sparkles}<span>Disposizione bolle\u2026</span></span>
-      </button>
       <div class="popover-divider"></div>
-      <button type="button" class="ctx-menu-item" data-ctx="files">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.folder}<span>Apri File e Raccolta</span></span>
+      <button type="button" class="ctx-menu-item" data-ctx="cosmic-files">
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.folder}<span>Apri File (COSMIC Files)</span></span>
       </button>
-      <button type="button" class="ctx-menu-item" data-ctx="calendar">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.calendar}<span>Agenda e Calendario</span></span>
+      <button type="button" class="ctx-menu-item" data-ctx="browser">
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.globe}<span>Apri Browser Web</span></span>
       </button>
       <button type="button" class="ctx-menu-item" data-ctx="toggle-usb">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.usb}<span>${usbMounted ? "Mostra Chiavetta USB" : "Collega Chiavetta USB"}</span></span>
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.usb}<span>${usbMounted ? `Apri ${escapeHtml(usbVol.label)} in File` : "Simula inserimento USB"}</span></span>
       </button>
       <div class="popover-divider"></div>
       <button type="button" class="ctx-menu-item" data-ctx="settings">
@@ -9713,10 +9472,8 @@ ${cmdOut}minos$ `;
         <span class="ctx-menu-kbd">\u2318,</span>
       </button>
     `;
-      const menuW = 244;
-      const menuH = 250;
-      const x = Math.min(clientX, window.innerWidth - menuW - 14);
-      const y = Math.min(clientY, window.innerHeight - menuH - 14);
+      const x = Math.min(clientX, window.innerWidth - 264);
+      const y = Math.min(clientY, window.innerHeight - 252);
       ctxMenuEl.style.left = `${Math.max(12, x)}px`;
       ctxMenuEl.style.top = `${Math.max(12, y)}px`;
       ctxMenuEl.classList.add("open");
@@ -9724,20 +9481,21 @@ ${cmdOut}minos$ `;
         btn.onclick = () => {
           const act = btn.dataset.ctx;
           closeContextMenu();
-          if (act === "personalize") openSettings("appearance");
-          else if (act === "layout") openSettings("layout");
-          else if (act === "settings") openSettings("appearance");
-          else if (act === "files") openStageApp("app-files");
-          else if (act === "calendar") openStageApp("app-calendar");
-          else if (act === "toggle-usb") {
+          if (act === "toggle-appearance") {
+            setAppearanceMode(isOrdered ? "organic" : "ordered");
+          } else if (act === "personalize" || act === "settings") {
+            openSettings("appearance");
+          } else if (act === "cosmic-files") {
+            launchNativeAppInActiveActivity("cosmic-files", null, "split_detail");
+          } else if (act === "browser") {
+            launchNativeAppInActiveActivity("chromium", null, "split_detail");
+          } else if (act === "toggle-usb") {
             if (!usbMounted) {
-              mountVolume(desktopStore);
+              mountUsbVolumeLocal(desktopStore);
               renderUsbPill();
-              showToast("Chiavetta Kingston (32 GB) collegata");
+              showToast("Chiavetta USB collegata");
             } else {
-              desktopStore.filesFilter = "recent";
-              desktopStore.filesSplitUsb = true;
-              openStageApp("app-files");
+              launchNativeAppInActiveActivity("cosmic-files", usbVol.mountPoint, "split_detail");
             }
           }
         };
@@ -9745,7 +9503,7 @@ ${cmdOut}minos$ `;
     }
     document.addEventListener("contextmenu", (e) => {
       if (e.target.closest(
-        'input, textarea, [contenteditable="true"], .hl-terminal-lens, .board-card, .docked-app-surface, .settings-sheet'
+        'input, textarea, [contenteditable="true"], .hl-terminal-lens, .board-card, .native-stage-anchor, .settings-sheet'
       )) {
         return;
       }
@@ -9769,78 +9527,74 @@ ${cmdOut}minos$ `;
       const prof = getProfile();
       const curShader = prof.styles?.shader_preset || "metaball-aurora";
       const curTheme = prof.styles?.theme_mode || "dark";
-      const curTopo = prof.layout?.topology || "orbital-cluster";
       const curNav = prof.navigation?.lens_nav_style || "floating-pills";
       const curVoiceHints = prof.navigation?.show_voice_hints !== false;
       const splitPct = Math.round((prof.layout?.detail_split_ratio || 0.42) * 100);
+      const isOrdered = desktopStore.appearanceMode === "ordered";
       const tab = desktopStore.settingsTab;
       const usbVol = desktopStore.volumes[0];
       let bodyHtml = "";
       if (tab === "appearance") {
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Modalit\xE0 colore</span><span> Contrasto verificato (WCAG AA)</span></div>
+          <div class="settings-sec-label"><span>Carattere dell\u2019interfaccia</span><span>Zero configurazione</span></div>
+          <div class="settings-grid-2">
+            <button type="button" class="settings-card-opt ${!isOrdered ? "active" : ""}" data-set-mode="organic">
+              <div class="settings-opt-title">Organico e fluido</div>
+              <div class="settings-opt-sub">Superfici morbide rifrattive e transizioni spaziali continue</div>
+            </button>
+            <button type="button" class="settings-card-opt ${isOrdered ? "active" : ""}" data-set-mode="ordered">
+              <div class="settings-opt-title">Squadrato e ordinato</div>
+              <div class="settings-opt-sub">Griglia rigorosa a riquadri netti, zero animazioni superflue e 0% WebGL</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Tema colore</span><span>Contrasto garantito (WCAG AA)</span></div>
           <div class="settings-grid-2">
             <button type="button" class="settings-card-opt ${curTheme === "dark" ? "active" : ""}" data-set-theme="dark">
-              <div class="settings-opt-title">Notte profonda</div>
-              <div class="settings-opt-sub">Vetro rifrattivo su sfondo calmo scuro</div>
+              <div class="settings-opt-title">Scuro</div>
+              <div class="settings-opt-sub">Riposante e ad alto contrasto</div>
             </button>
             <button type="button" class="settings-card-opt ${curTheme === "light" ? "active" : ""}" data-set-theme="light">
-              <div class="settings-opt-title">Carta chiara</div>
-              <div class="settings-opt-sub">Luminoso ed editoriale per ambienti soleggiati</div>
+              <div class="settings-opt-title">Chiaro</div>
+              <div class="settings-opt-sub">Nitido per ambienti molto illuminati</div>
             </button>
           </div>
         </div>
 
-        <div class="settings-section">
-          <div class="settings-sec-label"><span>Atmosfera del desktop</span></div>
-          <div class="settings-grid-2">
-            ${studioPresets.map(
+        ${!isOrdered ? `<div class="settings-section">
+                <div class="settings-sec-label"><span>Atmosfera sfondo</span></div>
+                <div class="settings-grid-2">
+                  ${studioPresets.map(
           (p) => `
-              <button type="button" class="settings-card-opt ${curShader === p.patch?.styles?.shader_preset ? "active" : ""}" data-set-preset="${escapeHtml(p.id)}">
-                <div class="settings-opt-title">${escapeHtml(p.title)}</div>
-                <div class="settings-opt-sub">${escapeHtml(p.reason)}</div>
-              </button>`
+                    <button type="button" class="settings-card-opt ${curShader === p.patch?.styles?.shader_preset ? "active" : ""}" data-set-preset="${escapeHtml(p.id)}">
+                      <div class="settings-opt-title">${escapeHtml(p.title)}</div>
+                      <div class="settings-opt-sub">${escapeHtml(p.reason)}</div>
+                    </button>`
         ).join("")}
-          </div>
-        </div>
+                </div>
+              </div>` : ""}
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Ripristino sicuro</span><span>Ctrl+Alt+R</span></div>
+          <div class="settings-sec-label"><span>Ripristino</span><span>Ctrl+Alt+R</span></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             ${canRollbackUi() ? '<button type="button" class="btn" id="settings-undo-ui">Annulla ultima modifica</button>' : ""}
-            <button type="button" class="btn" id="settings-reset-ui">Ripristina aspetto originale</button>
+            <button type="button" class="btn" id="settings-reset-ui">Ripristina valori predefiniti</button>
           </div>
         </div>
       `;
       } else if (tab === "layout") {
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Disposizione delle bolle</span></div>
+          <div class="settings-sec-label"><span>Navigazione tra viste e finestre</span></div>
           <div class="settings-grid-2">
             ${[
-          ["orbital-cluster", "Cluster di bolle fluido", "Le 5 bolle si toccano al centro come schiuma viva"],
-          ["docked-columns", "Colonna laterale", "Bolle ordinate lungo il bordo sinistro"],
-          ["focus-zen", "Focus Zen", "La bolla principale al centro, le altre attorno"],
-          ["grid-bento", "Griglia ordinata", "Disposizione simmetrica a schede distinte"]
-        ].map(
-          ([id, title, sub]) => `
-              <button type="button" class="settings-card-opt ${curTopo === id ? "active" : ""}" data-set-topo="${id}">
-                <div class="settings-opt-title">${title}</div>
-                <div class="settings-opt-sub">${sub}</div>
-              </button>`
-        ).join("")}
-          </div>
-        </div>
-
-        <div class="settings-section">
-          <div class="settings-sec-label"><span>Stile schede e viste aperte</span></div>
-          <div class="settings-grid-2">
-            ${[
-          ["floating-pills", "Pillole morbide", "Barra leggera sopra la superficie attiva"],
-          ["vertical-rail", "Colonna viste", "Elenco verticale compatto"],
-          ["keybind-tabs", "Scorciatoie visibili", "Mostra \u23251, \u23252\u2026 accanto a ogni vista"],
-          ["minimal-breadcrumbs", "Essenziale", "Nasconde le schede quando non servono"]
+          ["floating-pills", "Schede compatte", "Barra orizzontale sopra lo stage attivo"],
+          ["vertical-rail", "Elenco verticale", "Colonna viste compatta"],
+          ["keybind-tabs", "Scorciatoie tastiera", "Mostra \u23251, \u23252\u2026 su ogni scheda"],
+          ["minimal-breadcrumbs", "Essenziale", "Solo percorso in alto senza barra schede"]
         ].map(
           ([id, title, sub]) => `
               <button type="button" class="settings-card-opt ${curNav === id ? "active" : ""}" data-set-nav="${id}">
@@ -9852,56 +9606,62 @@ ${cmdOut}minos$ `;
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Ampiezza colonna bolla (${splitPct}%)</span></div>
-          <input type="range" min="30" max="54" value="${splitPct}" class="sys-slider" id="settings-split-slider" />
+          <div class="settings-sec-label"><span>Proporzione colonna sinistra (${splitPct}%)</span></div>
+          <input type="range" min="28" max="52" value="${splitPct}" class="sys-slider" id="settings-split-slider" />
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);margin-top:6px;cursor:pointer;">
             <input type="checkbox" id="settings-voice-hints" ${curVoiceHints ? "checked" : ""} />
-            Mostra suggerimenti vocali \u201CProva a dire\u2026\u201D nella schermata principale
+            Mostra suggerimenti rapidi \u201CProva a dire\u2026\u201D nella panoramica
           </label>
         </div>
       `;
       } else if (tab === "devices") {
         const snap = getSnapshot();
-        const activeBubbles = (snap?.bubbles || []).filter(
+        const activeItems = (snap?.bubbles || []).filter(
           (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
         );
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Archiviazione rimovibile &amp; USB</span></div>
+          <div class="settings-sec-label"><span>Unit\xE0 USB &amp; Archiviazione esterna (udisks2)</span></div>
           <div class="sys-device-row" style="padding:11px 13px;">
             <div class="sys-row-main">
               <span class="usb-icon-box">${DESKTOP_ICONS.usb}</span>
               <div>
                 <div class="sys-row-title">${escapeHtml(usbVol.label)} (${escapeHtml(usbVol.fsType)})</div>
-                <div class="sys-row-sub">${usbVol.mounted ? `${formatBytes(usbVol.freeBytes)} liberi su ${formatBytes(usbVol.totalBytes)} \xB7 ${escapeHtml(usbVol.mountPoint)}` : "Rimossa in sicurezza \u2014 pronta da ricollegare"}</div>
+                <div class="sys-row-sub">${usbVol.mounted ? `${formatBytes(usbVol.freeBytes)} liberi \xB7 ${escapeHtml(usbVol.mountPoint)}` : "Rimossa in sicurezza"}</div>
               </div>
             </div>
-            <button type="button" class="btn" id="settings-usb-toggle">${usbVol.mounted ? "\u23CF Espelli" : "Collega"}</button>
+            <div style="display:flex;gap:6px;">
+              ${usbVol.mounted ? '<button type="button" class="btn" id="settings-usb-open">Apri in File</button>' : ""}
+              <button type="button" class="btn" id="settings-usb-toggle">${usbVol.mounted ? "\u23CF Espelli" : "Collega"}</button>
+            </div>
           </div>
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Dispositivi personali sincronizzati</span></div>
+          <div class="settings-sec-label"><span>Dispositivi sincronizzati</span></div>
           <div class="sys-row-list">
             <div class="sys-device-row"><span class="sys-row-title">Questo computer</span><span class="sys-pill-state" style="color:#7dfce0;">In uso</span></div>
-            <div class="sys-device-row"><span class="sys-row-title">Telefono \xB7 Messaggi, chiamate e foto</span><span class="sys-pill-state">Collegato</span></div>
-            <div class="sys-device-row"><span class="sys-row-title">Portatile studio \xB7 Documenti</span><span class="sys-pill-state">In standby</span></div>
+            <div class="sys-device-row"><span class="sys-row-title">Telefono \xB7 Chiamate, messaggi e fotocamera</span><span class="sys-pill-state">Collegato</span></div>
+            <div class="sys-device-row"><span class="sys-row-title">Portatile studio</span><span class="sys-pill-state">In standby</span></div>
           </div>
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Permessi automatici delle bolle (${activeBubbles.length})</span></div>
+          <div class="settings-sec-label"><span>Attivit\xE0 con permessi attivi (${activeItems.length})</span></div>
           <button type="button" class="btn btn-pop" id="settings-revoke-btn" style="align-self:flex-start;">Sospendi tutti gli accessi automatici</button>
         </div>
       `;
       } else {
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Applicazioni integrate nello Stage Wayland</span></div>
+          <div class="settings-sec-label"><span>Applicazioni Wayland native collegate a MinOS</span></div>
+          <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+            MinOS non reimplementa browser o file manager nel web: apre le vere applicazioni native nello Stage Wayland (<code>labwc</code>) e permette all\u2019agente di affiancarti via MCP o terminale POSIX.
+          </div>
           <div class="settings-grid-2">
-            ${APP_CATALOG.filter((a) => a.id !== "settings").map(
+            ${NATIVE_APP_CATALOG.filter((a) => a.id !== "settings").map(
           (app) => `
-              <button type="button" class="settings-card-opt" data-launch-app="${escapeHtml(app.id)}">
+              <button type="button" class="settings-card-opt" data-launch-native="${escapeHtml(app.id)}">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                   <span class="settings-opt-title">${escapeHtml(app.name)}</span>
                   <span class="source-tag">${escapeHtml(app.badge)}</span>
@@ -9916,17 +9676,17 @@ ${cmdOut}minos$ `;
       const tabTitles = {
         appearance: "Aspetto e Stile",
         layout: "Disposizione e Viste",
-        devices: "Dispositivi e Archiviazione",
-        apps: "Applicazioni"
+        devices: "Dispositivi e USB",
+        apps: "Applicazioni Native"
       };
       settingsBackdropEl.innerHTML = `
       <div class="settings-sheet glass" role="dialog" aria-label="Impostazioni MinOS">
         <aside class="settings-sidebar">
           <div class="settings-brand">Impostazioni MinOS</div>
           <button type="button" class="settings-nav-btn ${tab === "appearance" ? "active" : ""}" data-stab="appearance">${DESKTOP_ICONS.sliders}<span>Aspetto e Stile</span></button>
-          <button type="button" class="settings-nav-btn ${tab === "layout" ? "active" : ""}" data-stab="layout">${DESKTOP_ICONS.sparkles}<span>Disposizione</span></button>
+          <button type="button" class="settings-nav-btn ${tab === "layout" ? "active" : ""}" data-stab="layout">${DESKTOP_ICONS.grid}<span>Disposizione</span></button>
           <button type="button" class="settings-nav-btn ${tab === "devices" ? "active" : ""}" data-stab="devices">${DESKTOP_ICONS.usb}<span>Dispositivi &amp; USB</span></button>
-          <button type="button" class="settings-nav-btn ${tab === "apps" ? "active" : ""}" data-stab="apps">${DESKTOP_ICONS.folder}<span>Applicazioni</span></button>
+          <button type="button" class="settings-nav-btn ${tab === "apps" ? "active" : ""}" data-stab="apps">${DESKTOP_ICONS.window}<span>Applicazioni</span></button>
         </aside>
         <div class="settings-main">
           <div class="settings-head">
@@ -9943,6 +9703,9 @@ ${cmdOut}minos$ `;
           desktopStore.settingsTab = b.dataset.stab;
           renderSettingsSheet();
         };
+      });
+      settingsBackdropEl.querySelectorAll("[data-set-mode]").forEach((b) => {
+        b.onclick = () => setAppearanceMode(b.dataset.setMode);
       });
       settingsBackdropEl.querySelectorAll("[data-set-theme]").forEach((b) => {
         b.onclick = () => {
@@ -9969,11 +9732,6 @@ ${cmdOut}minos$ `;
           if (p) applyUiAdaptation(p.patch, p.reason).then(renderSettingsSheet);
         };
       });
-      settingsBackdropEl.querySelectorAll("[data-set-topo]").forEach((b) => {
-        b.onclick = () => applyUiAdaptation({ layout: { topology: b.dataset.setTopo } }, `Disposizione ${b.dataset.setTopo}`).then(
-          renderSettingsSheet
-        );
-      });
       settingsBackdropEl.querySelectorAll("[data-set-nav]").forEach((b) => {
         b.onclick = () => applyUiAdaptation({ navigation: { lens_nav_style: b.dataset.setNav } }, `Viste ${b.dataset.setNav}`).then(
           renderSettingsSheet
@@ -9998,30 +9756,41 @@ ${cmdOut}minos$ `;
       const undoBtn = settingsBackdropEl.querySelector("#settings-undo-ui");
       if (undoBtn) undoBtn.onclick = () => rollbackUi().then(renderSettingsSheet);
       const resetBtn = settingsBackdropEl.querySelector("#settings-reset-ui");
-      if (resetBtn) resetBtn.onclick = () => resetOriginalOrganicUi().then(renderSettingsSheet);
+      if (resetBtn) {
+        resetBtn.onclick = () => {
+          setAppearanceMode("organic", { announce: false });
+          resetOriginalOrganicUi().then(renderSettingsSheet);
+        };
+      }
+      const usbOpen = settingsBackdropEl.querySelector("#settings-usb-open");
+      if (usbOpen) {
+        usbOpen.onclick = () => {
+          closeSettings();
+          launchNativeAppInActiveActivity("cosmic-files", usbVol.mountPoint, "split_detail");
+        };
+      }
       const usbToggle = settingsBackdropEl.querySelector("#settings-usb-toggle");
       if (usbToggle) {
         usbToggle.onclick = () => {
           if (usbVol.mounted) {
-            ejectVolume(desktopStore, usbVol.id);
+            rpc.call("minosd.usb.eject", { volume_id: usbVol.id }).catch(() => {
+            });
+            ejectUsbVolumeLocal(desktopStore, usbVol.id);
             showToast(`${usbVol.label} rimossa in sicurezza`);
           } else {
-            mountVolume(desktopStore, usbVol.id);
+            mountUsbVolumeLocal(desktopStore, usbVol.id);
             showToast(`${usbVol.label} collegata`);
           }
           renderUsbPill();
           renderSettingsSheet();
-          rerenderStage();
         };
       }
       const revBtn = settingsBackdropEl.querySelector("#settings-revoke-btn");
-      if (revBtn) {
-        revBtn.onclick = () => showToast("Accessi automatici sospesi");
-      }
-      settingsBackdropEl.querySelectorAll("[data-launch-app]").forEach((b) => {
+      if (revBtn) revBtn.onclick = () => showToast("Accessi automatici sospesi");
+      settingsBackdropEl.querySelectorAll("[data-launch-native]").forEach((b) => {
         b.onclick = () => {
           closeSettings();
-          launchAppById(b.dataset.launchApp);
+          launchNativeAppInActiveActivity(b.dataset.launchNative, null, "split_detail");
         };
       });
     }
@@ -10053,9 +9822,10 @@ ${cmdOut}minos$ `;
       const selDayNum = Number(selDate.split("-")[2]) || 20;
       const evDays = new Set(desktopStore.calendarEvents.map((e) => Number(e.date.split("-")[2])));
       const dayEvents = desktopStore.calendarEvents.filter((e) => e.date === selDate);
+      const unreadAlerts = totalUnreadSystemAlerts(desktopStore);
+      const alerts = desktopStore.systemAlerts || [];
       const dows = ["L", "M", "M", "G", "V", "S", "D"];
-      const cells = [];
-      for (let k = 0; k < 1; k++) cells.push("<span></span>");
+      const cells = ["<span></span>"];
       for (let d = 1; d <= 31; d++) {
         const iso = `2026-12-${String(d).padStart(2, "0")}`;
         const cls = [
@@ -10075,9 +9845,9 @@ ${cmdOut}minos$ `;
         ${dows.map((w) => `<span class="cal-dow">${w}</span>`).join("")}
         ${cells.join("")}
       </div>
+
       <div class="sys-pop-label" style="margin-top:2px;">
-        <span>Programma (${dayEvents.length})</span>
-        <button type="button" class="btn" id="cal-open-full" style="padding:3px 9px;font-size:11px;">Apri Calendario</button>
+        <span>Agenda (${dayEvents.length})</span>
       </div>
       <div class="sys-row-list">
         ${dayEvents.length ? dayEvents.map(
@@ -10088,14 +9858,31 @@ ${cmdOut}minos$ `;
                     <span>${escapeHtml(ev.location)}</span>
                   </div>
                   <div class="cal-ev-title">${escapeHtml(ev.title)}</div>
-                  ${ev.canJoinCall ? `<button type="button" class="btn btn-primary" data-join-call="${escapeHtml(ev.id)}" style="align-self:flex-start;padding:4px 10px;font-size:11.5px;margin-top:2px;">Entra nella videochiamata</button>` : ""}
+                  ${ev.canJoinCall ? `<button type="button" class="btn btn-primary" data-join-call="${escapeHtml(ev.id)}" style="align-self:flex-start;padding:4px 10px;font-size:11.5px;margin-top:2px;">Apri call nel Browser</button>` : ""}
                 </div>`
-      ).join("") : '<div style="font-size:12px;color:var(--text-secondary);padding:6px 2px;">Nessun impegno per questa giornata.</div>'}
+      ).join("") : '<div style="font-size:12px;color:var(--text-secondary);padding:4px 2px;">Nessun impegno in programma.</div>'}
       </div>
       <form class="cal-quick-form" id="cal-quick-form">
-        <input type="text" class="cal-quick-input" id="cal-quick-input" placeholder="Nuovo evento (es. 16:30 Call Marta)\u2026" />
+        <input type="text" class="cal-quick-input" id="cal-quick-input" placeholder="Aggiungi impegno (es. 16:30 Call Marta)\u2026" />
         <button type="button" class="btn" id="cal-quick-submit">+</button>
       </form>
+
+      <div class="popover-divider"></div>
+      <div class="sys-pop-label">
+        <span>Avvisi di sistema ${unreadAlerts ? `(${unreadAlerts})` : ""}</span>
+        ${alerts.length ? '<button type="button" class="btn" id="cal-clear-alerts" style="padding:2px 8px;font-size:10.5px;">Segna letti</button>' : ""}
+      </div>
+      <div class="sys-row-list">
+        ${alerts.length ? alerts.map(
+        (a) => `
+                <div class="sys-device-row" style="opacity:${a.read ? "0.62" : "1"};">
+                  <div>
+                    <div class="sys-row-title">${escapeHtml(a.title)}</div>
+                    <div class="sys-row-sub">${escapeHtml(a.source)} \xB7 ${escapeHtml(a.time)} \u2014 ${escapeHtml(a.body)}</div>
+                  </div>
+                </div>`
+      ).join("") : '<div style="font-size:11.5px;color:var(--text-muted);">Nessun avviso di sistema.</div>'}
+      </div>
     `;
       calendarDrawerEl.querySelectorAll("[data-cal-date]").forEach((b) => {
         b.onclick = (ev) => {
@@ -10104,17 +9891,21 @@ ${cmdOut}minos$ `;
           renderCalendarDrawer();
         };
       });
-      calendarDrawerEl.querySelector("#cal-open-full").onclick = () => {
-        closeCalendarDrawer();
-        openStageApp("app-calendar");
-      };
       calendarDrawerEl.querySelectorAll("[data-join-call]").forEach((b) => {
         b.onclick = () => {
           const ev = desktopStore.calendarEvents.find((x) => x.id === b.dataset.joinCall);
           closeCalendarDrawer();
-          startVideoCall(ev?.title || "Videochiamata", ev?.participants || ["Davide R."]);
+          launchNativeAppInActiveActivity("chromium", ev?.url || "https://meet.jit.si/minos-call", "split_detail");
         };
       });
+      const clearAlertsBtn = calendarDrawerEl.querySelector("#cal-clear-alerts");
+      if (clearAlertsBtn) {
+        clearAlertsBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          markAllSystemAlertsRead(desktopStore);
+          renderCalendarDrawer();
+        };
+      }
       const addEvNow = () => {
         const inp = calendarDrawerEl.querySelector("#cal-quick-input");
         const raw = inp?.value?.trim();
@@ -10122,14 +9913,8 @@ ${cmdOut}minos$ `;
         const m = raw.match(/^(\d{1,2}:\d{2})\s+(.+)$/);
         const time = m ? m[1].padStart(5, "0") : "16:30";
         const title = m ? m[2] : raw;
-        addCalendarEvent(desktopStore, {
-          title,
-          time,
-          endTime: "17:00",
-          canJoinCall: /call|meet|riunione|video/i.test(title)
-        });
+        addCalendarEvent(desktopStore, { title, time, endTime: "17:00" });
         renderCalendarDrawer();
-        rerenderStage();
         showToast(`Aggiunto in agenda: ${title}`);
       };
       calendarDrawerEl.querySelector("#cal-quick-submit").onclick = addEvNow;
@@ -10140,7 +9925,7 @@ ${cmdOut}minos$ `;
     }
     function updateCommsBadge() {
       const pip = document.getElementById("comms-unread-pip");
-      if (pip) pip.hidden = totalUnreadComms(desktopStore) === 0;
+      if (pip) pip.hidden = totalUnreadHumanComms(desktopStore) === 0;
     }
     function closeCommsPopover() {
       desktopStore.commsPopoverOpen = false;
@@ -10165,15 +9950,15 @@ ${cmdOut}minos$ `;
       const missed = desktopStore.callLogs.filter((c) => c.kind === "missed");
       commsPopoverEl.innerHTML = `
       <div class="sys-pop-label">
-        <span>Messaggi &amp; Chiamate</span>
-        <button type="button" class="btn" id="comms-open-stage" style="padding:3px 9px;font-size:11px;">Apri tutto</button>
+        <span>Persone \xB7 Chat &amp; Chiamate</span>
+        <span>Telefono collegato</span>
       </div>
       ${missed.length ? `<div class="sys-device-row" style="border-color:rgba(251,113,133,0.35);background:rgba(244,63,94,0.09);">
               <div>
                 <div class="sys-row-title" style="color:#fda4af;">Chiamata persa \xB7 ${escapeHtml(missed[0].contact)}</div>
                 <div class="sys-row-sub">${escapeHtml(missed[0].time)} \xB7 ${escapeHtml(missed[0].via)}</div>
               </div>
-              <button type="button" class="btn btn-primary" data-call-contact="${escapeHtml(missed[0].contact)}" style="padding:4px 10px;font-size:11.5px;">Richiama</button>
+              <button type="button" class="btn btn-primary" data-call-back="${escapeHtml(missed[0].contact)}" style="padding:4px 10px;font-size:11.5px;">Richiama</button>
             </div>` : ""}
       <div class="sys-row-list">
         ${desktopStore.commsThreads.map((th) => {
@@ -10188,39 +9973,34 @@ ${cmdOut}minos$ `;
                     <div class="sys-row-sub">${escapeHtml(th.channel)} \xB7 ${escapeHtml(th.time)}</div>
                   </div>
                 </div>
-                <button type="button" class="btn" data-open-thread="${escapeHtml(th.id)}" style="padding:3px 8px;font-size:11px;">Apri</button>
+                <button type="button" class="btn" data-open-chat-app="${escapeHtml(th.id)}" style="padding:3px 8px;font-size:11px;">Apri app</button>
               </div>
               <div style="font-size:12px;color:var(--text-secondary);line-height:1.38;">${escapeHtml(last?.text || "")}</div>
               <div class="comms-reply-row">
-                <input type="text" class="cal-quick-input" data-reply-input="${escapeHtml(th.id)}" placeholder="Rispondi a ${escapeHtml(th.contact)}\u2026" />
+                <input type="text" class="cal-quick-input" data-reply-input="${escapeHtml(th.id)}" placeholder="Risposta rapida a ${escapeHtml(th.contact)}\u2026" />
                 <button type="button" class="btn btn-primary" data-reply-send="${escapeHtml(th.id)}" style="padding:5px 10px;font-size:11.5px;">Invia</button>
               </div>
             </div>`;
       }).join("")}
       </div>
     `;
-      commsPopoverEl.querySelector("#comms-open-stage").onclick = () => {
-        closeCommsPopover();
-        openStageApp("app-comms");
-      };
-      commsPopoverEl.querySelectorAll("[data-call-contact]").forEach((b) => {
+      commsPopoverEl.querySelectorAll("[data-call-back]").forEach((b) => {
         b.onclick = () => {
           desktopStore.callLogs.forEach((c) => {
             if (c.kind === "missed") c.kind = "incoming";
           });
           updateCommsBadge();
           closeCommsPopover();
-          startVideoCall(`Chiamata con ${b.dataset.callContact}`, [b.dataset.callContact]);
+          showToast(`Chiamata avviata verso ${b.dataset.callBack} tramite Telefono`);
         };
       });
-      commsPopoverEl.querySelectorAll("[data-open-thread]").forEach((b) => {
+      commsPopoverEl.querySelectorAll("[data-open-chat-app]").forEach((b) => {
         b.onclick = () => {
-          desktopStore.activeCommsThreadId = b.dataset.openThread;
-          const th = desktopStore.commsThreads.find((t) => t.id === b.dataset.openThread);
+          const th = desktopStore.commsThreads.find((t) => t.id === b.dataset.openChatApp);
           if (th) th.unread = 0;
           updateCommsBadge();
           closeCommsPopover();
-          openStageApp("app-comms");
+          launchNativeAppInActiveActivity("chromium", th?.appUrl || "https://web.whatsapp.com", "split_detail");
         };
       });
       commsPopoverEl.querySelectorAll("[data-reply-send]").forEach((b) => {
@@ -10233,8 +10013,7 @@ ${cmdOut}minos$ `;
           sendCommsReply(desktopStore, tid, val);
           updateCommsBadge();
           renderCommsPopover();
-          rerenderStage();
-          showToast(`Messaggio inviato a ${th?.contact || "contatto"}`);
+          showToast(`Inviato a ${th?.contact || "contatto"}`);
         };
         b.onclick = sendNow;
         inp?.addEventListener("keydown", (ev) => {
@@ -10245,61 +10024,56 @@ ${cmdOut}minos$ `;
         });
       });
     }
-    function handleDropFileToUsb(fileId) {
-      const res = copyFileToVolume(desktopStore, fileId);
+    function handleUsbCopy(filePathOrName) {
+      const vol = desktopStore.volumes.find((v) => v.mounted);
+      if (!vol) {
+        showToast("Nessuna chiavetta USB collegata");
+        return;
+      }
+      rpc.call("minosd.usb.copy", { source_path: filePathOrName, volume_id: vol.id }).catch(() => {
+      });
+      const res = stageCopyToUsbVolume(desktopStore, filePathOrName);
       if (!res.ok) {
         showToast(res.error);
         return;
       }
       renderUsbPill();
-      rerenderStage();
-      if (res.alreadyOnUsb) {
-        showToast(`${res.file.name} \xE8 gi\xE0 sulla chiavetta`);
-      } else {
-        showToast(
-          `${res.file.name} copiato su ${res.volume.label}`,
-          res.undo ? () => {
-            res.undo();
-            renderUsbPill();
-            rerenderStage();
-          } : null
-        );
-      }
+      showToast(`${res.fileName} copiato su ${res.volume.label}`, res.undo ? () => {
+        res.undo();
+        renderUsbPill();
+      } : null);
     }
     function renderUsbPill() {
       if (!usbPillEl) return;
-      const vol = desktopStore.volumes[0];
-      if (!vol || !vol.mounted) {
+      const vol = desktopStore.volumes.find((v) => v.mounted);
+      if (!vol) {
         usbPillEl.hidden = true;
         return;
       }
-      const usbCount = desktopStore.files.filter((f) => f.volumeId === vol.id).length;
       usbPillEl.hidden = false;
       usbPillEl.innerHTML = `
       <span class="usb-icon-box">${DESKTOP_ICONS.usb}</span>
       <div>
         <div class="usb-meta-title">${escapeHtml(vol.label)}</div>
-        <div class="usb-meta-sub">${formatBytes(vol.freeBytes)} liberi \xB7 ${usbCount} file</div>
+        <div class="usb-meta-sub">${formatBytes(vol.freeBytes)} liberi \xB7 ${vol.fileNames.length} file</div>
       </div>
-      <button type="button" class="usb-eject-btn" id="usb-pill-eject" title="Espelli in sicurezza">${DESKTOP_ICONS.eject}</button>
+      <button type="button" class="usb-eject-btn" id="usb-pill-eject" title="Espelli in sicurezza (udisksctl)">${DESKTOP_ICONS.eject}</button>
     `;
       usbPillEl.onclick = (e) => {
         if (e.target.closest("#usb-pill-eject")) return;
-        desktopStore.filesFilter = "recent";
-        desktopStore.filesSplitUsb = true;
-        openStageApp("app-files");
+        launchNativeAppInActiveActivity("cosmic-files", vol.mountPoint, "split_detail");
       };
       const ej = usbPillEl.querySelector("#usb-pill-eject");
       if (ej) {
         ej.onclick = (e) => {
           e.stopPropagation();
-          ejectVolume(desktopStore, vol.id);
+          rpc.call("minosd.usb.eject", { volume_id: vol.id }).catch(() => {
+          });
+          ejectUsbVolumeLocal(desktopStore, vol.id);
           renderUsbPill();
-          rerenderStage();
           showToast(`${vol.label} rimossa in sicurezza`, () => {
-            mountVolume(desktopStore, vol.id);
+            mountUsbVolumeLocal(desktopStore, vol.id);
             renderUsbPill();
-            rerenderStage();
           });
         };
       }
@@ -10313,24 +10087,9 @@ ${cmdOut}minos$ `;
       usbPillEl.addEventListener("drop", (e) => {
         e.preventDefault();
         usbPillEl.classList.remove("drag-over");
-        const fid = e.dataTransfer?.getData("text/minos-file-id") || e.dataTransfer?.getData("text/plain");
-        if (fid) handleDropFileToUsb(fid);
+        const fpath = e.dataTransfer?.getData("text/minos-file-path") || e.dataTransfer?.getData("text/plain");
+        if (fpath) handleUsbCopy(fpath);
       });
-    }
-    function launchAppById(appId, opts = {}) {
-      if (appId === "settings") {
-        openSettings("appearance");
-        return;
-      }
-      if (opts.fileId) {
-        desktopStore.activeFileId = opts.fileId;
-      }
-      if (appId === "youtube") {
-        desktopStore.media.playing = true;
-        desktopStore.media.pipActive = false;
-        renderPipWindow();
-      }
-      openStageApp(`app-${appId}`);
     }
     function executeLauncherSelection(item) {
       if (!item) return false;
@@ -10339,37 +10098,12 @@ ${cmdOut}minos$ `;
         omniInputEl.value = "";
         omniInputEl.dispatchEvent(new Event("input"));
       }
-      if (item.type === "app") {
-        launchAppById(item.appId);
+      if (item.type === "settings") {
+        openSettings("appearance");
         return true;
       }
-      if (item.type === "file") {
-        desktopStore.activeFileId = item.fileId;
-        launchAppById(item.appId, { fileId: item.fileId });
-        return true;
-      }
-      if (item.type === "media") {
-        desktopStore.media.activeVideoId = item.videoId;
-        desktopStore.media.customYoutubeUrl = null;
-        desktopStore.media.playing = true;
-        desktopStore.media.pipActive = false;
-        renderPipWindow();
-        openStageApp("app-youtube");
-        return true;
-      }
-      if (item.type === "youtube-url") {
-        desktopStore.media.customYoutubeUrl = item.url;
-        desktopStore.media.customTitle = item.url;
-        desktopStore.media.playing = true;
-        desktopStore.media.pipActive = false;
-        renderPipWindow();
-        openStageApp("app-youtube");
-        return true;
-      }
-      if (item.type === "url") {
-        desktopStore.browser.url = item.url;
-        desktopStore.browser.title = item.url.replace(/^https?:\/\//, "");
-        openStageApp("app-browser");
+      if (item.type === "native-app") {
+        launchNativeAppInActiveActivity(item.appId, item.target, item.stageSlot || "split_detail");
         return true;
       }
       return false;
@@ -10454,796 +10188,65 @@ ${cmdOut}minos$ `;
         }
       });
     }
-    function currentMediaVideo() {
-      return MEDIA_CATALOG.find((m) => m.id === desktopStore.media.activeVideoId) || MEDIA_CATALOG[0];
-    }
-    function drawProceduralVideoFrame(canvas, nowMs) {
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const w = canvas.width;
-      const h = canvas.height;
-      const vid = currentMediaVideo();
-      const t = desktopStore.media.playing ? nowMs * 12e-4 : desktopStore.media.progressSec * 0.05;
-      const grad = ctx.createLinearGradient(0, 0, w, h);
-      grad.addColorStop(0, "#070b18");
-      grad.addColorStop(0.55, "#0f172a");
-      grad.addColorStop(1, "#1e1b4b");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-      vid.palette.forEach((hex, idx) => {
-        const cx = w * (0.3 + 0.22 * idx + Math.sin(t * (0.8 + idx * 0.3) + idx * 2) * 0.16);
-        const cy = h * (0.48 + Math.cos(t * (0.7 + idx * 0.25) + idx) * 0.22);
-        const r = Math.min(w, h) * (0.42 + idx * 0.08);
-        const rg = ctx.createRadialGradient(cx, cy, 4, cx, cy, r);
-        rg.addColorStop(0, `${hex}aa`);
-        rg.addColorStop(0.55, `${hex}33`);
-        rg.addColorStop(1, "transparent");
-        ctx.fillStyle = rg;
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.fill();
-      });
-      ctx.strokeStyle = "rgba(255,255,255,0.22)";
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      for (let x = 0; x <= w; x += 8) {
-        const y = h * 0.56 + Math.sin(x * 0.018 + t * 2.4) * (h * 0.07) + Math.cos(x * 0.032 - t * 1.7) * (h * 0.04);
-        if (x === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-    }
-    function ensureMediaLoop() {
-      if (mediaAnimFrame) return;
-      let lastSecTick = performance.now();
-      const tick = (now) => {
-        const stageCanvas = document.getElementById("stage-media-canvas");
-        const pipCanvas = document.getElementById("pip-media-canvas");
-        if (!stageCanvas && (!desktopStore.media.pipActive || !pipCanvas)) {
-          mediaAnimFrame = null;
-          return;
-        }
-        if (desktopStore.media.playing && now - lastSecTick >= 1e3) {
-          const vid = currentMediaVideo();
-          desktopStore.media.progressSec = (desktopStore.media.progressSec + 1) % vid.durationSec;
-          lastSecTick = now;
-          const timeEl = document.getElementById("media-time-label");
-          if (timeEl) timeEl.textContent = `${fmtSec(desktopStore.media.progressSec)} / ${vid.durationLabel}`;
-        }
-        if (stageCanvas) drawProceduralVideoFrame(stageCanvas, now);
-        if (desktopStore.media.pipActive && pipCanvas) drawProceduralVideoFrame(pipCanvas, now);
-        mediaAnimFrame = requestAnimationFrame(tick);
-      };
-      mediaAnimFrame = requestAnimationFrame(tick);
-    }
-    function fmtSec(s) {
-      const m = Math.floor(s / 60);
-      const r = Math.floor(s % 60);
-      return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
-    }
-    function syncMediaPipOnViewChange() {
-      const view = getCurrentDetailView();
-      const inDetail = isInDetailMode();
-      const onMediaStage = inDetail && (view === "app-youtube" || view === "app-call");
-      if (!onMediaStage && (desktopStore.media.playing || desktopStore.activeCall)) {
-        desktopStore.media.pipActive = true;
-      } else if (onMediaStage) {
-        desktopStore.media.pipActive = false;
-      }
-      renderPipWindow();
-    }
-    function renderPipWindow() {
-      if (!pipWindowEl) return;
-      if (!desktopStore.media.pipActive) {
-        pipWindowEl.hidden = true;
-        return;
-      }
-      const isCall = Boolean(desktopStore.activeCall);
-      const vid = currentMediaVideo();
-      const title = isCall ? desktopStore.activeCall.title : desktopStore.media.customTitle || vid.title;
-      pipWindowEl.hidden = false;
-      if (desktopStore.media.pipX !== null && desktopStore.media.pipY !== null) {
-        pipWindowEl.style.left = `${desktopStore.media.pipX}px`;
-        pipWindowEl.style.top = `${desktopStore.media.pipY}px`;
-        pipWindowEl.style.right = "auto";
-        pipWindowEl.style.bottom = "auto";
-      }
-      pipWindowEl.innerHTML = `
-      <canvas class="pip-canvas" id="pip-media-canvas" width="384" height="216"></canvas>
-      <div class="pip-chrome">
-        <div class="pip-top-row">
-          <span class="source-tag" style="background:rgba(10,16,30,0.75);color:#7dfce0;">${isCall ? "In chiamata" : "Picture-in-Picture"}</span>
-          <div style="display:flex;gap:5px;">
-            <button type="button" class="pip-icon-btn" id="pip-expand-btn" title="Torna a schermo intero">\u2922</button>
-            <button type="button" class="pip-icon-btn" id="pip-close-btn" title="Chiudi">\xD7</button>
-          </div>
-        </div>
-        <div class="pip-bottom-row">
-          <div class="pip-title">${escapeHtml(title)}</div>
-          ${isCall ? '<button type="button" class="pip-icon-btn" id="pip-endcall-btn" style="background:rgba(244,63,94,0.8);">Chiudi call</button>' : `<button type="button" class="pip-icon-btn" id="pip-play-btn">${desktopStore.media.playing ? "\u275A\u275A" : "\u25B6"}</button>`}
-        </div>
-      </div>
-    `;
-      pipWindowEl.querySelector("#pip-expand-btn").onclick = (e) => {
-        e.stopPropagation();
-        desktopStore.media.pipActive = false;
-        renderPipWindow();
-        openStageApp(isCall ? "app-call" : "app-youtube");
-      };
-      pipWindowEl.querySelector("#pip-close-btn").onclick = (e) => {
-        e.stopPropagation();
-        desktopStore.media.pipActive = false;
-        desktopStore.media.playing = false;
-        desktopStore.activeCall = null;
-        renderPipWindow();
-      };
-      const playBtn = pipWindowEl.querySelector("#pip-play-btn");
-      if (playBtn) {
-        playBtn.onclick = (e) => {
-          e.stopPropagation();
-          desktopStore.media.playing = !desktopStore.media.playing;
-          renderPipWindow();
-          ensureMediaLoop();
-        };
-      }
-      const endCallBtn = pipWindowEl.querySelector("#pip-endcall-btn");
-      if (endCallBtn) {
-        endCallBtn.onclick = (e) => {
-          e.stopPropagation();
-          desktopStore.activeCall = null;
-          desktopStore.media.pipActive = false;
-          renderPipWindow();
-          showToast("Chiamata terminata");
-        };
-      }
-      ensureMediaLoop();
-    }
-    if (pipWindowEl) {
-      const pipDrag = { active: false, sx: 0, sy: 0, ox: 0, oy: 0 };
-      pipWindowEl.addEventListener("pointerdown", (e) => {
-        if (e.target.closest("button")) return;
-        const r = pipWindowEl.getBoundingClientRect();
-        Object.assign(pipDrag, { active: true, sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top });
-        pipWindowEl.setPointerCapture(e.pointerId);
-      });
-      pipWindowEl.addEventListener("pointermove", (e) => {
-        if (!pipDrag.active) return;
-        const nx = Math.max(12, Math.min(window.innerWidth - 344, pipDrag.ox + (e.clientX - pipDrag.sx)));
-        const ny = Math.max(54, Math.min(window.innerHeight - 210, pipDrag.oy + (e.clientY - pipDrag.sy)));
-        desktopStore.media.pipX = nx;
-        desktopStore.media.pipY = ny;
-        pipWindowEl.style.left = `${nx}px`;
-        pipWindowEl.style.top = `${ny}px`;
-        pipWindowEl.style.right = "auto";
-        pipWindowEl.style.bottom = "auto";
-      });
-      pipWindowEl.addEventListener("pointerup", () => {
-        pipDrag.active = false;
-      });
-    }
-    function startVideoCall(title, participants = ["Davide R."]) {
-      desktopStore.activeCall = {
-        title,
-        participants,
-        muted: false,
-        cameraOn: true,
-        startedAtMs: Date.now()
-      };
-      desktopStore.media.pipActive = false;
-      renderPipWindow();
-      openStageApp("app-call");
-    }
     function setFullStage(enabled) {
       desktopStore.fullStage = Boolean(enabled);
       document.body.classList.toggle("mode-full-stage", desktopStore.fullStage);
       if (stageExpandBtn) {
-        stageExpandBtn.innerHTML = desktopStore.fullStage ? "\u2921 Riduci a fianco" : "\u2922 Tutto schermo";
+        stageExpandBtn.innerHTML = desktopStore.fullStage ? "\u2921 Affianca" : "\u2922 Tutto schermo";
       }
     }
     if (stageExpandBtn) {
       stageExpandBtn.onclick = () => setFullStage(!desktopStore.fullStage);
     }
-    function renderDockedStage(viewId, mountContainer, currentRoomId) {
-      const usbVol = desktopStore.volumes[0];
-      const usbMounted = Boolean(usbVol?.mounted);
-      if (viewId === "app-files") {
-        const fFilter = desktopStore.filesFilter;
-        const visibleFiles = desktopStore.files.filter((f) => {
-          if (f.volumeId && !usbMounted) return false;
-          if (fFilter === "room") return f.roomId === currentRoomId && !f.volumeId;
-          if (fFilter === "phone") return f.location === "phone";
-          if (fFilter === "usb") return Boolean(f.volumeId);
-          return !f.volumeId || fFilter === "recent";
-        });
-        const usbFiles = desktopStore.files.filter((f) => f.volumeId === usbVol?.id);
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              ${[
-          ["recent", "Recenti"],
-          ["room", "Questa stanza"],
-          ["phone", "Dal Telefono"],
-          ...usbMounted ? [["usb", `Chiavetta (${usbFiles.length})`]] : []
-        ].map(
-          ([id, lbl]) => `<button type="button" class="btn ${fFilter === id ? "btn-primary" : ""}" data-ffilter="${id}">${escapeHtml(lbl)}</button>`
-        ).join("")}
-            </div>
-            <div class="docked-toolbar-group">
-              ${usbMounted ? `<button type="button" class="btn ${desktopStore.filesSplitUsb ? "btn-primary" : ""}" id="files-toggle-split">Affianca Chiavetta USB</button>
-                     <button type="button" class="btn" id="files-eject-usb">\u23CF Espelli USB</button>` : `<button type="button" class="btn" id="files-mount-usb">+ Collega Chiavetta USB</button>`}
-            </div>
+    function renderNativeAppStageAnchor(appSession, activity, mountContainer) {
+      const slotLabels = {
+        split_detail: "Affiancata nello Stage (labwc)",
+        full_stage: "Schermo intero Wayland",
+        corner_pip: "Picture-in-Picture in angolo (always-on-top)"
+      };
+      const cmdPreview = [appSession.exec_program, ...appSession.exec_args || []].join(" ");
+      mountContainer.innerHTML = `
+      <div class="native-stage-anchor">
+        <div class="docked-toolbar">
+          <div class="docked-toolbar-group">
+            <span class="app-pill-badge">Finestra Wayland nativa \xB7 ${escapeHtml(appSession.app_name)}</span>
+            <span class="source-tag">${escapeHtml(slotLabels[appSession.stage_slot] || appSession.stage_slot)}</span>
           </div>
+          <div class="docked-toolbar-group">
+            <button type="button" class="btn ${appSession.stage_slot === "split_detail" ? "btn-primary" : ""}" data-wslot="split_detail">Affianca</button>
+            <button type="button" class="btn ${appSession.stage_slot === "full_stage" ? "btn-primary" : ""}" data-wslot="full_stage">\u2922 Tutto schermo</button>
+            <button type="button" class="btn ${appSession.stage_slot === "corner_pip" ? "btn-primary" : ""}" data-wslot="corner_pip">Angolo PiP</button>
+            <button type="button" class="btn btn-pop" id="native-close-win">Chiudi finestra</button>
+          </div>
+        </div>
 
-          <div class="files-layout ${usbMounted && desktopStore.filesSplitUsb ? "is-split-usb" : ""}">
-            <div class="files-grid">
-              ${visibleFiles.map((f) => {
-          const appName = APP_CATALOG.find((a) => a.id === f.appId)?.name || "Apri";
-          return `
-                  <div class="file-item-card" draggable="true" data-file-drag="${escapeHtml(f.id)}">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                      <span class="launcher-icon" style="width:28px;height:28px;">${DESKTOP_ICONS[f.kind === "image" ? "image" : f.kind === "vector" ? "vector" : f.kind]}</span>
-                      <span class="source-tag">${escapeHtml(f.deviceLabel)}</span>
-                    </div>
-                    <div style="font-size:13.5px;font-weight:580;word-break:break-word;">${escapeHtml(f.name)}</div>
-                    <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.35;">${escapeHtml(f.summary)}</div>
-                    <div style="font-size:11px;color:var(--text-muted);">${formatBytes(f.sizeBytes)} \xB7 ${escapeHtml(f.modifiedLabel)}</div>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:4px;">
-                      <button type="button" class="btn btn-primary" data-open-file="${escapeHtml(f.id)}" style="padding:4px 10px;font-size:11.5px;">Apri in ${escapeHtml(appName)}</button>
-                      ${usbMounted && !f.volumeId ? `<button type="button" class="btn" data-copy-usb="${escapeHtml(f.id)}" style="padding:4px 9px;font-size:11.5px;">\u2192 USB</button>` : ""}
-                    </div>
-                  </div>`;
-        }).join("")}
-            </div>
-
-            ${usbMounted && desktopStore.filesSplitUsb ? `<div class="usb-drop-pane" id="usb-split-dropzone">
-                    <div style="display:flex;justify-content:space-between;align-items:center;">
-                      <div>
-                        <div style="font-size:13.5px;font-weight:600;">${escapeHtml(usbVol.label)}</div>
-                        <div style="font-size:11.5px;color:var(--text-secondary);">${formatBytes(usbVol.freeBytes)} disponibili su ${formatBytes(usbVol.totalBytes)}</div>
-                      </div>
-                      <span class="app-pill-badge">${escapeHtml(usbVol.fsType)}</span>
-                    </div>
-                    <div style="font-size:11.5px;color:var(--text-muted);">Trascina qui un file per copiarlo sulla chiavetta.</div>
-                    <div class="sys-row-list">
-                      ${usbFiles.map(
-          (uf) => `
-                        <div class="sys-device-row">
-                          <div>
-                            <div class="sys-row-title">${escapeHtml(uf.name)}</div>
-                            <div class="sys-row-sub">${formatBytes(uf.sizeBytes)} \xB7 ${escapeHtml(uf.modifiedLabel)}</div>
-                          </div>
-                          <button type="button" class="btn" data-open-file="${escapeHtml(uf.id)}" style="padding:3px 9px;font-size:11px;">Apri</button>
-                        </div>`
-        ).join("")}
-                    </div>
-                  </div>` : ""}
+        <div class="native-window-viewport">
+          <div class="native-win-icon">${DESKTOP_ICONS.window}</div>
+          <div class="native-win-title">${escapeHtml(appSession.app_name)}</div>
+          <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>
+          <div class="native-win-desc">
+            ${appSession.spawn_mode === "wayland_spawned" ? `Processo Wayland attivo (PID ${escapeHtml(appSession.pid)}) ancorato dal compositore in quest\u2019area.` : `In sessione Wayland (<code>labwc</code>), il compositore posiziona qui la vera finestra nativa di <strong>${escapeHtml(appSession.app_name)}</strong> senza bordi.`}
+          </div>
+          <div class="native-context-strip">
+            <span>Contesto agente attivo:</span>
+            <code>${escapeHtml(appSession.target || appSession.workspace_dir)}</code>
+            <span>\xB7</span>
+            <span>${appSession.supports_mcp ? " Ponte MCP diretto (craft.*)" : "Operazioni file via bash / POSIX"}</span>
           </div>
         </div>
-      `;
-        mountContainer.querySelectorAll("[data-ffilter]").forEach((b) => {
-          b.onclick = () => {
-            desktopStore.filesFilter = b.dataset.ffilter;
-            rerenderStage();
-          };
-        });
-        const splitBtn = mountContainer.querySelector("#files-toggle-split");
-        if (splitBtn) {
-          splitBtn.onclick = () => {
-            desktopStore.filesSplitUsb = !desktopStore.filesSplitUsb;
-            rerenderStage();
-          };
-        }
-        const ejBtn = mountContainer.querySelector("#files-eject-usb");
-        if (ejBtn) {
-          ejBtn.onclick = () => {
-            ejectVolume(desktopStore, usbVol.id);
-            renderUsbPill();
-            rerenderStage();
-            showToast(`${usbVol.label} rimossa in sicurezza`);
-          };
-        }
-        const mntBtn = mountContainer.querySelector("#files-mount-usb");
-        if (mntBtn) {
-          mntBtn.onclick = () => {
-            mountVolume(desktopStore);
-            desktopStore.filesSplitUsb = true;
-            renderUsbPill();
-            rerenderStage();
-            showToast("Chiavetta Kingston collegata");
-          };
-        }
-        mountContainer.querySelectorAll("[data-open-file]").forEach((b) => {
-          b.onclick = () => {
-            const f = desktopStore.files.find((x) => x.id === b.dataset.openFile);
-            if (f) launchAppById(f.appId, { fileId: f.id });
-          };
-        });
-        mountContainer.querySelectorAll("[data-copy-usb]").forEach((b) => {
-          b.onclick = () => handleDropFileToUsb(b.dataset.copyUsb);
-        });
-        mountContainer.querySelectorAll("[data-file-drag]").forEach((card) => {
-          card.addEventListener("dragstart", (ev) => {
-            ev.dataTransfer?.setData("text/minos-file-id", card.dataset.fileDrag);
-            ev.dataTransfer?.setData("text/plain", card.dataset.fileDrag);
-          });
-        });
-        const dz = mountContainer.querySelector("#usb-split-dropzone");
-        if (dz) {
-          dz.addEventListener("dragover", (ev) => {
-            ev.preventDefault();
-            dz.classList.add("drag-over");
-          });
-          dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
-          dz.addEventListener("drop", (ev) => {
-            ev.preventDefault();
-            dz.classList.remove("drag-over");
-            const fid = ev.dataTransfer?.getData("text/minos-file-id") || ev.dataTransfer?.getData("text/plain");
-            if (fid) handleDropFileToUsb(fid);
-          });
-        }
-        return;
-      }
-      if (viewId === "app-wordcraft") {
-        const file = desktopStore.files.find((f) => f.id === desktopStore.activeFileId && f.appId === "wordcraft") || desktopStore.files.find((f) => f.appId === "wordcraft");
-        const d = file.docData;
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              <span class="app-pill-badge">WordCraft \xB7 Superficie Wayland</span>
-              <span style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(file.name)}</span>
-            </div>
-            <div class="docked-toolbar-group">
-              <button type="button" class="btn" id="wc-add-row">+ Riga tabella</button>
-              ${usbMounted ? `<button type="button" class="btn" id="wc-save-usb">Copia su USB</button>` : ""}
-              <button type="button" class="btn btn-primary" id="wc-save">Salva</button>
-            </div>
-          </div>
-          <div class="wordcraft-page" contenteditable="true" id="wc-editor" spellcheck="false">
-            <h3>${escapeHtml(d.heading)}</h3>
-            <div class="wordcraft-lead">${escapeHtml(d.lead)}</div>
-            ${d.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}
-            <table class="wordcraft-table">
-              <thead><tr>${d.table[0].map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>
-              <tbody>
-                ${d.table.slice(1).map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}
-              </tbody>
-            </table>
-          </div>
-          <div style="font-size:11.5px;color:var(--text-muted);">Puoi scrivere direttamente nel foglio oppure chiedere a MinOS qui sotto (es. \u201Caggiungi una riga alla tabella\u201D).</div>
-        </div>
-      `;
-        mountContainer.querySelector("#wc-add-row").onclick = () => {
-          d.table.push(["Nuova voce", "\u2014", "Inclusa"]);
-          rerenderStage();
+      </div>
+    `;
+      mountContainer.querySelectorAll("[data-wslot]").forEach((b) => {
+        b.onclick = () => {
+          const nextSlot = b.dataset.wslot;
+          setFullStage(nextSlot === "full_stage");
+          setNativeAppSlot(activity, appSession.session_id, nextSlot);
         };
-        const usbBtn = mountContainer.querySelector("#wc-save-usb");
-        if (usbBtn) usbBtn.onclick = () => handleDropFileToUsb(file.id);
-        mountContainer.querySelector("#wc-save").onclick = () => {
-          const h3 = mountContainer.querySelector("#wc-editor h3");
-          if (h3) d.heading = h3.textContent.trim() || d.heading;
-          file.modifiedLabel = "Adesso \xB7 Salvato";
-          showToast(`${file.name} salvato`);
-        };
-        return;
-      }
-      if (viewId === "app-pdfcraft") {
-        const file = desktopStore.files.find((f) => f.id === desktopStore.activeFileId && f.appId === "pdfcraft") || desktopStore.files.find((f) => f.appId === "pdfcraft");
-        const pd = file.pdfData;
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              <span class="app-pill-badge">PdfCraft \xB7 Superficie Wayland</span>
-              <span style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(file.name)} \xB7 ${pd.pages} pag.</span>
-            </div>
-            <div class="docked-toolbar-group">
-              <button type="button" class="btn ${pd.highlight ? "btn-primary" : ""}" id="pc-hl">Evidenzia</button>
-              <button type="button" class="btn ${pd.compressed ? "btn-primary" : ""}" id="pc-comp">Comprimi</button>
-              <button type="button" class="btn ${pd.signed ? "btn-primary" : ""}" id="pc-sign">Firma</button>
-              ${usbMounted ? `<button type="button" class="btn" id="pc-usb">\u2192 Chiavetta USB</button>` : ""}
-            </div>
-          </div>
-          <div class="pdf-page" draggable="true" id="pc-draggable-pdf" style="max-width:560px;margin:0 auto;width:100%;cursor:grab;">
-            <div class="pdf-page-head"><span>${escapeHtml(file.name)}</span><span>${pd.compressed ? "Ottimizzato (\u221274%)" : formatBytes(file.sizeBytes)}</span></div>
-            <div style="font-size:16px;font-weight:700;margin:4px 0;">Riepilogo documento</div>
-            ${pd.rows.map(
-          (r) => `<div class="pdf-row ${pd.highlight && r.highlight ? "highlighted" : ""}"><span>${escapeHtml(r.label)}</span><strong>${escapeHtml(r.val)}</strong></div>`
-        ).join("")}
-            <div class="pdf-row total"><span>Totale</span><span>${escapeHtml(pd.total)}</span></div>
-            ${pd.signed ? '<div class="pdf-signature">Carlo A. Venditti \u2014 Firmato digitalmente</div>' : ""}
-          </div>
-          <div style="font-size:11.5px;color:var(--text-muted);text-align:center;">Suggerimento: puoi trascinare il foglio direttamente sulla Chiavetta Kingston in basso a sinistra.</div>
-        </div>
-      `;
-        mountContainer.querySelector("#pc-hl").onclick = () => {
-          pd.highlight = !pd.highlight;
-          rerenderStage();
-        };
-        mountContainer.querySelector("#pc-comp").onclick = () => {
-          pd.compressed = !pd.compressed;
-          rerenderStage();
-        };
-        mountContainer.querySelector("#pc-sign").onclick = () => {
-          pd.signed = !pd.signed;
-          rerenderStage();
-        };
-        const usbBtn = mountContainer.querySelector("#pc-usb");
-        if (usbBtn) usbBtn.onclick = () => handleDropFileToUsb(file.id);
-        mountContainer.querySelector("#pc-draggable-pdf").addEventListener("dragstart", (ev) => {
-          ev.dataTransfer?.setData("text/minos-file-id", file.id);
-          ev.dataTransfer?.setData("text/plain", file.id);
-        });
-        return;
-      }
-      if (viewId === "app-photocraft") {
-        const file = desktopStore.files.find((f) => f.id === desktopStore.activeFileId && f.appId === "photocraft") || desktopStore.files.find((f) => f.appId === "photocraft");
-        const ph = file.photoData;
-        const filterCss = `brightness(${100 + ph.exposure}%) contrast(${100 + ph.contrast}%) saturate(${100 + ph.saturation}%) sepia(${Math.max(0, ph.warmth)}%)`;
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              <span class="app-pill-badge">PhotoCraft \xB7 Superficie Wayland</span>
-              <span style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(file.name)} \xB7 Preset: ${escapeHtml(ph.preset)}</span>
-            </div>
-            <div class="docked-toolbar-group">
-              ${usbMounted ? `<button type="button" class="btn" id="ph-usb">Esporta su USB</button>` : ""}
-              <button type="button" class="btn btn-primary" id="ph-save">Esporta PNG</button>
-            </div>
-          </div>
-          <div class="photocraft-stage">
-            <div class="photocraft-preview" id="ph-preview" style="filter:${filterCss};">
-              <div style="background:rgba(8,12,24,0.68);backdrop-filter:blur(10px);padding:10px 14px;border-radius:12px;color:#f8fafc;">
-                <div style="font-size:13px;font-weight:600;">${escapeHtml(file.name)}</div>
-                <div style="font-size:11px;opacity:0.8;">Sincronizzata da ${escapeHtml(file.deviceLabel)} \xB7 3840\xD72160 RAW</div>
-              </div>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:11px;">
-              <div>
-                <div class="sys-pop-label"><span>Esposizione</span><span>${ph.exposure > 0 ? `+${ph.exposure}` : ph.exposure}</span></div>
-                <input type="range" min="-35" max="40" value="${ph.exposure}" class="sys-slider" data-ph="exposure" />
-              </div>
-              <div>
-                <div class="sys-pop-label"><span>Contrasto</span><span>${ph.contrast}</span></div>
-                <input type="range" min="-30" max="45" value="${ph.contrast}" class="sys-slider" data-ph="contrast" />
-              </div>
-              <div>
-                <div class="sys-pop-label"><span>Calore</span><span>${ph.warmth}</span></div>
-                <input type="range" min="0" max="55" value="${ph.warmth}" class="sys-slider" data-ph="warmth" />
-              </div>
-              <div>
-                <div class="sys-pop-label"><span>Saturazione</span><span>${ph.saturation}</span></div>
-                <input type="range" min="-100" max="50" value="${ph.saturation}" class="sys-slider" data-ph="saturation" />
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-        mountContainer.querySelectorAll("[data-ph]").forEach((sl) => {
-          sl.oninput = () => {
-            ph[sl.dataset.ph] = Number(sl.value);
-            ph.preset = "Personalizzato";
-            rerenderStage();
-          };
-        });
-        const usbBtn = mountContainer.querySelector("#ph-usb");
-        if (usbBtn) usbBtn.onclick = () => handleDropFileToUsb(file.id);
-        mountContainer.querySelector("#ph-save").onclick = () => showToast(`${file.name} esportata`);
-        return;
-      }
-      if (viewId === "app-vectorcraft") {
-        const file = desktopStore.files.find((f) => f.id === desktopStore.activeFileId && f.appId === "vectorcraft") || desktopStore.files.find((f) => f.appId === "vectorcraft");
-        const vd = file.vectorData;
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              <span class="app-pill-badge">VectorCraft \xB7 Superficie Wayland</span>
-              <span style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(file.name)}</span>
-            </div>
-            <div class="docked-toolbar-group">
-              <button type="button" class="btn" id="vc-add-node">+ Nodo</button>
-              <button type="button" class="btn" id="vc-cycle-col">Cambia colore</button>
-              ${usbMounted ? `<button type="button" class="btn" id="vc-usb">\u2192 USB</button>` : ""}
-            </div>
-          </div>
-          <svg viewBox="0 0 640 240" style="width:100%;height:240px;background:rgba(6,10,20,0.7);border-radius:14px;border:1px solid var(--border-subtle);">
-            ${vd.nodes.map((label, i) => {
-          const step = 560 / Math.max(1, vd.nodes.length);
-          const x = 40 + i * step;
-          const nx = 40 + (i + 1) * step;
-          return `
-                  ${i < vd.nodes.length - 1 ? `<line x1="${x + 128}" y1="120" x2="${nx}" y2="120" stroke="${vd.secondary}" stroke-width="${vd.strokeWidth}" stroke-dasharray="5 4"/>` : ""}
-                  <rect x="${x}" y="86" width="128" height="68" rx="14" fill="rgba(255,255,255,0.05)" stroke="${i === 0 ? vd.accent : vd.secondary}" stroke-width="${vd.strokeWidth}"/>
-                  <text x="${x + 64}" y="124" text-anchor="middle" fill="#f1f5f9" font-size="11.5" font-weight="550">${escapeHtml(label)}</text>
-                `;
-        }).join("")}
-          </svg>
-        </div>
-      `;
-        mountContainer.querySelector("#vc-add-node").onclick = () => {
-          vd.nodes.push(`Step ${vd.nodes.length + 1}`);
-          rerenderStage();
-        };
-        mountContainer.querySelector("#vc-cycle-col").onclick = () => {
-          vd.accent = vd.accent === "#2ef2b8" ? "#fbbf24" : "#2ef2b8";
-          rerenderStage();
-        };
-        const usbBtn = mountContainer.querySelector("#vc-usb");
-        if (usbBtn) usbBtn.onclick = () => handleDropFileToUsb(file.id);
-        return;
-      }
-      if (viewId === "app-youtube") {
-        const vid = currentMediaVideo();
-        const ytId = extractYoutubeEmbedId(desktopStore.media.customYoutubeUrl);
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              <span class="app-pill-badge">YouTube &amp; Media \xB7 60fps</span>
-              <span style="font-size:12.5px;color:var(--text-secondary);">Passa automaticamente in Picture-in-Picture se cambi bolla</span>
-            </div>
-            <div class="docked-toolbar-group">
-              <button type="button" class="btn" id="yt-to-pip">Mini player in angolo (PiP)</button>
-            </div>
-          </div>
-
-          <div class="media-player-viewport">
-            ${ytId ? `<iframe src="https://www.youtube-nocookie.com/embed/${escapeHtml(ytId)}?autoplay=1" style="width:100%;height:100%;border:0;" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen title="YouTube Player"></iframe>` : `<canvas class="media-player-canvas" id="stage-media-canvas" width="768" height="432"></canvas>
-                   <div class="media-overlay-bar">
-                     <button type="button" class="btn btn-primary" id="yt-play-toggle" style="padding:5px 12px;">${desktopStore.media.playing ? "\u275A\u275A Pausa" : "\u25B6 Riproduci"}</button>
-                     <div style="flex:1;min-width:0;">
-                       <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(vid.title)}</div>
-                       <div style="font-size:11px;opacity:0.78;">${escapeHtml(vid.channel)} \xB7 ${escapeHtml(vid.views)}</div>
-                     </div>
-                     <span id="media-time-label" style="font-size:11.5px;font-family:var(--font-mono);">${fmtSec(desktopStore.media.progressSec)} / ${escapeHtml(vid.durationLabel)}</span>
-                   </div>`}
-          </div>
-
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input type="text" class="cal-quick-input" id="yt-url-input" placeholder="Cerca un video o incolla un link YouTube\u2026" />
-            <button type="button" class="btn" id="yt-url-go">Guarda</button>
-          </div>
-
-          <div class="files-grid">
-            ${MEDIA_CATALOG.map(
-          (m) => `
-              <button type="button" class="settings-card-opt ${m.id === vid.id && !ytId ? "active" : ""}" data-pick-vid="${escapeHtml(m.id)}">
-                <div class="settings-opt-title">${escapeHtml(m.title)}</div>
-                <div class="settings-opt-sub">${escapeHtml(m.channel)} \xB7 ${escapeHtml(m.durationLabel)}</div>
-              </button>`
-        ).join("")}
-          </div>
-        </div>
-      `;
-        const playToggle = mountContainer.querySelector("#yt-play-toggle");
-        if (playToggle) {
-          playToggle.onclick = () => {
-            desktopStore.media.playing = !desktopStore.media.playing;
-            rerenderStage();
-          };
-        }
-        mountContainer.querySelector("#yt-to-pip").onclick = () => {
-          desktopStore.media.playing = true;
-          desktopStore.media.pipActive = true;
-          host.exitDetailToHub();
-          renderPipWindow();
-        };
-        mountContainer.querySelectorAll("[data-pick-vid]").forEach((b) => {
-          b.onclick = () => {
-            desktopStore.media.activeVideoId = b.dataset.pickVid;
-            desktopStore.media.customYoutubeUrl = null;
-            desktopStore.media.progressSec = 0;
-            desktopStore.media.playing = true;
-            rerenderStage();
-          };
-        });
-        const goYt = () => {
-          const raw = mountContainer.querySelector("#yt-url-input")?.value?.trim();
-          if (!raw) return;
-          if (extractYoutubeEmbedId(raw)) {
-            desktopStore.media.customYoutubeUrl = raw;
-            desktopStore.media.customTitle = raw;
-          } else {
-            const found = MEDIA_CATALOG.find((m) => m.title.toLowerCase().includes(raw.toLowerCase()));
-            if (found) {
-              desktopStore.media.activeVideoId = found.id;
-              desktopStore.media.customYoutubeUrl = null;
-            } else {
-              MEDIA_CATALOG[0].title = raw;
-              desktopStore.media.activeVideoId = MEDIA_CATALOG[0].id;
-              desktopStore.media.customYoutubeUrl = null;
-            }
-          }
-          desktopStore.media.playing = true;
-          rerenderStage();
-        };
-        mountContainer.querySelector("#yt-url-go").onclick = goYt;
-        mountContainer.querySelector("#yt-url-input").addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter") goYt();
-        });
-        ensureMediaLoop();
-        return;
-      }
-      if (viewId === "app-browser") {
-        const br = desktopStore.browser;
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div style="display:flex;gap:7px;flex:1;min-width:220px;">
-              <input type="text" class="cal-quick-input" id="br-url-bar" value="${escapeHtml(br.url)}" />
-              <button type="button" class="btn btn-primary" id="br-go">Vai</button>
-            </div>
-            <div class="docked-toolbar-group">
-              ${br.history.map(
-          (h) => `<button type="button" class="btn" data-bm="${escapeHtml(h.url)}" style="font-size:11px;padding:4px 9px;">${escapeHtml(h.title.split("\u2014")[0].trim())}</button>`
-        ).join("")}
-            </div>
-          </div>
-          <div style="border-radius:14px;padding:22px;background:rgba(255,255,255,0.035);border:1px solid var(--border-subtle);min-height:290px;">
-            <div class="source-tag" style="display:inline-block;margin-bottom:10px;">Superficie Web isolata \xB7 ${escapeHtml(br.url)}</div>
-            <h3 style="font-size:19px;font-weight:650;margin-bottom:8px;">${escapeHtml(br.title)}</h3>
-            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;max-width:62ch;">
-              In sessione Wayland (<code>labwc</code>), questa scheda ospita la finestra WebApp / Chromium con accelerazione hardware completa, login persistente per stanza e isolamento dei cookie.
-            </p>
-          </div>
-        </div>
-      `;
-        const navTo = (u) => {
-          const clean = /^https?:\/\//i.test(u) ? u : `https://${u}`;
-          br.url = clean;
-          br.title = clean.replace(/^https?:\/\//, "");
-          rerenderStage();
-        };
-        mountContainer.querySelector("#br-go").onclick = () => navTo(mountContainer.querySelector("#br-url-bar").value);
-        mountContainer.querySelectorAll("[data-bm]").forEach((b) => {
-          b.onclick = () => navTo(b.dataset.bm);
-        });
-        return;
-      }
-      if (viewId === "app-calendar") {
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="docked-toolbar">
-            <div class="docked-toolbar-group">
-              <span class="app-pill-badge">Calendario &amp; Agenda</span>
-              <span style="font-size:12.5px;color:var(--text-secondary);">Settimana del 20 Dicembre 2026</span>
-            </div>
-          </div>
-          <div class="sys-row-list">
-            ${desktopStore.calendarEvents.map(
-          (ev) => `
-              <div class="cal-ev-item" style="--ev-col:${escapeHtml(ev.color)};flex-direction:row;align-items:center;justify-content:space-between;padding:12px 14px;">
-                <div>
-                  <div class="cal-ev-time" style="gap:10px;justify-content:flex-start;">
-                    <strong>${escapeHtml(ev.date === "2026-12-20" ? "Oggi" : "Domani")} \xB7 ${escapeHtml(ev.time)}\u2013${escapeHtml(ev.endTime)}</strong>
-                    <span>${escapeHtml(ev.location)}</span>
-                  </div>
-                  <div class="cal-ev-title" style="font-size:14px;margin-top:3px;">${escapeHtml(ev.title)}</div>
-                </div>
-                ${ev.canJoinCall ? `<button type="button" class="btn btn-primary" data-stage-call="${escapeHtml(ev.id)}">Entra nella call</button>` : ""}
-              </div>`
-        ).join("")}
-          </div>
-        </div>
-      `;
-        mountContainer.querySelectorAll("[data-stage-call]").forEach((b) => {
-          b.onclick = () => {
-            const ev = desktopStore.calendarEvents.find((x) => x.id === b.dataset.stageCall);
-            startVideoCall(ev?.title || "Videochiamata", ev?.participants || ["Davide R."]);
-          };
-        });
-        return;
-      }
-      if (viewId === "app-comms") {
-        const activeTh = desktopStore.commsThreads.find((t) => t.id === desktopStore.activeCommsThreadId) || desktopStore.commsThreads[0];
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="files-layout is-split-usb" style="grid-template-columns:230px 1fr;">
-            <div class="sys-row-list">
-              ${desktopStore.commsThreads.map(
-          (th) => `
-                <button type="button" class="sys-toggle-row ${th.id === activeTh.id ? "is-on" : ""}" data-sel-th="${escapeHtml(th.id)}">
-                  <div class="sys-row-main">
-                    <span class="comms-avatar" style="background:${escapeHtml(th.color)};">${escapeHtml(th.avatar)}</span>
-                    <div>
-                      <div class="sys-row-title">${escapeHtml(th.contact)}</div>
-                      <div class="sys-row-sub">${escapeHtml(th.channel)}</div>
-                    </div>
-                  </div>
-                </button>`
-        ).join("")}
-            </div>
-            <div style="display:flex;flex-direction:column;gap:10px;">
-              <div class="docked-toolbar" style="padding-bottom:8px;">
-                <div>
-                  <div style="font-size:15px;font-weight:600;">${escapeHtml(activeTh.contact)}</div>
-                  <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(activeTh.channel)} \xB7 ${escapeHtml(activeTh.phone)}</div>
-                </div>
-                <button type="button" class="btn btn-primary" id="comms-start-call">Avvia chiamata</button>
-              </div>
-              <div style="display:flex;flex-direction:column;gap:8px;min-height:190px;">
-                ${activeTh.messages.map(
-          (m) => `
-                  <div style="align-self:${m.from === "me" ? "flex-end" : "flex-start"};max-width:78%;padding:9px 12px;border-radius:13px;background:${m.from === "me" ? "rgba(46,242,184,0.18)" : "rgba(255,255,255,0.06)"};font-size:13px;">
-                    <div>${escapeHtml(m.text)}</div>
-                    <div style="font-size:10px;opacity:0.6;margin-top:3px;text-align:right;">${escapeHtml(m.time)}</div>
-                  </div>`
-        ).join("")}
-              </div>
-              <form style="display:flex;gap:7px;" id="comms-stage-form">
-                <input type="text" class="cal-quick-input" id="comms-stage-input" placeholder="Scrivi un messaggio a ${escapeHtml(activeTh.contact)}\u2026" />
-                <button type="submit" class="btn btn-primary">Invia</button>
-              </form>
-            </div>
-          </div>
-        </div>
-      `;
-        mountContainer.querySelectorAll("[data-sel-th]").forEach((b) => {
-          b.onclick = () => {
-            desktopStore.activeCommsThreadId = b.dataset.selTh;
-            const th = desktopStore.commsThreads.find((t) => t.id === b.dataset.selTh);
-            if (th) th.unread = 0;
-            updateCommsBadge();
-            rerenderStage();
-          };
-        });
-        mountContainer.querySelector("#comms-start-call").onclick = () => startVideoCall(`Chiamata con ${activeTh.contact}`, [activeTh.contact]);
-        mountContainer.querySelector("#comms-stage-form").onsubmit = (e) => {
-          e.preventDefault();
-          const inp = mountContainer.querySelector("#comms-stage-input");
-          if (!inp.value.trim()) return;
-          sendCommsReply(desktopStore, activeTh.id, inp.value);
-          updateCommsBadge();
-          rerenderStage();
-        };
-        return;
-      }
-      if (viewId === "app-call") {
-        const call = desktopStore.activeCall || { title: "Videochiamata", participants: ["Davide R."], muted: false, cameraOn: true };
-        mountContainer.innerHTML = `
-        <div class="docked-app-surface">
-          <div class="media-player-viewport" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;">
-            <canvas class="media-player-canvas" id="stage-media-canvas" width="768" height="432" style="position:absolute;inset:0;opacity:0.55;"></canvas>
-            <div style="position:relative;z-index:2;display:flex;gap:16px;flex-wrap:wrap;justify-content:center;">
-              ${call.participants.map(
-          (p) => `
-                <div style="padding:20px 28px;border-radius:18px;background:rgba(10,16,30,0.75);border:1px solid rgba(46,242,184,0.35);text-align:center;">
-                  <div class="comms-avatar" style="width:44px;height:44px;font-size:15px;background:#2ef2b8;margin:0 auto 8px;">${escapeHtml(p.slice(0, 2).toUpperCase())}</div>
-                  <div style="font-size:14px;font-weight:600;color:#fff;">${escapeHtml(p)}</div>
-                  <div style="font-size:11px;color:#7dfce0;">Audio HD connesso</div>
-                </div>`
-        ).join("")}
-            </div>
-            <div style="position:relative;z-index:2;display:flex;gap:9px;margin-top:8px;">
-              <button type="button" class="btn" id="call-mute-btn">${call.muted ? "Riattiva microfono" : "Muta microfono"}</button>
-              <button type="button" class="btn" id="call-pip-btn">Continua in angolo (PiP)</button>
-              <button type="button" class="btn btn-pop" id="call-end-btn">Termina chiamata</button>
-            </div>
-          </div>
-        </div>
-      `;
-        mountContainer.querySelector("#call-mute-btn").onclick = () => {
-          call.muted = !call.muted;
-          rerenderStage();
-        };
-        mountContainer.querySelector("#call-pip-btn").onclick = () => {
-          desktopStore.media.pipActive = true;
-          host.exitDetailToHub();
-          renderPipWindow();
-        };
-        mountContainer.querySelector("#call-end-btn").onclick = () => {
-          desktopStore.activeCall = null;
-          desktopStore.media.pipActive = false;
-          renderPipWindow();
-          host.exitDetailToHub();
-          showToast("Chiamata conclusa");
-        };
-        ensureMediaLoop();
-      }
+      });
+      mountContainer.querySelector("#native-close-win").onclick = () => {
+        setFullStage(false);
+        closeNativeAppInActivity(activity, appSession.session_id);
+      };
     }
     const clockEl = document.getElementById("clock");
     if (clockEl) {
@@ -11282,6 +10285,8 @@ ${cmdOut}minos$ `;
     return {
       openSettings,
       closeSettings,
+      setAppearanceMode,
+      getAppearanceMode: () => desktopStore.appearanceMode,
       closeAllDesktopOverlays: () => {
         closeContextMenu();
         closeCalendarDrawer();
@@ -11289,24 +10294,10 @@ ${cmdOut}minos$ `;
         hideLauncher();
       },
       openLauncherDefault: () => renderLauncher(omniInputEl?.value || "", true),
-      launchAppById,
-      renderDockedStage,
+      renderNativeAppStageAnchor,
       renderUsbPill,
-      handleDropFileToUsb,
-      syncMediaPipOnViewChange,
-      setFullStage,
-      tryCoEditOpenCraftApp: (prompt) => {
-        const view = getCurrentDetailView();
-        if (!isInDetailMode() || !["app-wordcraft", "app-pdfcraft", "app-photocraft", "app-vectorcraft"].includes(view)) {
-          return null;
-        }
-        const targetApp = view.replace("app-", "");
-        const file = desktopStore.files.find((f) => f.id === desktopStore.activeFileId && f.appId === targetApp) || desktopStore.files.find((f) => f.appId === targetApp);
-        if (!file) return null;
-        const msg = applyCraftAiEdit(desktopStore, file.id, prompt);
-        if (msg) rerenderStage();
-        return msg;
-      }
+      handleUsbCopy,
+      setFullStage
     };
   }
 
@@ -11617,7 +10608,7 @@ ${cmdOut}minos$ `;
           progress: 0.14,
           preview: "graph",
           popped: false,
-          summary: "Idea salvata pronta da accendere appena liberi focus.",
+          summary: "Idea salvata pronta da avviare in background.",
           defaultView: "todo",
           todos: [{ id: "il1", title: "Analizza report vocali settimanali", meta: "In coda", done: false, progress: 0.1 }]
         },
@@ -11657,7 +10648,7 @@ ${cmdOut}minos$ `;
           preview: "none",
           popped: false,
           isEmpty: true,
-          summary: "Aggiungi una nuova bolla."
+          summary: "Aggiungi una nuova attivit\xE0."
         }
       ]
     },
@@ -12088,7 +11079,6 @@ ${cmdOut}minos$ `;
     const bubblesLayer = document.getElementById("bubbles-layer");
     const bubbleCallout = document.getElementById("bubble-callout");
     const heroDetailActions = document.getElementById("hero-detail-actions");
-    const focusRingHitEl = document.getElementById("focus-ring-hit");
     const genPanel = document.getElementById("gen-panel");
     const genBody = document.getElementById("gen-body");
     const genTabs = document.getElementById("gen-tabs");
@@ -12100,6 +11090,7 @@ ${cmdOut}minos$ `;
     const omniInputEl = document.getElementById("omni-input");
     const horizonCoreEl = document.getElementById("omni-mic-btn");
     const desktopStore = createDesktopStore();
+    const isOrderedMode = () => desktopStore.appearanceMode === "ordered";
     let desktopSurfaces = null;
     const state = {
       rooms: createRooms(),
@@ -12146,9 +11137,9 @@ ${cmdOut}minos$ `;
       activeInteractiveCleanup: null,
       mountedInteractiveKey: null,
       log: [
-        { time: "14:18", role: "system", text: "Unificati messaggi di Davide da Teams e Mail in un\u2019unica bolla." },
+        { time: "14:18", role: "system", text: "Unificati messaggi di Davide da Teams e Mail in un\u2019unica attivit\xE0." },
         { time: "14:21", role: "user", text: "\u201CTieni SearchBridge sotto controllo in background mentre chiudo Davide.\u201D" },
-        { time: "14:24", role: "system", text: "Focus allocato: Davide 45% \xB7 SearchBridge 30% \xB7 Wolico 15% \xB7 Report vocali 10%." }
+        { time: "14:24", role: "system", text: "Selezione modello automatica attiva per le attivit\xE0 in corso." }
       ],
       reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       shaderPresetIdx: 0,
@@ -12172,7 +11163,6 @@ ${cmdOut}minos$ `;
         panelLeftX: 0
       }
     };
-    const focusRing = { dragging: false, hover: false };
     const popHold = { active: false, id: null, start: 0, charge: 0, lastCharging: false };
     const horizonState = { ripples: [], thoughts: [] };
     const HZ_PALETTE = ["#7dfce0", "#2ef2b8", "#22d3ee", "#93c5fd", "#a78bfa", "#ffffff"];
@@ -12367,6 +11357,15 @@ ${cmdOut}minos$ `;
               }
             }
           }
+          const dbApps = (snap.native_apps || []).filter((na) => na.bubble_id === db.bubble_id);
+          local.nativeApps = {};
+          for (const na of dbApps) {
+            const tabId = `native-${na.session_id}`;
+            local.nativeApps[tabId] = na;
+            if (!local.openTabs.includes(tabId)) {
+              local.openTabs.push(tabId);
+            }
+          }
         }
       });
       if (changedDom) rebuildBubbleNodes();
@@ -12450,7 +11449,8 @@ ${cmdOut}minos$ `;
         } else {
           anySpringMoving = true;
         }
-        const focusScale = b.isEmpty ? 0.9 : 0.89 + b.focus / 100 * 0.23;
+        const autoRelevance = computeActivityRelevance(b, state.detailBubbleId === b.id);
+        const focusScale = b.isEmpty ? 0.9 : 0.88 + autoRelevance / 100 * 0.22;
         const hoverBoost = state.hoveredBubbleId === b.id ? 1.055 : 1;
         const audioBand = state.audio.bands[i] || 0;
         if (b.popScale === void 0) b.popScale = b.popped ? 0 : 1;
@@ -12521,7 +11521,7 @@ ${cmdOut}minos$ `;
           color: b.color,
           active: isHero ? 1.15 : b.status === "active" ? 1 : b.status === "background" ? 0.72 : b.isEmpty ? 0.18 : 0.45,
           hovered: state.hoveredBubbleId === b.id ? 1 : 0,
-          focus: b.focus / 100,
+          focus: autoRelevance / 100,
           isHero,
           receded: m > 0.35 && !isHero
         });
@@ -12952,8 +11952,11 @@ ${cmdOut}minos$ `;
         el2.setAttribute("role", "button");
         el2.setAttribute("tabindex", "0");
         el2.dataset.id = b.id;
+        el2.style.setProperty("--node-accent", b.colorHex);
+        const todos = b.todos || [];
+        const doneCount = todos.filter((x) => x.done).length;
         el2.innerHTML = `
-        ${b.isEmpty ? "" : `<button type="button" class="bubble-pop-btn" title="Fai scoppiare" aria-label="Fai scoppiare ${escapeHtml3(b.title)}">
+        ${b.isEmpty ? "" : `<button type="button" class="bubble-pop-btn" title="Chiudi attivit\xE0" aria-label="Chiudi ${escapeHtml3(b.title)}">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>`}
         <div class="bubble-inner">
@@ -12963,7 +11966,7 @@ ${cmdOut}minos$ `;
             ${b.isEmpty ? "" : `<span class="bubble-status-dot" style="background:${b.colorHex};box-shadow:0 0 8px ${b.colorHex}"></span>`}
             <span>${escapeHtml3(b.statusLabel)}</span>
           </div>
-          ${b.isEmpty ? "" : `<span class="bubble-focus-chip">${usageRing(b.progress, 13, 2, b.colorHex)}${Math.round(b.progress * 100)}%</span>`}
+          ${b.isEmpty || !todos.length ? "" : `<span class="bubble-focus-chip">${usageRing(b.progress, 13, 2, b.colorHex)}${doneCount}/${todos.length}</span>`}
           ${previewMarkup(b.preview, b.colorHex)}
         </div>`;
         const popBtn = el2.querySelector(".bubble-pop-btn");
@@ -12977,6 +11980,7 @@ ${cmdOut}minos$ `;
         el2.addEventListener("pointerdown", (e) => {
           if (e.button !== 0) return;
           fpsGovernor.wake("pointerdown", performance.now());
+          if (isOrderedMode()) return;
           if (state.detailTargetMix > 0.5) {
             if (state.detailBubbleId === b.id) {
               popHold.active = true;
@@ -13023,9 +12027,11 @@ ${cmdOut}minos$ `;
           }
           if (b.isEmpty) {
             omniInputEl.focus();
-            showWhisper("Scrivi o d\xEC il nome della nuova bolla\u2026");
+            showWhisper("Scrivi o d\xEC cosa vuoi avviare\u2026");
           } else if (state.detailBubbleId !== b.id) {
             enterDetailMode(b.id);
+          } else if (isOrderedMode() && state.detailTargetMix > 0.5) {
+            exitDetailMode();
           }
         });
         el2.addEventListener("mouseenter", () => {
@@ -13071,14 +12077,24 @@ ${cmdOut}minos$ `;
       const div = document.createElement("div");
       div.className = "popover-divider";
       roomPopover.appendChild(div);
+      const modeBtn = document.createElement("button");
+      modeBtn.type = "button";
+      modeBtn.className = "room-option";
+      modeBtn.innerHTML = isOrderedMode() ? `<span>Passa a vista organica</span><span class="room-option-meta">Fluida</span>` : `<span>Vista squadrata e ordinata</span><span class="room-option-meta">Riquadri</span>`;
+      modeBtn.onclick = (e) => {
+        e.stopPropagation();
+        roomPopover.classList.remove("open");
+        desktopSurfaces?.setAppearanceMode(isOrderedMode() ? "organic" : "ordered");
+      };
+      roomPopover.appendChild(modeBtn);
       const filesBtn = document.createElement("button");
       filesBtn.type = "button";
       filesBtn.className = "room-option";
-      filesBtn.innerHTML = `<span>File e Raccolta</span><span class="room-option-meta">Archivio</span>`;
+      filesBtn.innerHTML = `<span>File (COSMIC Files)</span><span class="room-option-meta">Wayland</span>`;
       filesBtn.onclick = (e) => {
         e.stopPropagation();
         roomPopover.classList.remove("open");
-        openStageAppInActiveBubble("app-files");
+        launchNativeAppInActiveActivity("cosmic-files", null, "split_detail");
       };
       roomPopover.appendChild(filesBtn);
       const settingsBtn = document.createElement("button");
@@ -13236,7 +12252,7 @@ ${cmdOut}minos$ `;
       </div>
 
       <div class="sys-pop-label" style="margin-top:4px;">
-        <span>Bolle con accesso attivo</span>
+        <span>Attivit\xE0 con accesso attivo</span>
         <span>${activeBubbles.length}</span>
       </div>
       ${activeBubbles.length ? activeBubbles.slice(0, 3).map(
@@ -13294,16 +12310,6 @@ ${cmdOut}minos$ `;
           <span class="sys-pill-state">${s.output === "headphones" ? "In uso" : ""}</span>
         </button>
       </div>
-      ${desktopStore.media.playing || desktopStore.media.pipActive ? `<div class="popover-divider"></div>
-             <div class="sys-device-row">
-               <div style="min-width:0;">
-                 <div class="sys-row-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml3(
-        desktopStore.media.customTitle || (MEDIA_CATALOG.find((m) => m.id === desktopStore.media.activeVideoId) || MEDIA_CATALOG[0]).title
-      )}</div>
-                 <div class="sys-row-sub">In riproduzione \xB7 Media</div>
-               </div>
-               <button type="button" class="btn" id="audio-media-toggle" style="padding:4px 9px;font-size:11px;">${desktopStore.media.playing ? "\u275A\u275A" : "\u25B6"}</button>
-             </div>` : ""}
     `;
       const slider = audioPopover.querySelector("#audio-vol-slider");
       if (slider) {
@@ -13321,13 +12327,6 @@ ${cmdOut}minos$ `;
           renderAudioPopover();
         };
       });
-      const mediaTog = audioPopover.querySelector("#audio-media-toggle");
-      if (mediaTog) {
-        mediaTog.onclick = () => {
-          desktopStore.media.playing = !desktopStore.media.playing;
-          renderAudioPopover();
-        };
-      }
     }
     async function applyUiAdaptation(patch, reason) {
       try {
@@ -13368,9 +12367,8 @@ ${cmdOut}minos$ `;
       emails: { label: "Email", eyebrow: "Vista aperta \xB7 messaggi unificati" },
       chart: { label: "Grafico", eyebrow: "Vista aperta \xB7 grafico generato" },
       pdf: { label: "PDF", eyebrow: "Vista aperta \xB7 modifica al volo" },
-      terminal: { label: ">_ Shell", eyebrow: "Hood Latch \xB7 terminale PTY nella bolla" },
-      trace: { label: "\u25C8 Trace", eyebrow: "Hood Latch \xB7 traccia sessione & cambio harness" },
-      ...DOCKED_TAB_META
+      terminal: { label: ">_ Shell", eyebrow: "Hood Latch \xB7 terminale PTY nell\u2019attivit\xE0" },
+      trace: { label: "\u25C8 Trace", eyebrow: "Hood Latch \xB7 traccia sessione & cambio harness" }
     };
     const GHOST_LABEL = {
       emails: "\u2709  Ultime email",
@@ -13381,10 +12379,12 @@ ${cmdOut}minos$ `;
       if (!b.openTabs) b.openTabs = ["todo"];
       if (!b.customTabs) b.customTabs = {};
       if (!b.mcpLenses) b.mcpLenses = {};
+      if (!b.nativeApps) b.nativeApps = {};
       if (!b.boardOrder) b.boardOrder = {};
     }
     function tabAvailable(b, id) {
-      if (id === "todo" || id === "terminal" || id === "trace" || DOCKED_VIEW_IDS.has(id)) return true;
+      if (id === "todo" || id === "terminal" || id === "trace") return true;
+      if (id.startsWith("native-")) return Boolean(b.nativeApps?.[id]);
       if (id.startsWith("custom-")) return Boolean(b.customTabs?.[id]);
       if (id.startsWith("mcp-")) return Boolean(b.mcpLenses?.[id]);
       return Boolean(b[id]);
@@ -13405,6 +12405,13 @@ ${cmdOut}minos$ `;
       teardownInteractiveLens();
       b.openTabs = b.openTabs.filter((t) => t !== id);
       if (b.customTabs?.[id]) delete b.customTabs[id];
+      if (b.nativeApps?.[id]) {
+        const sessId = b.nativeApps[id].session_id;
+        delete b.nativeApps[id];
+        desktopSurfaces?.setFullStage(false);
+        rpc.call("minosd.app.close", { session_id: sessId }).catch(() => {
+        });
+      }
       if (b.mcpLenses?.[id]) {
         const lensId = b.mcpLenses[id].lens_id;
         delete b.mcpLenses[id];
@@ -13418,6 +12425,7 @@ ${cmdOut}minos$ `;
       renderGenerativePanel();
     }
     function tabLabel(b, id) {
+      if (id.startsWith("native-")) return b.nativeApps?.[id]?.app_name || "App";
       if (id.startsWith("custom-")) return b.customTabs[id]?.short || "Vista";
       if (id.startsWith("mcp-")) return b.mcpLenses[id]?.title || "App";
       return TAB_META[id]?.label || id;
@@ -13552,7 +12560,7 @@ ${cmdOut}minos$ `;
           id: "paper",
           span: 1,
           cls: "card-paper",
-          data: 'draggable="true" data-drag-file="file-budget-pdf"',
+          data: `draggable="true" data-drag-file="${escapeHtml3(b.pdf.filename)}"`,
           html: `<div class="pdf-page">
             <div class="pdf-page-head"><span>${escapeHtml3(b.pdf.filename)}</span><span>${state.pdfOpts.dropPage ? "Pag. 1/3" : "Pag. 1/4"}</span></div>
             <div style="font-size:15px;font-weight:700;letter-spacing:-0.02em;margin:2px 0 4px;">Riepilogo voci</div>
@@ -13705,14 +12713,13 @@ ${cmdOut}minos$ `;
           </button>`
       ).join("") + (b.openTabs.length === 1 ? '<span class="lens-hint">chiedi qualcosa e si apre una nuova vista</span>' : "");
       state.freshTab = null;
-      if (DOCKED_VIEW_IDS.has(view) && desktopSurfaces) {
+      if (view.startsWith("native-") && b.nativeApps?.[view] && desktopSurfaces) {
         teardownInteractiveLens();
-        const meta = DOCKED_TAB_META[view] || { label: view, eyebrow: "Applicazione" };
-        document.getElementById("gen-eyebrow-text").textContent = meta.eyebrow;
-        document.getElementById("gen-title").textContent = meta.label;
-        document.getElementById("gen-subtitle").textContent = `Aperta dentro ${b.title} \xB7 clicca \u2922 Tutto schermo per espandere.`;
-        desktopSurfaces.renderDockedStage(view, genBody, currentRoom().id);
-        desktopSurfaces.syncMediaPipOnViewChange();
+        const appSession = b.nativeApps[view];
+        document.getElementById("gen-eyebrow-text").textContent = "Applicazione Wayland nativa \xB7 Stage labwc";
+        document.getElementById("gen-title").textContent = appSession.app_name;
+        document.getElementById("gen-subtitle").textContent = appSession.target ? `${appSession.target} \xB7 collegata all\u2019attivit\xE0 ${b.title}` : `Ancorata dentro ${b.title} \xB7 l\u2019agente collabora via ${appSession.supports_mcp ? "MCP (craft.*)" : "bash / POSIX"}`;
+        desktopSurfaces.renderNativeAppStageAnchor(appSession, b, genBody);
         return;
       }
       const isInteractive = view === "terminal" || view === "trace" || view.startsWith("mcp-");
@@ -13723,7 +12730,7 @@ ${cmdOut}minos$ `;
         const mcpLens = view.startsWith("mcp-") ? b.mcpLenses[view] : null;
         document.getElementById("gen-eyebrow-text").textContent = mcpLens ? "MCP App \xB7 superficie isolata SEP-1865" : TAB_META[view]?.eyebrow || "Hood Latch";
         document.getElementById("gen-title").textContent = mcpLens ? mcpLens.title : `${TAB_META[view]?.label} \xB7 ${b.title}`;
-        document.getElementById("gen-subtitle").textContent = mcpLens ? `Eseguita in sandbox isolata (${mcpLens.spec?.mcp_server || "minos-genui"}).` : view === "terminal" ? "Sessione PTY persistente nella directory di lavoro della bolla." : "Eventi live trace.jsonl e selettore rapido harness.";
+        document.getElementById("gen-subtitle").textContent = mcpLens ? `Eseguita in sandbox isolata (${mcpLens.spec?.mcp_server || "minos-genui"}).` : view === "terminal" ? "Sessione PTY persistente nella directory di lavoro dell\u2019attivit\xE0." : "Eventi live trace.jsonl e selettore rapido harness.";
         genBody.innerHTML = `<div class="board-canvas" id="board-canvas">
         <div class="board-card card-interactive enter" data-card="${escapeHtml3(view)}" data-span="2" style="position:relative;width:100%;min-height:360px;"></div>
       </div>`;
@@ -13786,6 +12793,16 @@ ${cmdOut}minos$ `;
     }
     function syncDomPositions() {
       const { bubbles, heroAnchor, w } = state.layout;
+      if (isOrderedMode()) {
+        bubbles.forEach((b) => {
+          const el2 = bubbleEls.get(b.id);
+          if (!el2) return;
+          const inDetail = state.detailTargetMix > 0.5;
+          el2.classList.toggle("receded", inDetail && state.detailBubbleId !== b.id);
+          el2.classList.toggle("hero-detail", inDetail && state.detailBubbleId === b.id);
+        });
+        return;
+      }
       bubbles.forEach((b) => {
         const el2 = bubbleEls.get(b.id);
         if (!el2) return;
@@ -13807,20 +12824,67 @@ ${cmdOut}minos$ `;
       if (w >= 820) {
         heroDetailActions.style.left = `${Math.round(heroAnchor.x)}px`;
         heroDetailActions.style.top = `${Math.round(heroAnchor.y + heroAnchor.r + 40)}px`;
-        const hb = bubbles.find((x) => x.isHero);
-        if (hb) {
-          const ringSize = Math.round((hb.r + 32) * 2);
-          focusRingHitEl.style.width = `${ringSize}px`;
-          focusRingHitEl.style.height = `${ringSize}px`;
-          focusRingHitEl.style.transform = `translate3d(${(hb.x - ringSize / 2).toFixed(1)}px, ${(hb.y - ringSize / 2).toFixed(1)}px, 0)`;
-        }
       }
     }
-    function openStageAppInActiveBubble(viewId) {
-      const cur = getBubble(state.detailBubbleId);
-      const target = cur || currentRoom().bubbles.find((b) => !b.isEmpty && !b.popped && b.status === "active") || currentRoom().bubbles.find((b) => !b.isEmpty && !b.popped);
-      if (!target) return;
-      enterDetailMode(target.id, viewId);
+    function getTargetActivityForApp() {
+      return getBubble(state.detailBubbleId) || currentRoom().bubbles.find((b) => !b.isEmpty && !b.popped && b.status === "active") || currentRoom().bubbles.find((b) => !b.isEmpty && !b.popped);
+    }
+    async function launchNativeAppInActiveActivity(appId, target = null, stageSlot = "split_detail") {
+      const activity = getTargetActivityForApp();
+      if (!activity) return;
+      ensureTabs(activity);
+      const catalogEntry = NATIVE_APP_CATALOG.find((a) => a.id === appId) || {
+        id: appId,
+        name: appId,
+        supportsMcp: false
+      };
+      let appSession = null;
+      try {
+        const res = await rpc.call("minosd.app.launch", {
+          bubble_id: activity.daemonId || activity.id,
+          app_id: appId,
+          target,
+          stage_slot: stageSlot,
+          spawn_process: true
+        });
+        appSession = res?.app || res?.app_session || res;
+      } catch {
+        const sid = `${appId}-${Date.now().toString(36)}`;
+        appSession = {
+          session_id: sid,
+          bubble_id: activity.daemonId || activity.id,
+          app_id: appId,
+          app_name: catalogEntry.name,
+          exec_program: appId,
+          exec_args: target ? [target] : [],
+          target,
+          workspace_dir: `~/Spazi/${currentRoom().name}/${activity.title}`,
+          stage_slot: stageSlot,
+          supports_mcp: Boolean(catalogEntry.supportsMcp),
+          spawn_mode: "compositor_staged",
+          pid: null
+        };
+      }
+      if (!appSession?.session_id) return;
+      const tabId = `native-${appSession.session_id}`;
+      activity.nativeApps[tabId] = appSession;
+      desktopSurfaces?.setFullStage(appSession.stage_slot === "full_stage");
+      enterDetailMode(activity.id, tabId);
+      showWhisper(`Aperta finestra nativa: ${appSession.app_name}`);
+    }
+    function setNativeAppSlot(activity, sessionId, stageSlot) {
+      if (!activity) return;
+      const tabId = `native-${sessionId}`;
+      if (activity.nativeApps?.[tabId]) {
+        activity.nativeApps[tabId].stage_slot = stageSlot;
+      }
+      rpc.call("minosd.app.set_slot", { session_id: sessionId, stage_slot: stageSlot }).catch(() => {
+      });
+      renderGenerativePanel();
+    }
+    function closeNativeAppInActivity(activity, sessionId) {
+      if (!activity) return;
+      closeTab(activity, `native-${sessionId}`);
     }
     function enterDetailMode(bubbleId, viewId = null) {
       const b = getBubble(bubbleId);
@@ -13828,13 +12892,14 @@ ${cmdOut}minos$ `;
       state.detailBubbleId = b.id;
       openTab(b, viewId || "todo");
       state.detailTargetMix = 1;
+      if (isOrderedMode()) state.detailMix = 1;
       state.bridgePulse = 1;
       document.body.classList.add("mode-detail");
       document.getElementById("stream-popover").classList.remove("open");
       fpsGovernor.wake("enterDetail", performance.now());
       renderGlobalApprovals();
       renderGenerativePanel();
-      desktopSurfaces?.syncMediaPipOnViewChange();
+      syncDomPositions();
       rpc.call("minosd.bubble.focus", { bubble_id: b.daemonId || b.id }).catch(() => {
       });
     }
@@ -13842,8 +12907,12 @@ ${cmdOut}minos$ `;
       teardownInteractiveLens();
       desktopSurfaces?.setFullStage(false);
       state.detailTargetMix = 0;
+      if (isOrderedMode()) {
+        state.detailMix = 0;
+        state.detailBubbleId = null;
+      }
       document.body.classList.remove("mode-detail");
-      desktopSurfaces?.syncMediaPipOnViewChange();
+      syncDomPositions();
       fpsGovernor.wake("exitDetail", performance.now());
       setTimeout(() => {
         if (state.detailTargetMix === 0) {
@@ -13862,45 +12931,10 @@ ${cmdOut}minos$ `;
         s.vx = 0;
         s.vy = 0;
       });
-      genBody.addEventListener("dragstart", (e) => {
-        const dragCard = e.target.closest("[data-drag-file]");
-        if (dragCard) {
-          e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-          e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-        }
-      });
-      desktopSurfaces = initDesktopSurfaces({
-        desktopStore,
-        getProfile: () => profileEngine.getProfile(),
-        studioPresets: STUDIO_PRESETS,
-        applyUiAdaptation,
-        resetOriginalOrganicUi,
-        rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-        canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-        getSnapshot: () => state.snapshot,
-        openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-        getCurrentDetailView: () => state.detailViewId,
-        isInDetailMode: () => state.detailTargetMix > 0.5,
-        exitDetailToHub: () => exitDetailMode(),
-        rerenderStage: () => {
-          if (state.detailTargetMix > 0.5) renderGenerativePanel();
-        },
-        showToast,
-        closeHostPopovers: () => {
-          roomPopover.classList.remove("open");
-          networkPopover?.classList.remove("open");
-          devicesPopover?.classList.remove("open");
-          audioPopover?.classList.remove("open");
-          document.getElementById("stream-popover").classList.remove("open");
-          document.getElementById("sediment-popover").classList.remove("open");
-        },
-        omniInputEl,
-        submitAiPrompt: (p) => submitThought(p)
-      });
       rebuildBubbleNodes();
       renderHud();
-      spawnPopBurst(state.layout.w * 0.5, state.layout.h * 0.45, "#22d3ee");
-      showWhisper(`Stanza: ${currentRoom().name}`);
+      if (!isOrderedMode()) spawnPopBurst(state.layout.w * 0.5, state.layout.h * 0.45, "#22d3ee");
+      showWhisper(`Spazio: ${currentRoom().name}`);
       rpc.call("minosd.room.switch", { room_id: roomId }).catch(() => {
       });
     }
@@ -13909,7 +12943,7 @@ ${cmdOut}minos$ `;
       const b = getBubble(id);
       if (!b || b.popped || b.isEmpty) return;
       const geom = state.layout.bubbles.find((g) => g.id === b.id);
-      if (geom) spawnPopBurst(geom.x, geom.y, b.colorHex);
+      if (geom && !isOrderedMode()) spawnPopBurst(geom.x, geom.y, b.colorHex);
       const snapshot = room.bubbles.map((it) => ({
         id: it.id,
         popped: Boolean(it.popped),
@@ -13920,11 +12954,8 @@ ${cmdOut}minos$ `;
       }));
       state.lastPopped = { roomId: room.id, bubbleId: b.id, daemonId: b.daemonId || b.id, snapshot, liveSub: room.liveSub };
       b.popped = true;
-      b.prevFocus = b.focus;
-      b.focus = 0;
       const next = room.bubbles.find((x) => !x.popped && !x.isEmpty);
       if (next) {
-        next.focus = Math.min(80, next.focus + (b.prevFocus || 15));
         room.bubbles.forEach((x) => {
           if (!x.isEmpty && !x.popped && x.id !== next.id && x.status === "active") {
             x.status = "background";
@@ -13935,47 +12966,12 @@ ${cmdOut}minos$ `;
         next.statusLabel = "Attivo";
         room.liveSub = `Passato a ${next.title}`;
       } else {
-        room.liveSub = "Tutto chiuso \u2014 respiro libero";
+        room.liveSub = "Tutto chiuso \u2014 spazio libero";
       }
       if (state.detailBubbleId === b.id) exitDetailMode();
-      genBody.addEventListener("dragstart", (e) => {
-        const dragCard = e.target.closest("[data-drag-file]");
-        if (dragCard) {
-          e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-          e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-        }
-      });
-      desktopSurfaces = initDesktopSurfaces({
-        desktopStore,
-        getProfile: () => profileEngine.getProfile(),
-        studioPresets: STUDIO_PRESETS,
-        applyUiAdaptation,
-        resetOriginalOrganicUi,
-        rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-        canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-        getSnapshot: () => state.snapshot,
-        openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-        getCurrentDetailView: () => state.detailViewId,
-        isInDetailMode: () => state.detailTargetMix > 0.5,
-        exitDetailToHub: () => exitDetailMode(),
-        rerenderStage: () => {
-          if (state.detailTargetMix > 0.5) renderGenerativePanel();
-        },
-        showToast,
-        closeHostPopovers: () => {
-          roomPopover.classList.remove("open");
-          networkPopover?.classList.remove("open");
-          devicesPopover?.classList.remove("open");
-          audioPopover?.classList.remove("open");
-          document.getElementById("stream-popover").classList.remove("open");
-          document.getElementById("sediment-popover").classList.remove("open");
-        },
-        omniInputEl,
-        submitAiPrompt: (p) => submitThought(p)
-      });
       rebuildBubbleNodes();
       renderHud();
-      addLog("system", `Bolla \u201C${b.title}\u201D scoppiata. Focus riassegnato.`);
+      addLog("system", `Attivit\xE0 \u201C${b.title}\u201D archiviata.`);
       rpc.call("minosd.bubble.pop", { bubble_id: b.daemonId || b.id }).catch(() => {
       });
       showToast(`\u201C${b.title}\u201D chiusa`, () => restoreBubble(b.id, true));
@@ -14001,43 +12997,7 @@ ${cmdOut}minos$ `;
         state.lastPopped = null;
       } else {
         b.popped = false;
-        b.focus = b.prevFocus || 20;
       }
-      genBody.addEventListener("dragstart", (e) => {
-        const dragCard = e.target.closest("[data-drag-file]");
-        if (dragCard) {
-          e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-          e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-        }
-      });
-      desktopSurfaces = initDesktopSurfaces({
-        desktopStore,
-        getProfile: () => profileEngine.getProfile(),
-        studioPresets: STUDIO_PRESETS,
-        applyUiAdaptation,
-        resetOriginalOrganicUi,
-        rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-        canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-        getSnapshot: () => state.snapshot,
-        openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-        getCurrentDetailView: () => state.detailViewId,
-        isInDetailMode: () => state.detailTargetMix > 0.5,
-        exitDetailToHub: () => exitDetailMode(),
-        rerenderStage: () => {
-          if (state.detailTargetMix > 0.5) renderGenerativePanel();
-        },
-        showToast,
-        closeHostPopovers: () => {
-          roomPopover.classList.remove("open");
-          networkPopover?.classList.remove("open");
-          devicesPopover?.classList.remove("open");
-          audioPopover?.classList.remove("open");
-          document.getElementById("stream-popover").classList.remove("open");
-          document.getElementById("sediment-popover").classList.remove("open");
-        },
-        omniInputEl,
-        submitAiPrompt: (p) => submitThought(p)
-      });
       rebuildBubbleNodes();
       renderHud();
       fpsGovernor.wake("restore", performance.now());
@@ -14052,7 +13012,16 @@ ${cmdOut}minos$ `;
       addLog("user", `\u201C${text}\u201D`);
       const room = currentRoom();
       if (lower === "ripristina ui" || lower === "reset ui") {
+        desktopSurfaces?.setAppearanceMode("organic", { announce: false });
         resetOriginalOrganicUi();
+        return;
+      }
+      if (/(squadrat|ordinat|blocky|riquadri)/i.test(lower)) {
+        desktopSurfaces?.setAppearanceMode("ordered");
+        return;
+      }
+      if (/(vista organica|interfaccia fluida|organico)/i.test(lower)) {
+        desktopSurfaces?.setAppearanceMode("organic");
         return;
       }
       if (lower === "impostazioni" || lower.includes("personalizza aspetto")) {
@@ -14065,51 +13034,40 @@ ${cmdOut}minos$ `;
         showWhisper("Aspetto adattato secondo le tue preferenze.");
         return;
       }
-      const craftEditMsg = desktopSurfaces?.tryCoEditOpenCraftApp(text);
-      if (craftEditMsg) {
-        showWhisper(craftEditMsg);
-        showToast(craftEditMsg);
+      if (/(youtube|guarda video)/i.test(lower)) {
+        const q = text.replace(/su\s+youtube|youtube|guarda\s+video|apri/gi, "").trim();
+        const ytUrl = q ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}` : "https://www.youtube.com";
+        launchNativeAppInActiveActivity("chromium", ytUrl, "split_detail");
         return;
       }
-      if (/(youtube|guarda|video|riproduci)/i.test(lower)) {
-        desktopStore.media.playing = true;
-        desktopStore.media.pipActive = false;
-        openStageAppInActiveBubble("app-youtube");
-        showWhisper("Aperto player video con supporto Picture-in-Picture.");
-        return;
-      }
-      if (/(calendario|agenda|appuntament|riunion|orario)/i.test(lower)) {
-        openStageAppInActiveBubble("app-calendar");
-        showWhisper("Aperta agenda e calendario.");
-        return;
-      }
-      if (/(whatsapp|telegram|chiamat|telefono|chat)/i.test(lower)) {
-        openStageAppInActiveBubble("app-comms");
-        showWhisper("Aperte chat e chiamate sincronizzate dal telefono.");
+      if (/(apri browser|sito web|naviga)/i.test(lower)) {
+        launchNativeAppInActiveActivity("chromium", null, "split_detail");
         return;
       }
       if (/(chiavetta|usb)/i.test(lower)) {
         if (/(copia|metti|sposta)/i.test(lower)) {
-          const fid = lower.includes("wolico") ? "file-fattura-wolico" : "file-budget-pdf";
-          desktopSurfaces?.handleDropFileToUsb(fid);
+          const fname = lower.includes("wolico") ? "Fattura_Wolico_042.pdf" : "Budget_Q4_v3.pdf";
+          desktopSurfaces?.handleUsbCopy(fname);
           return;
         }
-        desktopStore.filesFilter = "recent";
-        desktopStore.filesSplitUsb = true;
-        openStageAppInActiveBubble("app-files");
-        showWhisper("Aperta Chiavetta USB affiancata ai tuoi file.");
+        const vol = desktopStore.volumes.find((v) => v.mounted);
+        launchNativeAppInActiveActivity("cosmic-files", vol?.mountPoint || null, "split_detail");
         return;
       }
       if (/(wordcraft|scrivi documento|proposta)/i.test(lower)) {
-        openStageAppInActiveBubble("app-wordcraft");
+        launchNativeAppInActiveActivity("wordcraft", null, "split_detail");
         return;
       }
       if (/(photocraft|ritocca|foto)/i.test(lower)) {
-        openStageAppInActiveBubble("app-photocraft");
+        launchNativeAppInActiveActivity("photocraft", null, "split_detail");
         return;
       }
-      if (/(archivio|cartell|i miei file|raccolta)/i.test(lower)) {
-        openStageAppInActiveBubble("app-files");
+      if (/(vectorcraft|vettoriale|diagramma svg)/i.test(lower)) {
+        launchNativeAppInActiveActivity("vectorcraft", null, "split_detail");
+        return;
+      }
+      if (/(cosmic-files|gestore file|cartell|i miei file)/i.test(lower)) {
+        launchNativeAppInActiveActivity("cosmic-files", null, "split_detail");
         return;
       }
       if (lower.includes("indietro") || lower.includes("home") || lower.includes("chiudi dettaglio") || lower.includes("torna")) {
@@ -14129,7 +13087,7 @@ ${cmdOut}minos$ `;
         switchRoom("laif");
         return;
       }
-      if (lower.includes("scoppi") || lower.includes("chiudi")) {
+      if (lower.includes("archivia") || lower.includes("chiudi")) {
         const match = room.bubbles.find((b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || b.title.includes("Davide") && lower.includes("davide"))) || getBubble(state.detailBubbleId) || room.bubbles.find((b) => b.status === "active" && !b.popped);
         if (match) {
           popBubble(match.id);
@@ -14179,8 +13137,8 @@ ${cmdOut}minos$ `;
         });
         return;
       }
-      if (lower.includes("nuova bolla") || lower.includes("crea") || text.startsWith("+")) {
-        const clean = text.replace(/^\+/, "").replace(/.*?(nuova bolla|crea)[:\s]*/i, "").trim() || "Nuovo incarico";
+      if (lower.includes("nuova attivit\xE0") || lower.includes("nuovo incarico") || lower.includes("crea") || text.startsWith("+")) {
+        const clean = text.replace(/^\+/, "").replace(/.*?(nuova attività|nuovo incarico|crea)[:\s]*/i, "").trim() || "Nuovo incarico";
         const slot = room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
         rpc.call("minosd.bubble.create", { room_id: room.id, title: clean.slice(0, 24), prompt: clean }).catch(() => {
         });
@@ -14198,49 +13156,14 @@ ${cmdOut}minos$ `;
             color: [0.68, 0.48, 1],
             colorHex: "#ae7aff",
             glowHex: "#22d3ee",
-            summary: "Creata dal tuo flusso di coscienza.",
+            summary: "Avviata dal tuo flusso di lavoro.",
             defaultView: "todo",
             todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su \u201C${clean}\u201D`, meta: "Appena creata", done: false, progress: 0.15 }]
-          });
-          genBody.addEventListener("dragstart", (e) => {
-            const dragCard = e.target.closest("[data-drag-file]");
-            if (dragCard) {
-              e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-              e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-            }
-          });
-          desktopSurfaces = initDesktopSurfaces({
-            desktopStore,
-            getProfile: () => profileEngine.getProfile(),
-            studioPresets: STUDIO_PRESETS,
-            applyUiAdaptation,
-            resetOriginalOrganicUi,
-            rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-            canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-            getSnapshot: () => state.snapshot,
-            openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-            getCurrentDetailView: () => state.detailViewId,
-            isInDetailMode: () => state.detailTargetMix > 0.5,
-            exitDetailToHub: () => exitDetailMode(),
-            rerenderStage: () => {
-              if (state.detailTargetMix > 0.5) renderGenerativePanel();
-            },
-            showToast,
-            closeHostPopovers: () => {
-              roomPopover.classList.remove("open");
-              networkPopover?.classList.remove("open");
-              devicesPopover?.classList.remove("open");
-              audioPopover?.classList.remove("open");
-              document.getElementById("stream-popover").classList.remove("open");
-              document.getElementById("sediment-popover").classList.remove("open");
-            },
-            omniInputEl,
-            submitAiPrompt: (p) => submitThought(p)
           });
           rebuildBubbleNodes();
           renderHud();
           enterDetailMode(slot.id, "todo");
-          showWhisper(`Creata bolla \u201C${slot.title}\u201D.`);
+          showWhisper(`Creata attivit\xE0 \u201C${slot.title}\u201D.`);
           return;
         }
       }
@@ -14276,6 +13199,7 @@ ${cmdOut}minos$ `;
       }
     }
     function updatePopHold(nowMs) {
+      if (isOrderedMode()) return;
       if (popHold.active) {
         popHold.charge = Math.max(0, Math.min(1, (nowMs - popHold.start - 200) / 950));
         if (popHold.charge >= 1) {
@@ -14291,14 +13215,12 @@ ${cmdOut}minos$ `;
       const charging = popHold.charge > 0.06;
       heroDetailActions.classList.toggle(
         "show",
-        Boolean(
-          charging || focusRing.hover || focusRing.dragging || state.detailBubbleId && state.hoveredBubbleId === state.detailBubbleId
-        )
+        Boolean(charging || state.detailBubbleId && state.hoveredBubbleId === state.detailBubbleId)
       );
       if (charging !== popHold.lastCharging) {
         popHold.lastCharging = charging;
         heroDetailActions.classList.toggle("charging", charging);
-        heroDetailActions.innerHTML = charging ? "continua a tenere\u2026 la bolla sta per scoppiare" : "tocca per tornare &nbsp;\xB7&nbsp; tieni premuto per scoppiare";
+        heroDetailActions.innerHTML = charging ? "continua a tenere per chiudere l\u2019attivit\xE0\u2026" : "tocca per tornare &nbsp;\xB7&nbsp; tieni premuto per chiudere";
       }
     }
     function setMicUi(active) {
@@ -14438,9 +13360,13 @@ ${cmdOut}minos$ `;
     function submitThought(text) {
       const val = text.trim();
       if (!val) return;
-      releaseThought(val);
       omniInputEl.value = "";
       updateHasTextClass();
+      if (isOrderedMode()) {
+        handleNaturalCommand(val);
+        return;
+      }
+      releaseThought(val);
       setTimeout(() => handleNaturalCommand(val), 640);
     }
     window.addEventListener(
@@ -14539,7 +13465,6 @@ ${cmdOut}minos$ `;
         state.boardEnter = true;
         state.bridgePulse = 1;
         renderGenerativePanel();
-        desktopSurfaces?.syncMediaPipOnViewChange();
       }
     });
     const boardDrag = { el: null, sx: 0, sy: 0, ox: 0, oy: 0, moved: false, justDragged: false };
@@ -14643,41 +13568,6 @@ ${cmdOut}minos$ `;
             });
           }
           renderGenerativePanel();
-          genBody.addEventListener("dragstart", (e2) => {
-            const dragCard = e2.target.closest("[data-drag-file]");
-            if (dragCard) {
-              e2.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-              e2.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-            }
-          });
-          desktopSurfaces = initDesktopSurfaces({
-            desktopStore,
-            getProfile: () => profileEngine.getProfile(),
-            studioPresets: STUDIO_PRESETS,
-            applyUiAdaptation,
-            resetOriginalOrganicUi,
-            rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-            canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-            getSnapshot: () => state.snapshot,
-            openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-            getCurrentDetailView: () => state.detailViewId,
-            isInDetailMode: () => state.detailTargetMix > 0.5,
-            exitDetailToHub: () => exitDetailMode(),
-            rerenderStage: () => {
-              if (state.detailTargetMix > 0.5) renderGenerativePanel();
-            },
-            showToast,
-            closeHostPopovers: () => {
-              roomPopover.classList.remove("open");
-              networkPopover?.classList.remove("open");
-              devicesPopover?.classList.remove("open");
-              audioPopover?.classList.remove("open");
-              document.getElementById("stream-popover").classList.remove("open");
-              document.getElementById("sediment-popover").classList.remove("open");
-            },
-            omniInputEl,
-            submitAiPrompt: (p) => submitThought(p)
-          });
           rebuildBubbleNodes();
         }
         return;
@@ -14706,12 +13596,9 @@ ${cmdOut}minos$ `;
           showToast(`Salvato ${b.pdf.filename.replace(".pdf", "_modificato.pdf")}`);
           addLog("system", `PDF modificato e pronto in ${b.title}.`);
         } else if (a === "open-pdfcraft") {
-          desktopStore.activeFileId = b.id === "wolico" ? "file-fattura-wolico" : "file-budget-pdf";
-          openTab(b, "app-pdfcraft");
-          renderGenerativePanel();
+          launchNativeAppInActiveActivity("pdfcraft", b.pdf?.filename || null, "split_detail");
         } else if (a === "copy-pdf-usb") {
-          const fid = b.id === "wolico" ? "file-fattura-wolico" : "file-budget-pdf";
-          desktopSurfaces?.handleDropFileToUsb(fid);
+          desktopSurfaces?.handleUsbCopy(b.pdf?.filename || "Documento.pdf");
         }
         return;
       }
@@ -14729,95 +13616,6 @@ ${cmdOut}minos$ `;
       }, 140);
     });
     document.getElementById("crumb-back").onclick = exitDetailMode;
-    function focusFromPointer(e) {
-      const hb = state.layout.bubbles.find((x) => x.isHero);
-      if (!hb) return null;
-      let a = Math.atan2(e.clientY - hb.y, e.clientX - hb.x) + Math.PI / 2;
-      if (a < 0) a += Math.PI * 2;
-      let pct = a / (Math.PI * 2) * 100;
-      pct = pct > 90 ? 0 : Math.min(80, pct);
-      return Math.round(pct / 5) * 5;
-    }
-    function applyRingFocus(e) {
-      const b = getBubble(state.detailBubbleId);
-      const v = focusFromPointer(e);
-      if (!b || v === null || v === b.focus) return;
-      b.focus = v;
-      fpsGovernor.wake("focusRing", performance.now());
-    }
-    focusRingHitEl.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || state.detailTargetMix < 0.5) return;
-      focusRing.dragging = true;
-      focusRingHitEl.classList.add("dragging");
-      focusRingHitEl.setPointerCapture(e.pointerId);
-      applyRingFocus(e);
-    });
-    focusRingHitEl.addEventListener("pointermove", (e) => {
-      if (focusRing.dragging) applyRingFocus(e);
-    });
-    const endRingDrag = () => {
-      if (!focusRing.dragging) return;
-      focusRing.dragging = false;
-      focusRingHitEl.classList.remove("dragging");
-      const hero = getBubble(state.detailBubbleId);
-      if (hero) {
-        const others = currentRoom().bubbles.filter((x) => x.id !== hero.id && !x.popped && !x.isEmpty);
-        const othersTotal = others.reduce((s, x) => s + x.focus, 0);
-        const budget = Math.max(0, 100 - hero.focus);
-        if (othersTotal > budget && othersTotal > 0) {
-          others.forEach((x) => {
-            x.focus = Math.round(x.focus * budget / othersTotal / 5) * 5;
-          });
-        }
-        rpc.call("minosd.bubble.focus", { bubble_id: hero.daemonId || hero.id, focus_pct: hero.focus }).catch(() => {
-        });
-      }
-      genBody.addEventListener("dragstart", (e) => {
-        const dragCard = e.target.closest("[data-drag-file]");
-        if (dragCard) {
-          e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-          e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-        }
-      });
-      desktopSurfaces = initDesktopSurfaces({
-        desktopStore,
-        getProfile: () => profileEngine.getProfile(),
-        studioPresets: STUDIO_PRESETS,
-        applyUiAdaptation,
-        resetOriginalOrganicUi,
-        rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-        canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-        getSnapshot: () => state.snapshot,
-        openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-        getCurrentDetailView: () => state.detailViewId,
-        isInDetailMode: () => state.detailTargetMix > 0.5,
-        exitDetailToHub: () => exitDetailMode(),
-        rerenderStage: () => {
-          if (state.detailTargetMix > 0.5) renderGenerativePanel();
-        },
-        showToast,
-        closeHostPopovers: () => {
-          roomPopover.classList.remove("open");
-          networkPopover?.classList.remove("open");
-          devicesPopover?.classList.remove("open");
-          audioPopover?.classList.remove("open");
-          document.getElementById("stream-popover").classList.remove("open");
-          document.getElementById("sediment-popover").classList.remove("open");
-        },
-        omniInputEl,
-        submitAiPrompt: (p) => submitThought(p)
-      });
-      rebuildBubbleNodes();
-      renderHud();
-    };
-    focusRingHitEl.addEventListener("pointerup", endRingDrag);
-    focusRingHitEl.addEventListener("pointercancel", endRingDrag);
-    focusRingHitEl.addEventListener("mouseenter", () => {
-      focusRing.hover = true;
-    });
-    focusRingHitEl.addEventListener("mouseleave", () => {
-      focusRing.hover = false;
-    });
     document.getElementById("live-pill").onclick = (e) => {
       e.stopPropagation();
       document.getElementById("stream-popover").classList.toggle("open");
@@ -14826,47 +13624,11 @@ ${cmdOut}minos$ `;
       currentRoom().bubbles.forEach((b) => {
         if (b.popped) {
           b.popped = false;
-          b.focus = b.prevFocus || 20;
         }
-      });
-      genBody.addEventListener("dragstart", (e) => {
-        const dragCard = e.target.closest("[data-drag-file]");
-        if (dragCard) {
-          e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-          e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-        }
-      });
-      desktopSurfaces = initDesktopSurfaces({
-        desktopStore,
-        getProfile: () => profileEngine.getProfile(),
-        studioPresets: STUDIO_PRESETS,
-        applyUiAdaptation,
-        resetOriginalOrganicUi,
-        rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-        canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-        getSnapshot: () => state.snapshot,
-        openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-        getCurrentDetailView: () => state.detailViewId,
-        isInDetailMode: () => state.detailTargetMix > 0.5,
-        exitDetailToHub: () => exitDetailMode(),
-        rerenderStage: () => {
-          if (state.detailTargetMix > 0.5) renderGenerativePanel();
-        },
-        showToast,
-        closeHostPopovers: () => {
-          roomPopover.classList.remove("open");
-          networkPopover?.classList.remove("open");
-          devicesPopover?.classList.remove("open");
-          audioPopover?.classList.remove("open");
-          document.getElementById("stream-popover").classList.remove("open");
-          document.getElementById("sediment-popover").classList.remove("open");
-        },
-        omniInputEl,
-        submitAiPrompt: (p) => submitThought(p)
       });
       rebuildBubbleNodes();
       renderHud();
-      showToast("Tutte le bolle ripristinate");
+      showToast("Tutte le attivit\xE0 ripristinate");
     };
     const toggleMic = () => state.audio.listening ? stopVoice() : startVoice();
     horizonCoreEl.onclick = () => {
@@ -14910,42 +13672,6 @@ ${cmdOut}minos$ `;
         t.popped = false;
         t.status = "background";
         t.statusLabel = "In background";
-        t.focus = Math.max(t.focus, 15);
-        genBody.addEventListener("dragstart", (e) => {
-          const dragCard = e.target.closest("[data-drag-file]");
-          if (dragCard) {
-            e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
-            e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
-          }
-        });
-        desktopSurfaces = initDesktopSurfaces({
-          desktopStore,
-          getProfile: () => profileEngine.getProfile(),
-          studioPresets: STUDIO_PRESETS,
-          applyUiAdaptation,
-          resetOriginalOrganicUi,
-          rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
-          canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
-          getSnapshot: () => state.snapshot,
-          openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-          getCurrentDetailView: () => state.detailViewId,
-          isInDetailMode: () => state.detailTargetMix > 0.5,
-          exitDetailToHub: () => exitDetailMode(),
-          rerenderStage: () => {
-            if (state.detailTargetMix > 0.5) renderGenerativePanel();
-          },
-          showToast,
-          closeHostPopovers: () => {
-            roomPopover.classList.remove("open");
-            networkPopover?.classList.remove("open");
-            devicesPopover?.classList.remove("open");
-            audioPopover?.classList.remove("open");
-            document.getElementById("stream-popover").classList.remove("open");
-            document.getElementById("sediment-popover").classList.remove("open");
-          },
-          omniInputEl,
-          submitAiPrompt: (p) => submitThought(p)
-        });
         rebuildBubbleNodes();
       }
       renderHud();
@@ -15016,6 +13742,12 @@ ${cmdOut}minos$ `;
     }, 15e3);
     function frame(now) {
       requestAnimationFrame(frame);
+      if (isOrderedMode()) {
+        const dt2 = Math.min(0.05, (now - state.lastFrameTime) / 1e3);
+        state.lastFrameTime = now;
+        if (state.audio.listening) updateAudio(dt2);
+        return;
+      }
       if (!fpsGovernor.shouldRenderFrame(now)) return;
       const dt = Math.min(0.05, (now - state.lastFrameTime) / 1e3);
       state.lastFrameTime = now;
@@ -15081,12 +13813,13 @@ ${cmdOut}minos$ `;
     genBody.addEventListener("dragstart", (e) => {
       const dragCard = e.target.closest("[data-drag-file]");
       if (dragCard) {
-        e.dataTransfer?.setData("text/minos-file-id", dragCard.dataset.dragFile);
+        e.dataTransfer?.setData("text/minos-file-path", dragCard.dataset.dragFile);
         e.dataTransfer?.setData("text/plain", dragCard.dataset.dragFile);
       }
     });
     desktopSurfaces = initDesktopSurfaces({
       desktopStore,
+      rpc,
       getProfile: () => profileEngine.getProfile(),
       studioPresets: STUDIO_PRESETS,
       applyUiAdaptation,
@@ -15094,10 +13827,28 @@ ${cmdOut}minos$ `;
       rollbackUi: () => rpc.call("minosd.ui.rollback", {}).then(() => showToast("Modifica UI annullata")),
       canRollbackUi: () => Boolean(state.snapshot?.ui_history?.can_rollback),
       getSnapshot: () => state.snapshot,
-      openStageApp: (viewId) => openStageAppInActiveBubble(viewId),
-      getCurrentDetailView: () => state.detailViewId,
-      isInDetailMode: () => state.detailTargetMix > 0.5,
-      exitDetailToHub: () => exitDetailMode(),
+      onAppearanceModeChanged: (nextMode) => {
+        if (nextMode === "ordered") {
+          bubbleEls.forEach((el2) => {
+            el2.style.width = "";
+            el2.style.height = "";
+            el2.style.transform = "";
+            el2.style.opacity = "";
+            el2.style.pointerEvents = "";
+          });
+          fxCtx.clearRect(0, 0, state.layout.w, state.layout.h);
+          syncDomPositions();
+        } else {
+          fpsGovernor.wake("appearance-organic", performance.now());
+          computeLayout((performance.now() - state.startTime) / 1e3);
+          syncDomPositions();
+        }
+        renderHud();
+        if (state.detailBubbleId) renderGenerativePanel();
+      },
+      launchNativeAppInActiveActivity,
+      setNativeAppSlot,
+      closeNativeAppInActivity,
       rerenderStage: () => {
         if (state.detailTargetMix > 0.5) renderGenerativePanel();
       },
