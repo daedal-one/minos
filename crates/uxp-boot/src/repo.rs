@@ -32,7 +32,11 @@ use zeroize::Zeroize;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_CHANNEL: &str = "stable";
 
@@ -605,20 +609,11 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
     let mut reused_blobs = 0usize;
     let mut delta_bytes_fetched = 0u64;
 
-    if opts.hydrate_all_blobs {
-        for blob in &manifest.blobs {
-            let expected_cid = decode_hex_32(&blob.cid)?;
-            let local_path = cas.blob_path(&blob.cid);
-            if local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok() {
-                reused_blobs += 1;
-                continue;
-            }
-            let blob_rel = format!("blobs/{}/{}", &blob.cid[..2], blob.cid);
-            let bytes = fetch_from_any_verified(&all_sources, &blob_rel, &expected_cid)?;
-            delta_bytes_fetched = delta_bytes_fetched.saturating_add(bytes.len() as u64);
-            cas.write_verified_blob(&bytes)?;
-            delta_blobs_fetched += 1;
-        }
+    if opts.hydrate_all_blobs && !manifest.blobs.is_empty() {
+        let stats = hydrate_manifest_blobs(&cas, &all_sources, &manifest.blobs)?;
+        delta_blobs_fetched = stats.fetched_blobs;
+        reused_blobs = stats.reused_blobs;
+        delta_bytes_fetched = stats.fetched_bytes;
     }
 
     // 3. Fetch & verify candidate UKI (`BLAKE3(uki) == release.statement.uki_hash`)
@@ -677,6 +672,275 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
         delta_blobs_fetched,
         reused_blobs,
         delta_bytes_fetched,
+    })
+}
+
+struct HydrateStats {
+    fetched_blobs: usize,
+    reused_blobs: usize,
+    fetched_bytes: u64,
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * KIB;
+    const GIB: f64 = 1024.0 * MIB;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn render_progress_bar(
+    done_blobs: usize,
+    total_blobs: usize,
+    done_bytes: u64,
+    total_bytes: u64,
+    elapsed: Duration,
+    use_color: bool,
+) -> String {
+    let frac = if total_bytes > 0 {
+        (done_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    } else if total_blobs > 0 {
+        (done_blobs as f64 / total_blobs as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    const BAR_WIDTH: usize = 20;
+    let filled = ((frac * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
+    let empty = BAR_WIDTH - filled;
+
+    let secs = elapsed.as_secs_f64();
+    let rate_mib = if secs > 0.05 {
+        (done_bytes as f64 / (1024.0 * 1024.0)) / secs
+    } else {
+        0.0
+    };
+    let eta_str = if done_bytes > 0 && total_bytes > done_bytes && secs > 0.5 {
+        let rate_bps = done_bytes as f64 / secs;
+        let rem = ((total_bytes - done_bytes) as f64 / rate_bps).round() as u64;
+        format!("ETA {}", format_eta(rem))
+    } else if done_blobs >= total_blobs {
+        "done".to_string()
+    } else {
+        "ETA --:--".to_string()
+    };
+
+    let filled_bar = "█".repeat(filled);
+    let empty_bar = "░".repeat(empty);
+    if use_color {
+        format!(
+            "  \x1b[1;36m[\x1b[0;36m{filled_bar}\x1b[90m{empty_bar}\x1b[1;36m]\x1b[0m \x1b[1m{:5.1}%\x1b[0m  {done_blobs}/{total_blobs}  {}/{}  {rate_mib:.0} MiB/s  {eta_str}",
+            frac * 100.0,
+            format_bytes_human(done_bytes),
+            format_bytes_human(total_bytes),
+        )
+    } else {
+        format!(
+            "  [{filled_bar}{empty_bar}] {:5.1}%  {done_blobs}/{total_blobs}  {}/{}  {rate_mib:.0} MiB/s  {eta_str}",
+            frac * 100.0,
+            format_bytes_human(done_bytes),
+            format_bytes_human(total_bytes),
+        )
+    }
+}
+
+/// Parallel, single-hash bulk hydration of CAS blobs with a live progress bar and a single
+/// filesystem sync at the end instead of per-blob `fsync()`.
+fn hydrate_manifest_blobs(
+    cas: &CasStore,
+    sources: &[String],
+    blobs: &[ManifestBlob],
+) -> Result<HydrateStats, BootError> {
+    let total_blobs = blobs.len();
+    let total_bytes: u64 = blobs.iter().map(|b| b.size).sum();
+    let is_tty = std::io::stderr().is_terminal();
+    let show_progress = (is_tty && total_blobs >= 16) || total_blobs >= 256;
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .min(total_blobs.max(1));
+
+    let next_idx = AtomicUsize::new(0);
+    let done_blobs = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let fetched_blobs = AtomicUsize::new(0);
+    let reused_blobs = AtomicUsize::new(0);
+    let fetched_bytes = AtomicU64::new(0);
+    let abort = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let first_err: Mutex<Option<BootError>> = Mutex::new(None);
+    let start = Instant::now();
+
+    std::thread::scope(|s| {
+        if show_progress {
+            let done_blobs_ref = &done_blobs;
+            let done_bytes_ref = &done_bytes;
+            let finished_ref = &finished;
+            s.spawn(move || {
+                let mut stderr = std::io::stderr();
+                let mut last_pct_step = 0usize;
+                while !finished_ref.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let db = done_blobs_ref.load(Ordering::Relaxed);
+                    let dbytes = done_bytes_ref.load(Ordering::Relaxed);
+                    if is_tty {
+                        let line = render_progress_bar(
+                            db,
+                            total_blobs,
+                            dbytes,
+                            total_bytes,
+                            start.elapsed(),
+                            true,
+                        );
+                        let _ = write!(stderr, "\r{line}\x1b[K");
+                        let _ = stderr.flush();
+                    } else {
+                        let pct = if total_blobs > 0 {
+                            (db * 100) / total_blobs
+                        } else {
+                            100
+                        };
+                        if pct >= last_pct_step + 10 {
+                            last_pct_step = (pct / 10) * 10;
+                            let line = render_progress_bar(
+                                db,
+                                total_blobs,
+                                dbytes,
+                                total_bytes,
+                                start.elapsed(),
+                                false,
+                            );
+                            let _ = writeln!(stderr, "{line}");
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_idx_ref = &next_idx;
+            let done_blobs_ref = &done_blobs;
+            let done_bytes_ref = &done_bytes;
+            let fetched_blobs_ref = &fetched_blobs;
+            let reused_blobs_ref = &reused_blobs;
+            let fetched_bytes_ref = &fetched_bytes;
+            let abort_ref = &abort;
+            let first_err_ref = &first_err;
+
+            handles.push(s.spawn(move || {
+                loop {
+                    if abort_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_blobs {
+                        break;
+                    }
+                    let blob = &blobs[idx];
+                    let res: Result<(), BootError> = (|| {
+                        let expected_cid = decode_hex_32(&blob.cid)?;
+                        let local_path = cas.blob_path(&blob.cid);
+                        if local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok() {
+                            reused_blobs_ref.fetch_add(1, Ordering::Relaxed);
+                            done_bytes_ref.fetch_add(blob.size, Ordering::Relaxed);
+                            done_blobs_ref.fetch_add(1, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        let blob_rel = format!("blobs/{}/{}", &blob.cid[..2], blob.cid);
+                        let bytes = fetch_from_any_verified(sources, &blob_rel, &expected_cid)?;
+                        let len = bytes.len() as u64;
+                        cas.write_preverified_blob_unsynced(&blob.cid, &bytes)?;
+                        fetched_bytes_ref.fetch_add(len, Ordering::Relaxed);
+                        fetched_blobs_ref.fetch_add(1, Ordering::Relaxed);
+                        done_bytes_ref.fetch_add(len.max(blob.size), Ordering::Relaxed);
+                        done_blobs_ref.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        abort_ref.store(true, Ordering::Relaxed);
+                        let mut guard = first_err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+        finished.store(true, Ordering::Relaxed);
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        if show_progress && is_tty {
+            let _ = writeln!(std::io::stderr());
+        }
+        return Err(err);
+    }
+
+    let fb = fetched_blobs.load(Ordering::Relaxed);
+    let rb = reused_blobs.load(Ordering::Relaxed);
+    let fbytes = fetched_bytes.load(Ordering::Relaxed);
+
+    if fb > 0 {
+        if show_progress && is_tty {
+            let mut stderr = std::io::stderr();
+            let _ = write!(
+                stderr,
+                "\r  \x1b[1;36m[\x1b[0;36m{}\x1b[1;36m]\x1b[0m \x1b[1m100.0%\x1b[0m  Flushing to disk...\x1b[K",
+                "█".repeat(20)
+            );
+            let _ = stderr.flush();
+        }
+        cas.sync_store()?;
+    }
+
+    if show_progress {
+        let elapsed = start.elapsed();
+        let secs = elapsed.as_secs_f64().max(0.001);
+        let rate_mib = (fbytes as f64 / (1024.0 * 1024.0)) / secs;
+        let mut stderr = std::io::stderr();
+        if is_tty {
+            let _ = writeln!(
+                stderr,
+                "\r  \x1b[1;32m[OK]\x1b[0m Verified & wrote {fb} blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)\x1b[K",
+                format_bytes_human(fbytes),
+                elapsed.as_secs_f64(),
+            );
+        } else {
+            let _ = writeln!(
+                stderr,
+                "  Verified & wrote {fb} blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)",
+                format_bytes_human(fbytes),
+                elapsed.as_secs_f64(),
+            );
+        }
+    }
+
+    Ok(HydrateStats {
+        fetched_blobs: fb,
+        reused_blobs: rb,
+        fetched_bytes: fbytes,
     })
 }
 
