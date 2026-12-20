@@ -130,7 +130,7 @@ pub fn write_hardened_loader_conf(esp_dir: &Path) -> Result<(), BootError> {
     let loader_conf = esp_dir.join("loader/loader.conf");
     let content = "\
 default minos-gen*
-timeout 2
+timeout 0
 editor no
 auto-entries 1
 auto-firmware 1
