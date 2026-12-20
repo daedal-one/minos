@@ -1,16 +1,14 @@
 //! `minos-agentshell-session` CLI entrypoint:
-//! - `minos-agentshell-session [run] [OPTIONS]` — supervises `minosd` + Wayland compositor (`labwc`/`cage`)
+//! - `minos-agentshell-session [run] [OPTIONS]` — supervises `minosd` + `cosmic-comp` + `AgentShell`
 //! - `minos-agentshell-session --dry-run [OPTIONS]` — emits resolved `SessionLaunchPlan` JSON without spawning
 //! - `minos-agentshell-session hw-status [--pretty]` — probes battery, backlight, PipeWire & NetworkManager
 
 use minos_agentshell_session::{
-    CompositorKind, SessionConfig, build_launch_plan, discover_removable_volumes,
-    discover_system_desktop_apps, probe_hardware_status, resolve_session_runtime_dir_path,
-    run_session,
+    SessionConfig, build_launch_plan, discover_removable_volumes, discover_system_desktop_apps,
+    probe_hardware_status, resolve_session_runtime_dir_path, run_session,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -31,10 +29,8 @@ fn print_usage() {
            minos-agentshell-session list-apps [--pretty]\n  \
            minos-agentshell-session list-volumes [--pretty]\n\n\
          OPTIONS:\n  \
-           --compositor <cage|labwc>   Wayland compositor mode (default: labwc)\n  \
+           --cosmic-comp-bin <PATH>    Path to cosmic-comp binary (default: cosmic-comp)\n  \
            --browser <PATH>            Ozone-Wayland browser binary (default: chromium)\n  \
-           --cage-bin <PATH>           Path to cage binary (default: cage)\n  \
-           --labwc-bin <PATH>          Path to labwc binary (default: labwc)\n  \
            --minosd-bin <PATH>         Path to minosd binary (default: minosd)\n  \
            --http-host <HOST>          minosd loopback host (default: 127.0.0.1)\n  \
            --http-port, --port <PORT>  minosd HTTP/WS port (default: 4319)\n  \
@@ -92,26 +88,15 @@ fn parse_cli<I: IntoIterator<Item = String>>(
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
-            "--compositor" => {
-                let val = args
+            "--cosmic-comp-bin" => {
+                cfg.cosmic_comp_bin = args
                     .next()
-                    .ok_or_else(|| "--compositor requires 'cage' or 'labwc'".to_string())?;
-                cfg.compositor = CompositorKind::from_str(&val)?;
+                    .ok_or_else(|| "--cosmic-comp-bin requires a binary path".to_string())?;
             }
             "--browser" => {
                 cfg.browser_bin = args
                     .next()
                     .ok_or_else(|| "--browser requires a binary path".to_string())?;
-            }
-            "--cage-bin" => {
-                cfg.cage_bin = args
-                    .next()
-                    .ok_or_else(|| "--cage-bin requires a binary path".to_string())?;
-            }
-            "--labwc-bin" => {
-                cfg.labwc_bin = args
-                    .next()
-                    .ok_or_else(|| "--labwc-bin requires a binary path".to_string())?;
             }
             "--minosd-bin" => {
                 cfg.minosd_bin = args
@@ -309,11 +294,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_dry_run_cage_and_labwc_modes() {
+    fn cli_parses_dry_run_cosmic_comp_session() {
         let parsed = parse_cli(
             [
-                "--compositor",
-                "cage",
+                "--cosmic-comp-bin",
+                "/run/current-system/sw/bin/cosmic-comp",
                 "--browser",
                 "/run/current-system/sw/bin/chromium",
                 "--http-port",
@@ -331,7 +316,7 @@ mod tests {
         match parsed {
             CliCommand::Run { config, dry_run } => {
                 assert!(dry_run);
-                assert_eq!(config.compositor, CompositorKind::Cage);
+                assert_eq!(config.cosmic_comp_bin, "/run/current-system/sw/bin/cosmic-comp");
                 assert_eq!(config.browser_bin, "/run/current-system/sw/bin/chromium");
                 assert_eq!(config.http_port, 4321);
                 assert_eq!(config.web_dir, Some(PathBuf::from("/nix/store/demo-web")));

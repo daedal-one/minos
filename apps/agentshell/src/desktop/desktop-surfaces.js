@@ -16,6 +16,7 @@
 
 import {
   addCalendarEvent,
+  COSMIC_ACCENT_SWATCHES,
   ejectUsbVolumeLocal,
   formatBytes,
   markAllSystemAlertsRead,
@@ -43,7 +44,8 @@ const DESKTOP_ICONS = {
   chat: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
   sliders: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
   grid: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>',
-  sparkles: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.5 4.5 2.5 6.5 7 7-4.5.5-6.5 2.5-7 7-.5-4.5-2.5-6.5-7-7 4.5-.5 6.5-2.5 7-7Z"/></svg>',
+  sparkles: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  organic: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="12" r="5"/><circle cx="15.5" cy="12" r="4.5"/></svg>',
   usb: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><path d="M4.7 19.3 19 5"/><path d="m21 3-3 1 2 2Z"/><path d="M9.26 7.68 5 12l2 5"/><path d="m10 14 5 2 3.5-3.5"/><path d="m18 12 1-1 1 1-1 1Z"/></svg>',
   eject: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 5 5 14 19 14 12 5"/><line x1="5" y1="19" x2="19" y2="19"/></svg>',
   window: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>',
@@ -56,6 +58,7 @@ export function initDesktopSurfaces(host) {
     getProfile,
     studioPresets,
     applyUiAdaptation,
+    updateCosmicTheme,
     resetOriginalOrganicUi,
     rollbackUi,
     canRollbackUi,
@@ -120,7 +123,7 @@ export function initDesktopSurfaces(host) {
 
     ctxMenuEl.innerHTML = `
       <button type="button" class="ctx-menu-item" data-ctx="toggle-appearance">
-        <span class="ctx-menu-item-left">${isOrdered ? DESKTOP_ICONS.sparkles : DESKTOP_ICONS.grid}<span>${
+        <span class="ctx-menu-item-left">${isOrdered ? DESKTOP_ICONS.organic : DESKTOP_ICONS.grid}<span>${
           isOrdered ? 'Passa a vista organica' : 'Passa a vista squadrata e ordinata'
         }</span></span>
       </button>
@@ -209,8 +212,11 @@ export function initDesktopSurfaces(host) {
   function renderSettingsSheet() {
     if (!settingsBackdropEl) return;
     const prof = getProfile();
-    const curShader = prof.styles?.shader_preset || 'metaball-aurora';
-    const curTheme = prof.styles?.theme_mode || 'dark';
+    const ct = desktopStore.cosmicTheme || {};
+    const isDark = ct.is_dark !== false;
+    const isFrosted = ct.is_frosted !== false;
+    const curAccent = (ct.accent_hex || '#63D0DF').toUpperCase();
+    const curRoundness = ct.roundness || 'round';
     const curNav = prof.navigation?.lens_nav_style || 'floating-pills';
     const curVoiceHints = prof.navigation?.show_voice_hints !== false;
     const splitPct = Math.round((prof.layout?.detail_split_ratio || 0.42) * 100);
@@ -222,51 +228,69 @@ export function initDesktopSurfaces(host) {
     if (tab === 'appearance') {
       bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Carattere dell’interfaccia</span><span>Zero configurazione</span></div>
+          <div class="settings-sec-label"><span>Disposizione spazio</span><span>1 clic</span></div>
           <div class="settings-grid-2">
             <button type="button" class="settings-card-opt ${!isOrdered ? 'active' : ''}" data-set-mode="organic">
-              <div class="settings-opt-title">Organico e fluido</div>
-              <div class="settings-opt-sub">Superfici morbide rifrattive e transizioni spaziali continue</div>
+              <div class="settings-opt-title">Organica spaziale</div>
+              <div class="settings-opt-sub">Cluster fluido con transizioni continue</div>
             </button>
             <button type="button" class="settings-card-opt ${isOrdered ? 'active' : ''}" data-set-mode="ordered">
-              <div class="settings-opt-title">Squadrato e ordinato</div>
-              <div class="settings-opt-sub">Griglia rigorosa a riquadri netti, zero animazioni superflue e 0% WebGL</div>
+              <div class="settings-opt-title">Squadrata e ordinata</div>
+              <div class="settings-opt-sub">Riquadri strutturati COSMIC e 0% WebGL</div>
             </button>
           </div>
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Tema colore</span><span>Contrasto garantito (WCAG AA)</span></div>
+          <div class="settings-sec-label"><span>Modalità tema COSMIC</span><span>Sincronizzata con le app native</span></div>
           <div class="settings-grid-2">
-            <button type="button" class="settings-card-opt ${curTheme === 'dark' ? 'active' : ''}" data-set-theme="dark">
+            <button type="button" class="settings-card-opt ${isDark ? 'active' : ''}" data-set-cosmic-dark="true">
               <div class="settings-opt-title">Scuro</div>
-              <div class="settings-opt-sub">Riposante e ad alto contrasto</div>
+              <div class="settings-opt-sub">Superfici COSMIC antracite (#1B1B1F)</div>
             </button>
-            <button type="button" class="settings-card-opt ${curTheme === 'light' ? 'active' : ''}" data-set-theme="light">
+            <button type="button" class="settings-card-opt ${!isDark ? 'active' : ''}" data-set-cosmic-dark="false">
               <div class="settings-opt-title">Chiaro</div>
-              <div class="settings-opt-sub">Nitido per ambienti molto illuminati</div>
+              <div class="settings-opt-sub">Superfici COSMIC chiare (#F4F4F7)</div>
             </button>
           </div>
         </div>
 
-        ${
-          !isOrdered
-            ? `<div class="settings-section">
-                <div class="settings-sec-label"><span>Atmosfera sfondo</span></div>
-                <div class="settings-grid-2">
-                  ${studioPresets
-                    .map(
-                      (p) => `
-                    <button type="button" class="settings-card-opt ${curShader === p.patch?.styles?.shader_preset ? 'active' : ''}" data-set-preset="${escapeHtml(p.id)}">
-                      <div class="settings-opt-title">${escapeHtml(p.title)}</div>
-                      <div class="settings-opt-sub">${escapeHtml(p.reason)}</div>
-                    </button>`
-                    )
-                    .join('')}
-                </div>
-              </div>`
-            : ''
-        }
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Colore di accento</span><span>Condiviso con COSMIC Files &amp; Terminale</span></div>
+          <div class="cosmic-swatch-row">
+            ${COSMIC_ACCENT_SWATCHES.map((sw) => {
+              const hex = (isDark ? sw.darkHex : sw.lightHex).toUpperCase();
+              const active = curAccent === sw.darkHex.toUpperCase() || curAccent === sw.lightHex.toUpperCase();
+              return `<button type="button" class="cosmic-swatch ${active ? 'active' : ''}" data-set-accent="${hex}" title="${escapeHtml(sw.label)}" aria-label="${escapeHtml(sw.label)}" style="--sw:${hex};"></button>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Trasparenza, sfocatura e angoli (cosmic-comp)</span></div>
+          <button type="button" class="sys-toggle-row ${isFrosted ? 'is-on' : ''}" id="settings-frosted-toggle">
+            <div>
+              <div class="sys-row-title">Effetto vetro smerigliato (Blur dual-Kawase)</div>
+              <div class="sys-row-sub">Sfocatura pannelli e finestre COSMIC (<code>is_frosted</code>)</div>
+            </div>
+            <span class="sys-pill-state">${isFrosted ? 'Attivo' : 'Opaco'}</span>
+          </button>
+          <div class="settings-grid-3" style="margin-top:4px;">
+            ${[
+              ['round', 'Arrotondato', '16px'],
+              ['slightly_round', 'Morbido', '8px'],
+              ['square', 'Squadrato', '2px'],
+            ]
+              .map(
+                ([rid, label, hint]) => `
+              <button type="button" class="settings-card-opt ${curRoundness === rid ? 'active' : ''}" data-set-roundness="${rid}">
+                <div class="settings-opt-title">${label}</div>
+                <div class="settings-opt-sub">Raggio ${hint}</div>
+              </button>`
+              )
+              .join('')}
+          </div>
+        </div>
 
         <div class="settings-section">
           <div class="settings-sec-label"><span>Ripristino</span><span>Ctrl+Alt+R</span></div>
@@ -351,9 +375,9 @@ export function initDesktopSurfaces(host) {
     } else {
       bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Applicazioni Wayland native collegate a MinOS</span></div>
+          <div class="settings-sec-label"><span>Applicazioni Wayland native (cosmic-comp)</span></div>
           <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-            MinOS non reimplementa browser o file manager nel web: apre le vere applicazioni native nello Stage Wayland (<code>labwc</code>) e permette all’agente di affiancarti via MCP o terminale POSIX.
+            MinOS avvia le vere applicazioni native su <code>cosmic-comp</code> condividendo tema, accento e sfocatura COSMIC, mentre l’agente opera via MCP o POSIX.
           </div>
           <div class="settings-grid-2">
             ${NATIVE_APP_CATALOG.filter((a) => a.id !== 'settings')
@@ -409,32 +433,36 @@ export function initDesktopSurfaces(host) {
     settingsBackdropEl.querySelectorAll('[data-set-mode]').forEach((b) => {
       b.onclick = () => setAppearanceMode(b.dataset.setMode);
     });
-    settingsBackdropEl.querySelectorAll('[data-set-theme]').forEach((b) => {
+    settingsBackdropEl.querySelectorAll('[data-set-cosmic-dark]').forEach((b) => {
       b.onclick = () => {
-        const mode = b.dataset.setTheme;
-        const patch =
-          mode === 'light'
-            ? {
-                styles: {
-                  theme_mode: 'light',
-                  shader_preset: 'calm-paper',
-                  palette: { bg_void: '#F5F3EE', text_primary: '#18181B', text_muted: '#52525B', accent_primary: '#0F766E' },
-                },
-              }
-            : {
-                styles: {
-                  theme_mode: 'dark',
-                  shader_preset: 'metaball-aurora',
-                  palette: { bg_void: '#05060C', text_primary: '#F3F6FC', text_muted: '#94A3B8', accent_primary: '#2EF2B8' },
-                },
-              };
-        applyUiAdaptation(patch, `Tema ${mode}`).then(renderSettingsSheet);
+        const nextDark = b.dataset.setCosmicDark === 'true';
+        updateCosmicTheme({ is_dark: nextDark }, nextDark ? 'Tema COSMIC Scuro' : 'Tema COSMIC Chiaro').then(
+          renderSettingsSheet
+        );
       };
     });
-    settingsBackdropEl.querySelectorAll('[data-set-preset]').forEach((b) => {
+    settingsBackdropEl.querySelectorAll('[data-set-accent]').forEach((b) => {
       b.onclick = () => {
-        const p = studioPresets.find((x) => x.id === b.dataset.setPreset);
-        if (p) applyUiAdaptation(p.patch, p.reason).then(renderSettingsSheet);
+        updateCosmicTheme({ accent_hex: b.dataset.setAccent }, `Accento COSMIC ${b.dataset.setAccent}`).then(
+          renderSettingsSheet
+        );
+      };
+    });
+    const frostedBtn = settingsBackdropEl.querySelector('#settings-frosted-toggle');
+    if (frostedBtn) {
+      frostedBtn.onclick = () => {
+        const nextFrosted = !(desktopStore.cosmicTheme?.is_frosted !== false);
+        updateCosmicTheme(
+          { is_frosted: nextFrosted },
+          nextFrosted ? 'Sfocatura COSMIC attiva' : 'Superfici COSMIC opache'
+        ).then(renderSettingsSheet);
+      };
+    }
+    settingsBackdropEl.querySelectorAll('[data-set-roundness]').forEach((b) => {
+      b.onclick = () => {
+        updateCosmicTheme({ roundness: b.dataset.setRoundness }, `Angoli ${b.dataset.setRoundness}`).then(
+          renderSettingsSheet
+        );
       };
     });
     settingsBackdropEl.querySelectorAll('[data-set-nav]').forEach((b) => {
@@ -572,7 +600,7 @@ export function initDesktopSurfaces(host) {
             ? dayEvents
                 .map(
                   (ev) => `
-                <div class="cal-ev-item" style="--ev-col:${escapeHtml(ev.color)};">
+                <div class="cal-ev-item">
                   <div class="cal-ev-time">
                     <span>${escapeHtml(ev.time)} – ${escapeHtml(ev.endTime)}</span>
                     <span>${escapeHtml(ev.location)}</span>
@@ -580,7 +608,7 @@ export function initDesktopSurfaces(host) {
                   <div class="cal-ev-title">${escapeHtml(ev.title)}</div>
                   ${
                     ev.canJoinCall
-                      ? `<button type="button" class="btn btn-primary" data-join-call="${escapeHtml(ev.id)}" style="align-self:flex-start;padding:4px 10px;font-size:11.5px;margin-top:2px;">Apri call nel Browser</button>`
+                      ? `<button type="button" class="btn btn-primary" data-join-call="${escapeHtml(ev.id)}" style="align-self:flex-start;padding:4px 10px;font-size:11.5px;margin-top:2px;">Partecipa</button>`
                       : ''
                   }
                 </div>`
@@ -964,7 +992,7 @@ export function initDesktopSurfaces(host) {
     desktopStore.fullStage = Boolean(enabled);
     document.body.classList.toggle('mode-full-stage', desktopStore.fullStage);
     if (stageExpandBtn) {
-      stageExpandBtn.innerHTML = desktopStore.fullStage ? '⤡ Affianca' : '⤢ Tutto schermo';
+      stageExpandBtn.textContent = desktopStore.fullStage ? 'Affianca' : 'Espandi';
     }
   }
 
@@ -973,44 +1001,32 @@ export function initDesktopSurfaces(host) {
   }
 
   function renderNativeAppStageAnchor(appSession, activity, mountContainer) {
-    const slotLabels = {
-      split_detail: 'Affiancata nello Stage (labwc)',
-      full_stage: 'Schermo intero Wayland',
-      corner_pip: 'Picture-in-Picture in angolo (always-on-top)',
-    };
     const cmdPreview = [appSession.exec_program, ...(appSession.exec_args || [])].join(' ');
 
     mountContainer.innerHTML = `
       <div class="native-stage-anchor">
         <div class="docked-toolbar">
-          <div class="docked-toolbar-group">
-            <span class="app-pill-badge">Finestra Wayland nativa · ${escapeHtml(appSession.app_name)}</span>
-            <span class="source-tag">${escapeHtml(slotLabels[appSession.stage_slot] || appSession.stage_slot)}</span>
+          <div class="cosmic-segmented" role="group" aria-label="Posizione finestra">
+            <button type="button" class="cosmic-seg-btn ${appSession.stage_slot === 'split_detail' ? 'active' : ''}" data-wslot="split_detail">Affiancata</button>
+            <button type="button" class="cosmic-seg-btn ${appSession.stage_slot === 'full_stage' ? 'active' : ''}" data-wslot="full_stage">Schermo intero</button>
+            <button type="button" class="cosmic-seg-btn ${appSession.stage_slot === 'corner_pip' ? 'active' : ''}" data-wslot="corner_pip">PiP</button>
           </div>
-          <div class="docked-toolbar-group">
-            <button type="button" class="btn ${appSession.stage_slot === 'split_detail' ? 'btn-primary' : ''}" data-wslot="split_detail">Affianca</button>
-            <button type="button" class="btn ${appSession.stage_slot === 'full_stage' ? 'btn-primary' : ''}" data-wslot="full_stage">⤢ Tutto schermo</button>
-            <button type="button" class="btn ${appSession.stage_slot === 'corner_pip' ? 'btn-primary' : ''}" data-wslot="corner_pip">Angolo PiP</button>
-            <button type="button" class="btn btn-pop" id="native-close-win">Chiudi finestra</button>
-          </div>
+          <button type="button" class="btn btn-pop" id="native-close-win">Chiudi finestra</button>
         </div>
 
         <div class="native-window-viewport">
-          <div class="native-win-icon">${DESKTOP_ICONS.window}</div>
-          <div class="native-win-title">${escapeHtml(appSession.app_name)}</div>
-          <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>
-          <div class="native-win-desc">
+          <div class="native-win-status">
             ${
               appSession.spawn_mode === 'wayland_spawned'
-                ? `Processo Wayland attivo (PID ${escapeHtml(appSession.pid)}) ancorato dal compositore in quest’area.`
-                : `In sessione Wayland (<code>labwc</code>), il compositore posiziona qui la vera finestra nativa di <strong>${escapeHtml(appSession.app_name)}</strong> senza bordi.`
+                ? `Finestra Wayland attiva su cosmic-comp · PID ${escapeHtml(appSession.pid)}`
+                : `Area finestra Wayland gestita da cosmic-comp`
             }
           </div>
-          <div class="native-context-strip">
-            <span>Contesto agente attivo:</span>
-            <code>${escapeHtml(appSession.target || appSession.workspace_dir)}</code>
+          <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>
+          <div class="native-win-meta">
+            <span>Contesto condiviso: <code>${escapeHtml(appSession.target || appSession.workspace_dir)}</code></span>
             <span>·</span>
-            <span>${appSession.supports_mcp ? ' Ponte MCP diretto (craft.*)' : 'Operazioni file via bash / POSIX'}</span>
+            <span>${appSession.supports_mcp ? 'Ponte MCP attivo' : 'Accesso POSIX attivo'}</span>
           </div>
         </div>
       </div>

@@ -9,19 +9,18 @@
 //!    `minosd --http-listen 127.0.0.1:<port> --static-dir <web_dir>`, polling `GET /api/health`
 //!    until ready before launching the Wayland compositor so the user never sees a blank
 //!    connection-refused screen.
-//! 4. Launch the selected Wayland compositor (`cage` single-surface kiosk or `labwc` multi-window
-//!    escape-hatch compositor) running the Ozone-Wayland kiosk/app browser pointed at
-//!    `http://127.0.0.1:<port>`.
+//! 4. Launch `cosmic-comp` (reusing the native COSMIC Wayland compositor for dual-Kawase frosted
+//!    blur, `xdg-desktop-portal-cosmic`, fractional scaling, and output management), discover its
+//!    newly bound `WAYLAND_DISPLAY` socket, propagate it to `systemd --user` / D-Bus, and supervise
+//!    the Ozone-Wayland `AgentShell` surface (`http://127.0.0.1:<port>`).
 //! 5. Expose `hw-status` probes for Linux `/sys/class/power_supply`, `/sys/class/backlight`,
 //!    PipeWire (`wpctl`), and NetworkManager (`nmcli`) with graceful fallbacks when absent.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,6 +63,12 @@ pub enum SessionError {
     #[error("minosd exited prematurely before becoming healthy (exit code: {0:?})")]
     MinosdExitedEarly(Option<i32>),
 
+    #[error("cosmic-comp exited prematurely before creating a Wayland socket (exit code: {0:?})")]
+    CompositorExitedEarly(Option<i32>),
+
+    #[error("timed out after {timeout_ms}ms waiting for cosmic-comp Wayland socket in {dir}")]
+    WaylandSocketTimeout { dir: PathBuf, timeout_ms: u64 },
+
     #[error("timed out after {timeout_ms}ms waiting for minosd health at {url} (last error: {last_error})")]
     ReadinessTimeout {
         url: String,
@@ -79,50 +84,8 @@ pub enum SessionError {
 }
 
 // ============================================================================
-// Compositor Mode & Command Specs
+// Command Specs
 // ============================================================================
-
-/// Selectable Wayland compositor hosting `AgentShell`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum CompositorKind {
-    /// Single-surface zero-overhead kiosk compositor (`cage -s -- <browser> ... --kiosk ...`).
-    Cage,
-    /// Multi-window stacking/tiling Wayland compositor escape hatch (`labwc -s "<browser> ..."`),
-    /// allowing native XDG apps (`cosmic-term`, `photocraft`, `pdfcraft`, `xdg-open`) to float
-    /// or tile alongside `AgentShell`.
-    #[default]
-    Labwc,
-}
-
-impl CompositorKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cage => "cage",
-            Self::Labwc => "labwc",
-        }
-    }
-}
-
-impl fmt::Display for CompositorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CompositorKind {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "cage" => Ok(Self::Cage),
-            "labwc" => Ok(Self::Labwc),
-            other => Err(format!(
-                "unsupported compositor '{other}' (expected 'cage' or 'labwc')"
-            )),
-        }
-    }
-}
 
 /// An executable program and argument vector ready to spawn or serialize in `--dry-run`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,10 +131,8 @@ pub fn shell_quote_if_needed(token: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConfig {
-    pub compositor: CompositorKind,
+    pub cosmic_comp_bin: String,
     pub browser_bin: String,
-    pub cage_bin: String,
-    pub labwc_bin: String,
     pub minosd_bin: String,
     pub http_host: String,
     pub http_port: u16,
@@ -187,10 +148,8 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            compositor: CompositorKind::Labwc,
+            cosmic_comp_bin: "cosmic-comp".to_string(),
             browser_bin: "chromium".to_string(),
-            cage_bin: "cage".to_string(),
-            labwc_bin: "labwc".to_string(),
             minosd_bin: "minosd".to_string(),
             http_host: DEFAULT_HTTP_HOST.to_string(),
             http_port: DEFAULT_HTTP_PORT,
@@ -208,19 +167,11 @@ impl Default for SessionConfig {
 impl SessionConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Some(comp) = non_empty_env("MINOS_AGENTSHELL_COMPOSITOR")
-            && let Ok(parsed) = CompositorKind::from_str(&comp)
-        {
-            cfg.compositor = parsed;
+        if let Some(comp) = non_empty_env("MINOS_AGENTSHELL_COSMIC_COMP_BIN") {
+            cfg.cosmic_comp_bin = comp;
         }
         if let Some(browser) = non_empty_env("MINOS_AGENTSHELL_BROWSER") {
             cfg.browser_bin = browser;
-        }
-        if let Some(cage) = non_empty_env("MINOS_AGENTSHELL_CAGE_BIN") {
-            cfg.cage_bin = cage;
-        }
-        if let Some(labwc) = non_empty_env("MINOS_AGENTSHELL_LABWC_BIN") {
-            cfg.labwc_bin = labwc;
         }
         if let Some(minosd) = non_empty_env("MINOSD_BIN") {
             cfg.minosd_bin = minosd;
@@ -266,7 +217,7 @@ impl SessionConfig {
 /// Complete resolved launch plan produced before any processes are spawned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLaunchPlan {
-    pub compositor: CompositorKind,
+    pub compositor: String,
     pub runtime_dir: PathBuf,
     pub http_listen: String,
     pub app_url: String,
@@ -318,18 +269,20 @@ pub fn ensure_session_runtime_dir_from(
     ensure_secure_runtime_dir_from(xdg_runtime_dir, home).map_err(SessionError::RuntimeDir)
 }
 
-/// Construct the canonical Wayland session environment map for `MinOS-AgentShell`.
+/// Construct the canonical Wayland session environment map for `MinOS-AgentShell` on `cosmic-comp`.
 pub fn build_session_env(config: &SessionConfig, runtime_dir: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    env.insert(
-        "XDG_CURRENT_DESKTOP".to_string(),
-        "MinOS-AgentShell".to_string(),
-    );
+    // Advertise COSMIC compatibility so `xdg-desktop-portal-cosmic` and `libcosmic` apps integrate natively.
+    env.insert("XDG_CURRENT_DESKTOP".to_string(), "COSMIC".to_string());
     env.insert(
         "XDG_SESSION_DESKTOP".to_string(),
         "minos-agentshell".to_string(),
     );
     env.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+    env.insert(
+        "COSMIC_DATA_CONTROL_ENABLED".to_string(),
+        "1".to_string(),
+    );
     env.insert("MOZ_ENABLE_WAYLAND".to_string(), "1".to_string());
     env.insert("NIXOS_OZONE_WL".to_string(), "1".to_string());
     env.insert(
@@ -340,12 +293,6 @@ pub fn build_session_env(config: &SessionConfig, runtime_dir: &Path) -> BTreeMap
         "MINOSD_SOCKET".to_string(),
         runtime_dir.join("minosd.sock").display().to_string(),
     );
-    if config.compositor == CompositorKind::Labwc {
-        env.insert(
-            "LABWC_CONFIG_DIR".to_string(),
-            runtime_dir.join("labwc").display().to_string(),
-        );
-    }
     if let Some(web_dir) = &config.web_dir {
         env.insert(
             "MINOSD_STATIC_DIR".to_string(),
@@ -376,18 +323,13 @@ pub fn build_minosd_command(config: &SessionConfig) -> CommandSpec {
     CommandSpec::new(config.minosd_bin.clone(), args)
 }
 
-/// Build the Wayland Ozone browser command line for the selected compositor mode:
-/// - `CompositorKind::Cage`: `--app=http://127.0.0.1:<port> --kiosk ...`
-/// - `CompositorKind::Labwc`: `--app=http://127.0.0.1:<port> --start-fullscreen ...`
+/// Build the Wayland Ozone browser command line hosted inside `cosmic-comp`:
+/// `<browser> --app=http://127.0.0.1:<port> --start-fullscreen --ozone-platform=wayland ...`
 pub fn build_browser_command(config: &SessionConfig) -> CommandSpec {
-    let window_mode_flag = match config.compositor {
-        CompositorKind::Cage => "--kiosk",
-        CompositorKind::Labwc => "--start-fullscreen",
-    };
-
-    let mut args = Vec::with_capacity(2 + COMMON_OZONE_BROWSER_FLAGS.len() + config.extra_browser_args.len());
+    let mut args =
+        Vec::with_capacity(2 + COMMON_OZONE_BROWSER_FLAGS.len() + config.extra_browser_args.len());
     args.push(format!("--app={}", config.app_url()));
-    args.push(window_mode_flag.to_string());
+    args.push("--start-fullscreen".to_string());
     for flag in COMMON_OZONE_BROWSER_FLAGS {
         args.push((*flag).to_string());
     }
@@ -396,27 +338,9 @@ pub fn build_browser_command(config: &SessionConfig) -> CommandSpec {
     CommandSpec::new(config.browser_bin.clone(), args)
 }
 
-/// Build the Wayland compositor + kiosk browser command line:
-/// - `CompositorKind::Cage`:
-///   `cage -s -- <browser> --app=http://127.0.0.1:<port> --kiosk --ozone-platform=wayland --enable-features=UseOzonePlatform --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required`
-/// - `CompositorKind::Labwc`:
-///   `labwc -s "<browser> --app=http://127.0.0.1:<port> --start-fullscreen --ozone-platform=wayland --enable-features=UseOzonePlatform --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required"`
+/// Build the `cosmic-comp` Wayland compositor command line.
 pub fn build_compositor_command(config: &SessionConfig) -> CommandSpec {
-    let browser_cmd = build_browser_command(config);
-    match config.compositor {
-        CompositorKind::Cage => {
-            let mut args = Vec::with_capacity(3 + browser_cmd.args.len());
-            args.push("-s".to_string());
-            args.push("--".to_string());
-            args.push(browser_cmd.program);
-            args.extend(browser_cmd.args);
-            CommandSpec::new(config.cage_bin.clone(), args)
-        }
-        CompositorKind::Labwc => CommandSpec::new(
-            config.labwc_bin.clone(),
-            vec!["-s".to_string(), browser_cmd.to_shell_command()],
-        ),
-    }
+    CommandSpec::new(config.cosmic_comp_bin.clone(), Vec::new())
 }
 
 /// Build the complete `SessionLaunchPlan` using `runtime_dir` (validating `http_host:http_port`).
@@ -431,7 +355,7 @@ pub fn build_launch_plan(
     let compositor_command = build_compositor_command(config);
 
     Ok(SessionLaunchPlan {
-        compositor: config.compositor,
+        compositor: "cosmic-comp".to_string(),
         runtime_dir,
         http_listen: config.http_listen_string(),
         app_url: config.app_url(),
@@ -594,15 +518,22 @@ where
 
 async fn propagate_systemd_session_env(env: &BTreeMap<String, String>) {
     let exported_keys = [
+        "WAYLAND_DISPLAY",
         "XDG_CURRENT_DESKTOP",
         "XDG_SESSION_DESKTOP",
         "XDG_SESSION_TYPE",
+        "COSMIC_DATA_CONTROL_ENABLED",
         "MOZ_ENABLE_WAYLAND",
         "NIXOS_OZONE_WL",
     ];
     let assignments: Vec<String> = exported_keys
         .iter()
         .filter_map(|k| env.get(*k).map(|v| format!("{k}={v}")))
+        .collect();
+    let present_keys: Vec<&str> = exported_keys
+        .iter()
+        .copied()
+        .filter(|k| env.contains_key(*k))
         .collect();
 
     let _ = Command::new("systemctl")
@@ -617,12 +548,62 @@ async fn propagate_systemd_session_env(env: &BTreeMap<String, String>) {
 
     let _ = Command::new("dbus-update-activation-environment")
         .arg("--systemd")
-        .args(exported_keys)
+        .args(&present_keys)
         .envs(env)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .await;
+}
+
+/// Enumerate `wayland-*` socket names inside `xdg_runtime_dir` (excluding `.lock` files).
+pub fn list_wayland_sockets(xdg_runtime_dir: &Path) -> BTreeSet<String> {
+    let Ok(rd) = std::fs::read_dir(xdg_runtime_dir) else {
+        return BTreeSet::new();
+    };
+    rd.flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Wait until `cosmic-comp` creates a new `wayland-*` socket in `xdg_runtime_dir`, failing fast if
+/// `compositor_child` exits prematurely.
+pub async fn wait_for_new_wayland_socket_in(
+    xdg_runtime_dir: &Path,
+    preexisting: &BTreeSet<String>,
+    ready_timeout: Duration,
+    poll_interval: Duration,
+    mut compositor_child: Option<&mut Child>,
+) -> Result<String, SessionError> {
+    let deadline = Instant::now() + ready_timeout;
+    loop {
+        let current = list_wayland_sockets(xdg_runtime_dir);
+        if let Some(found) = current.difference(preexisting).next() {
+            return Ok(found.clone());
+        }
+
+        if let Some(child) = compositor_child.as_deref_mut()
+            && let Some(status) = child.try_wait().map_err(SessionError::CompositorIo)?
+        {
+            return Err(SessionError::CompositorExitedEarly(status.code()));
+        }
+
+        if Instant::now() >= deadline {
+            return Err(SessionError::WaylandSocketTimeout {
+                dir: xdg_runtime_dir.to_path_buf(),
+                timeout_ms: ready_timeout.as_millis() as u64,
+            });
+        }
+
+        tokio::time::sleep(poll_interval).await;
+    }
 }
 
 async fn terminate_child_gracefully(mut child: Child) {
@@ -641,17 +622,27 @@ async fn terminate_child_gracefully(mut child: Child) {
     }
 }
 
-/// Supervise a live `MinOS-AgentShell` Wayland session:
-/// 1. Ensures `$XDG_RUNTIME_DIR/minos-mcp` (`0700`).
+/// Supervise a live `MinOS-AgentShell` Wayland session on `cosmic-comp`:
+/// 1. Ensures `$XDG_RUNTIME_DIR/minos-mcp` (`0700`) and seeds non-destructive COSMIC PiP floating rules.
 /// 2. Attaches to or spawns `minosd` and waits for `/api/health`.
-/// 3. Launches `cage` or `labwc` with the kiosk/app browser and returns its exit code.
+/// 3. Spawns `cosmic-comp`, discovers its `WAYLAND_DISPLAY` socket, exports it to `systemd --user`
+///    and D-Bus, launches the fullscreen Ozone-Wayland `AgentShell` surface, and supervises both.
 pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
     let runtime_dir = ensure_session_runtime_dir()?;
-    if config.compositor == CompositorKind::Labwc {
-        let _ = provision_labwc_config_dir(&runtime_dir, 1920, 1080, 0.42);
+    if let Some(xdg_cfg) = non_empty_env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| non_empty_env("HOME").map(|h| PathBuf::from(h).join(".config")))
+    {
+        let _ = provision_cosmic_window_rules(&xdg_cfg);
     }
+    let xdg_runtime_root = runtime_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| runtime_dir.clone());
+    let preexisting_wayland = list_wayland_sockets(&xdg_runtime_root);
+
     let addr = config.http_socket_addr()?;
-    let plan = build_launch_plan(&config, runtime_dir)?;
+    let mut plan = build_launch_plan(&config, runtime_dir)?;
 
     propagate_systemd_session_env(&plan.env).await;
 
@@ -691,7 +682,7 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
                 addr = %addr,
                 protocol = ?report.protocol,
                 revision = ?report.revision,
-                "minosd healthy; launching Wayland compositor"
+                "minosd healthy; launching cosmic-comp"
             );
             owned_minosd = Some(child);
         }
@@ -701,34 +692,64 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
             tracing::info!(
                 addr = %addr,
                 protocol = ?report.protocol,
-                "external minosd healthy; launching Wayland compositor"
+                "external minosd healthy; launching cosmic-comp"
             );
         }
     }
 
     tracing::info!(
-        compositor = %plan.compositor,
         program = %plan.compositor_command.program,
-        args = ?plan.compositor_command.args,
-        "starting AgentShell Wayland compositor"
+        "starting cosmic-comp Wayland compositor for AgentShell"
     );
 
     let mut compositor_child = Command::new(&plan.compositor_command.program)
         .args(&plan.compositor_command.args)
         .envs(&plan.env)
+        .kill_on_drop(true)
         .spawn()
         .map_err(|source| SessionError::Spawn {
             program: plan.compositor_command.program.clone(),
             source,
         })?;
 
+    let wayland_display = wait_for_new_wayland_socket_in(
+        &xdg_runtime_root,
+        &preexisting_wayland,
+        ready_timeout,
+        Duration::from_millis(25),
+        Some(&mut compositor_child),
+    )
+    .await?;
+
+    tracing::info!(wayland_display = %wayland_display, "cosmic-comp Wayland socket ready");
+    plan.env
+        .insert("WAYLAND_DISPLAY".to_string(), wayland_display);
+    propagate_systemd_session_env(&plan.env).await;
+
+    let mut browser_child = Command::new(&plan.browser_command.program)
+        .args(&plan.browser_command.args)
+        .envs(&plan.env)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|source| SessionError::Spawn {
+            program: plan.browser_command.program.clone(),
+            source,
+        })?;
+
     let exit_code = tokio::select! {
         status_res = compositor_child.wait() => {
             let status = status_res.map_err(SessionError::CompositorIo)?;
+            terminate_child_gracefully(browser_child).await;
             status.code().unwrap_or(1)
         }
+        status_res = browser_child.wait() => {
+            let status = status_res.map_err(SessionError::CompositorIo)?;
+            terminate_child_gracefully(compositor_child).await;
+            status.code().unwrap_or(0)
+        }
         _ = tokio::signal::ctrl_c() => {
-            tracing::info!("received SIGINT; shutting down AgentShell compositor");
+            tracing::info!("received SIGINT; shutting down AgentShell session");
+            terminate_child_gracefully(browser_child).await;
             terminate_child_gracefully(compositor_child).await;
             130
         }
@@ -1189,7 +1210,7 @@ pub fn probe_hardware_status_with_roots(
 }
 
 // ============================================================================
-// Wayland App-Docking Stage Geometry, PiP Rules & `labwc` Config Synthesis
+// Wayland App-Docking Stage Geometry & `cosmic-comp` Window Rules Synthesis
 // ============================================================================
 
 /// Where a native `xdg_toplevel` or WebApp window docks on the AgentShell stage.
@@ -1274,94 +1295,29 @@ pub fn compute_stage_geometry(
     }
 }
 
-/// Synthesize a borderless, stage-aware `labwc` `rc.xml` so native ArtCraft apps (`wordcraft`,
-/// `pdfcraft`, `photocraft`, `vectorcraft`), WebApp windows, and `PiP` video players dock directly
-/// into AgentShell's Split Detail stage or float cleanly as Corner PiP without window-border clutter.
-pub fn synthesize_labwc_rc_xml(screen_w: u32, screen_h: u32, split_ratio: f32) -> String {
-    let split = compute_stage_geometry(StageSlotKind::SplitDetail, screen_w, screen_h, split_ratio);
-    let pip = compute_stage_geometry(StageSlotKind::CornerPip, screen_w, screen_h, split_ratio);
-
-    format!(
-        r#"<?xml version="1.0"?>
-<openbox_config xmlns="http://openbox.org/3.4/rc">
-  <core>
-    <decoration>client</decoration>
-    <gap>0</gap>
-    <adaptiveSync>no</adaptiveSync>
-  </core>
-  <placement>
-    <policy>automatic</policy>
-  </placement>
-  <windowRules>
-    <!-- Primary AgentShell WebGL + HTML Spatial Desktop Surface -->
-    <windowRule identifier="chromium*" title="*MinOS*">
-      <serverDecoration>no</serverDecoration>
-      <skipTaskbar>yes</skipTaskbar>
-      <action name="Maximize" />
-    </windowRule>
-
-    <!-- Native ArtCraft Suite & Productivity Apps Docked into Split Detail Stage -->
-    <windowRule identifier="*craft*">
-      <serverDecoration>no</serverDecoration>
-      <action name="MoveTo" x="{split_x}" y="{split_y}" />
-      <action name="ResizeTo" width="{split_w}" height="{split_h}" />
-    </windowRule>
-    <windowRule identifier="minos-stage-*">
-      <serverDecoration>no</serverDecoration>
-      <action name="MoveTo" x="{split_x}" y="{split_y}" />
-      <action name="ResizeTo" width="{split_w}" height="{split_h}" />
-    </windowRule>
-
-    <!-- Corner Picture-in-Picture (YouTube, MPV, Video Calls) -->
-    <windowRule title="*Picture-in-Picture*">
-      <serverDecoration>no</serverDecoration>
-      <action name="ToggleAlwaysOnTop" />
-      <action name="MoveTo" x="{pip_x}" y="{pip_y}" />
-      <action name="ResizeTo" width="{pip_w}" height="{pip_h}" />
-    </windowRule>
-    <windowRule identifier="minos-pip*">
-      <serverDecoration>no</serverDecoration>
-      <action name="ToggleAlwaysOnTop" />
-      <action name="MoveTo" x="{pip_x}" y="{pip_y}" />
-      <action name="ResizeTo" width="{pip_w}" height="{pip_h}" />
-    </windowRule>
-  </windowRules>
-</openbox_config>
-"#,
-        split_x = split.x,
-        split_y = split.y,
-        split_w = split.width,
-        split_h = split.height,
-        pip_x = pip.x,
-        pip_y = pip.y,
-        pip_w = pip.width,
-        pip_h = pip.height,
-    )
+/// Synthesize `cosmic-comp` RON floating exceptions (`com.system76.CosmicSettings.WindowRules/v1/tiling_exception_custom`)
+/// so Picture-in-Picture video (`mpv`, Chromium PiP) and dialog windows float cleanly over `AgentShell`.
+pub fn synthesize_cosmic_tiling_exceptions_ron() -> &'static str {
+    "[\n    \
+     (appid: \".*\", title: \"Picture.in.[Pp]icture.*\", enabled: true),\n    \
+     (appid: \"minos-pip.*\", title: \".*\", enabled: true),\n    \
+     (appid: \"mpv\", title: \".*\", enabled: true),\n\
+     ]\n"
 }
 
-/// Write `$runtime_dir/labwc/rc.xml` (`0700` dir, `0600` file) for the Wayland session.
-pub fn provision_labwc_config_dir(
-    runtime_dir: &Path,
-    screen_w: u32,
-    screen_h: u32,
-    split_ratio: f32,
-) -> io::Result<PathBuf> {
-    let labwc_dir = runtime_dir.join("labwc");
-    std::fs::create_dir_all(&labwc_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&labwc_dir, std::fs::Permissions::from_mode(0o700))?;
+/// Non-destructively provision `$xdg_config_home/cosmic/com.system76.CosmicSettings.WindowRules/v1/tiling_exception_custom`
+/// when absent so user customizations in COSMIC Settings always take precedence.
+pub fn provision_cosmic_window_rules(xdg_config_home: &Path) -> io::Result<PathBuf> {
+    let rules_dir = xdg_config_home
+        .join("cosmic")
+        .join("com.system76.CosmicSettings.WindowRules")
+        .join("v1");
+    std::fs::create_dir_all(&rules_dir)?;
+    let rules_file = rules_dir.join("tiling_exception_custom");
+    if !rules_file.exists() {
+        std::fs::write(&rules_file, synthesize_cosmic_tiling_exceptions_ron())?;
     }
-    let rc_path = labwc_dir.join("rc.xml");
-    let xml = synthesize_labwc_rc_xml(screen_w, screen_h, split_ratio);
-    std::fs::write(&rc_path, xml)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&rc_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(labwc_dir)
+    Ok(rules_file)
 }
 
 // ============================================================================
@@ -1822,7 +1778,7 @@ mod tests {
         let web_dir = tmp.path().join("web");
 
         let cfg = SessionConfig {
-            compositor: CompositorKind::Labwc,
+            cosmic_comp_bin: "/nix/store/cosmic-comp/bin/cosmic-comp".to_string(),
             browser_bin: "/nix/store/abc-chromium/bin/chromium".to_string(),
             minosd_bin: "/nix/store/xyz-minosd/bin/minosd".to_string(),
             http_port: 4319,
@@ -1831,11 +1787,16 @@ mod tests {
         };
 
         let plan = build_launch_plan(&cfg, runtime_dir.clone()).expect("build_launch_plan");
+        assert_eq!(plan.compositor, "cosmic-comp");
         assert_eq!(plan.app_url, "http://127.0.0.1:4319");
         assert_eq!(plan.health_url, "http://127.0.0.1:4319/api/health");
         assert_eq!(
             plan.env.get("XDG_CURRENT_DESKTOP").map(String::as_str),
-            Some("MinOS-AgentShell")
+            Some("COSMIC")
+        );
+        assert_eq!(
+            plan.env.get("COSMIC_DATA_CONTROL_ENABLED").map(String::as_str),
+            Some("1")
         );
         assert_eq!(
             plan.env.get("XDG_SESSION_TYPE").map(String::as_str),
@@ -1863,25 +1824,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cage_compositor_command_matches_kiosk_contract() {
+    #[tokio::test]
+    async fn cosmic_comp_command_and_wayland_socket_discovery_work() {
         let cfg = SessionConfig {
-            compositor: CompositorKind::Cage,
+            cosmic_comp_bin: "/nix/store/abc-cosmic-comp/bin/cosmic-comp".to_string(),
             browser_bin: "chromium".to_string(),
-            cage_bin: "cage".to_string(),
             http_port: 4319,
             ..SessionConfig::default()
         };
-        let cmd = build_compositor_command(&cfg);
-        assert_eq!(cmd.program, "cage");
+        let comp_cmd = build_compositor_command(&cfg);
+        assert_eq!(comp_cmd.program, "/nix/store/abc-cosmic-comp/bin/cosmic-comp");
+        assert!(comp_cmd.args.is_empty());
+
+        let browser_cmd = build_browser_command(&cfg);
+        assert_eq!(browser_cmd.program, "chromium");
         assert_eq!(
-            cmd.args,
+            browser_cmd.args,
             vec![
-                "-s",
-                "--",
-                "chromium",
                 "--app=http://127.0.0.1:4319",
-                "--kiosk",
+                "--start-fullscreen",
                 "--ozone-platform=wayland",
                 "--enable-features=UseOzonePlatform",
                 "--no-first-run",
@@ -1889,26 +1850,30 @@ mod tests {
                 "--autoplay-policy=no-user-gesture-required",
             ]
         );
-    }
 
-    #[test]
-    fn labwc_compositor_command_matches_multi_window_escape_hatch_contract() {
-        let cfg = SessionConfig {
-            compositor: CompositorKind::Labwc,
-            browser_bin: "chromium".to_string(),
-            labwc_bin: "labwc".to_string(),
-            http_port: 4319,
-            ..SessionConfig::default()
-        };
-        let cmd = build_compositor_command(&cfg);
-        assert_eq!(cmd.program, "labwc");
-        assert_eq!(
-            cmd.args,
-            vec![
-                "-s".to_string(),
-                "chromium --app=http://127.0.0.1:4319 --start-fullscreen --ozone-platform=wayland --enable-features=UseOzonePlatform --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required".to_string(),
-            ]
-        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("wayland-0"), b"").unwrap();
+        std::fs::write(tmp.path().join("wayland-0.lock"), b"").unwrap();
+        let pre = list_wayland_sockets(tmp.path());
+        assert_eq!(pre, BTreeSet::from(["wayland-0".to_string()]));
+
+        let dir_cl = tmp.path().to_path_buf();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            std::fs::write(dir_cl.join("wayland-1.lock"), b"").unwrap();
+            std::fs::write(dir_cl.join("wayland-1"), b"").unwrap();
+        });
+
+        let found = wait_for_new_wayland_socket_in(
+            tmp.path(),
+            &pre,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            None,
+        )
+        .await
+        .expect("discovered new wayland-1 socket");
+        assert_eq!(found, "wayland-1");
     }
 
     #[test]
@@ -2140,7 +2105,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_geometry_and_labwc_rc_xml_cover_split_full_and_corner_pip() {
+    fn stage_geometry_and_cosmic_window_rules_cover_split_full_and_corner_pip() {
         let split = compute_stage_geometry(StageSlotKind::SplitDetail, 1920, 1080, 0.42);
         assert_eq!(split.x, 806);
         assert_eq!(split.y, 60);
@@ -2158,11 +2123,17 @@ mod tests {
         assert_eq!(pip.height, 236);
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = provision_labwc_config_dir(tmp.path(), 1920, 1080, 0.42).expect("provision labwc");
-        let xml = std::fs::read_to_string(dir.join("rc.xml")).expect("read rc.xml");
-        assert!(xml.contains("*craft*"));
-        assert!(xml.contains("*Picture-in-Picture*"));
-        assert!(xml.contains("ToggleAlwaysOnTop"));
+        let rules_path =
+            provision_cosmic_window_rules(tmp.path()).expect("provision cosmic window rules");
+        let ron = std::fs::read_to_string(&rules_path).expect("read tiling_exception_custom");
+        assert!(ron.contains("Picture.in.[Pp]icture"));
+        assert!(ron.contains("mpv"));
+
+        // Non-destructive: existing user customizations are preserved
+        std::fs::write(&rules_path, "[\n    (appid: \"custom\", title: \".*\", enabled: true),\n]\n")
+            .unwrap();
+        let _ = provision_cosmic_window_rules(tmp.path()).unwrap();
+        assert!(std::fs::read_to_string(&rules_path).unwrap().contains("custom"));
     }
 
     #[test]

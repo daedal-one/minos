@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   addCalendarEvent,
   computeActivityRelevance,
+  COSMIC_ACCENT_SWATCHES,
   createDesktopStore,
   ejectUsbVolumeLocal,
   formatBytes,
@@ -89,9 +90,14 @@ test('USB stick copy, Undo, safe eject, and remount update volume space and laun
   assert.ok(searchLauncherItems('chiavetta usb', store).some((m) => m.appId === 'cosmic-files' && m.target));
 });
 
-test('Human Comms stay strictly separated from Clock System Alerts (Avvisi)', () => {
+test('Human Comms stay strictly separated from Clock System Alerts (Avvisi) and COSMIC theme defaults match libcosmic', () => {
   const store = createDesktopStore();
   assert.equal(store.appearanceMode, 'organic');
+  assert.equal(store.cosmicTheme.accent_hex, '#63D0DF');
+  assert.equal(store.cosmicTheme.is_frosted, true);
+  assert.equal(store.cosmicTheme.roundness, 'round');
+  assert.equal(store.cosmicTheme.interface_font, 'Fira Sans');
+  assert.equal(COSMIC_ACCENT_SWATCHES.length, 9);
 
   const unreadHumanBefore = totalUnreadHumanComms(store);
   const unreadAlertsBefore = totalUnreadSystemAlerts(store);

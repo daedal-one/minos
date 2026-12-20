@@ -12,6 +12,18 @@
  *    quiet grouped System Alerts (`Avvisi` / `org.freedesktop.Notifications`) under the Clock.
  */
 
+export const COSMIC_ACCENT_SWATCHES = [
+  { id: 'cyan', label: 'Ciano COSMIC', darkHex: '#63D0DF', lightHex: '#006B77' },
+  { id: 'blue', label: 'Blu', darkHex: '#3B82F6', lightHex: '#1D4ED8' },
+  { id: 'indigo', label: 'Indaco', darkHex: '#6366F1', lightHex: '#4338CA' },
+  { id: 'purple', label: 'Viola', darkHex: '#A855F7', lightHex: '#7E22CE' },
+  { id: 'pink', label: 'Rosa', darkHex: '#EC4899', lightHex: '#BE185D' },
+  { id: 'red', label: 'Rosso', darkHex: '#EF4444', lightHex: '#B91C1C' },
+  { id: 'orange', label: 'Arancio', darkHex: '#F97316', lightHex: '#C2410C' },
+  { id: 'yellow', label: 'Ambra', darkHex: '#EAB308', lightHex: '#A16207' },
+  { id: 'green', label: 'Verde', darkHex: '#22C55E', lightHex: '#15803D' },
+];
+
 export const NATIVE_APP_CATALOG = [
   {
     id: 'wordcraft',
@@ -171,7 +183,26 @@ export function computeActivityRelevance(activity, isFocused = false) {
 
 export function createDesktopStore() {
   return {
-    appearanceMode: 'organic', // 'organic' | 'ordered' (zero-GPU blocky & ordered mode)
+    appearanceMode: 'organic', // 'organic' | 'ordered' (zero-GPU COSMIC desktop mode)
+    cosmicTheme: {
+      is_dark: true,
+      is_frosted: true,
+      accent_hex: '#63D0DF',
+      on_accent_hex: '#111317',
+      bg_color_hex: '#1B1B1F',
+      primary_container_hex: '#242429',
+      secondary_container_hex: '#2E2E34',
+      bg_component_hex: '#33333B',
+      text_tint_hex: '#F2F2F5',
+      neutral_tint_hex: '#A8A8B3',
+      roundness: 'round', // 'round' | 'slightly_round' | 'square'
+      radii_px: [0, 4, 8, 16, 32, 160],
+      glass_blur_px: 20,
+      surface_alpha: 0.80,
+      density: 'standard',
+      interface_font: 'Fira Sans',
+      monospace_font: 'Fira Mono',
+    },
     fullStage: false,
     settingsTab: 'appearance', // 'appearance' | 'layout' | 'devices' | 'apps'
     settingsOpen: false,
