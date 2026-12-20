@@ -426,7 +426,7 @@ const FRAG_SRC = `#version 300 es
 
   float mapCluster(vec2 p, out vec3 blendCol, out float rimEnergy, out float isHub) {
     float minDim = min(u_res.x, u_res.y);
-    float smoothK = minDim * mix(0.052, 0.04, u_detail);
+    float smoothK = minDim * mix(0.064, 0.04, u_detail);
     if (u_preset == 1 || u_preset == 3) smoothK *= 0.55;
 
     float d = 1e6;
@@ -644,11 +644,11 @@ const FRAG_SRC = `#version 300 es
 `;
 
 const SLOT_LAYOUT = [
-  { angle: -Math.PI / 2,    dist: 1.09, size: 1.02 },
-  { angle: -Math.PI * 0.87, dist: 1.15, size: 0.96 },
-  { angle: -Math.PI * 0.13, dist: 1.14, size: 0.96 },
-  { angle:  Math.PI * 0.72, dist: 1.10, size: 0.94 },
-  { angle:  Math.PI * 0.28, dist: 1.09, size: 0.91 },
+  { angle: -Math.PI * 0.50, dist: 0.99, size: 1.03 },
+  { angle: -Math.PI * 0.89, dist: 1.02, size: 0.97 },
+  { angle: -Math.PI * 0.11, dist: 1.01, size: 0.96 },
+  { angle:  Math.PI * 0.71, dist: 0.99, size: 0.95 },
+  { angle:  Math.PI * 0.29, dist: 0.98, size: 0.92 },
 ];
 
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -682,7 +682,6 @@ export async function bootAgentShell() {
   const fxCtx = fxCanvas.getContext('2d');
 
   const bubblesLayer = document.getElementById('bubbles-layer');
-  const hubBtn = document.getElementById('hub-btn');
   const bubbleCallout = document.getElementById('bubble-callout');
   const heroDetailActions = document.getElementById('hero-detail-actions');
   const focusRingHitEl = document.getElementById('focus-ring-hit');
@@ -1042,11 +1041,7 @@ export async function bootAgentShell() {
     const cy = h * 0.455 + (state.mouse.y - 0.5) * 8;
 
     const voiceBoost = state.audio.smoothLevel;
-    const breathHub = state.reducedMotion ? 0 : Math.sin(nowSec * 1.45) * 2.2 * state.driftScale;
-    const showCenterOrb = state.topology === 'orbital-cluster' ? 1 : 0.01;
-    const hubR = (Math.max(44, unit * 0.37) + breathHub + voiceBoost * 15) * (1 - m * 0.94) * showCenterOrb;
-
-    state.layout.hub = { x: cx, y: cy, r: Math.max(0.01, hubR) };
+    state.layout.hub = { x: cx, y: cy, r: 0.01 };
 
     const compactMobile = w < 820;
     const splitPct = Math.max(0.28, Math.min(0.6, state.splitRatio || 0.42));
@@ -2360,11 +2355,7 @@ export async function bootAgentShell() {
   }
 
   function syncDomPositions() {
-    const { hub, bubbles, heroAnchor, w } = state.layout;
-    const hubSize = Math.round(hub.r * 1.9);
-    hubBtn.style.width = `${hubSize}px`;
-    hubBtn.style.height = `${hubSize}px`;
-    hubBtn.style.transform = `translate3d(${(hub.x - hubSize / 2).toFixed(1)}px, ${(hub.y - hubSize / 2).toFixed(1)}px, 0)`;
+    const { bubbles, heroAnchor, w } = state.layout;
 
     bubbles.forEach((b) => {
       const el = bubbleEls.get(b.id);
@@ -2706,7 +2697,6 @@ export async function bootAgentShell() {
     horizonCoreEl.classList.toggle('listening', active);
     document.getElementById('mic-top-btn').classList.toggle('active', active);
     omniFormEl.classList.toggle('listening', active);
-    hubBtn.classList.toggle('listening', active);
     omniInputEl.placeholder = active ? 'Ti ascolto… parla pure' : 'Scrivi o parla con MinOS…';
     fpsGovernor.wake('voice', performance.now());
   }
@@ -3161,7 +3151,6 @@ export async function bootAgentShell() {
   };
 
   const toggleMic = () => (state.audio.listening ? stopVoice() : startVoice());
-  hubBtn.onclick = toggleMic;
   horizonCoreEl.onclick = () => {
     toggleMic();
     omniInputEl.focus();

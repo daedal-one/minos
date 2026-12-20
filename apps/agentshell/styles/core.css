@@ -959,48 +959,6 @@ body.mode-detail .hero-detail-actions.show {
 body.mode-detail .focus-ring-hit.ring-enabled { pointer-events: auto; }
 .focus-ring-hit.dragging { cursor: grabbing; }
 
-/* Central Hub Voice Orb */
-.hub-btn {
-  position: fixed;
-  left: 0;
-  top: 0;
-  border-radius: 50%;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-  pointer-events: auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 12;
-  outline: none;
-  will-change: transform, opacity;
-  transition: opacity 280ms ease;
-}
-body.mode-detail .hub-btn,
-html[data-topology="docked-columns"] .hub-btn,
-html[data-topology="grid-bento"] .hub-btn {
-  opacity: 0;
-  pointer-events: none;
-}
-.hub-logo-svg {
-  width: 44%;
-  height: 44%;
-  filter: drop-shadow(0 0 18px rgba(135, 224, 255, 0.88)) drop-shadow(0 0 38px rgba(99, 102, 241, 0.55));
-  transition: transform 260ms var(--ease-spring), filter 260ms ease;
-}
-.hub-btn:hover .hub-logo-svg {
-  transform: scale(1.08);
-  filter: drop-shadow(0 0 26px rgba(46, 242, 184, 0.92)) drop-shadow(0 0 46px rgba(79, 156, 255, 0.72));
-}
-.hub-btn.listening .hub-logo-svg {
-  animation: coreBreathe 0.9s ease-in-out infinite;
-}
-@keyframes coreBreathe {
-  0%, 100% { transform: scale(1.02); }
-  50% { transform: scale(1.16); }
-}
-
 /* =====================================================================
    Generative Split Detail Canvas (RIGHT side, morphs seamlessly in place!)
    ===================================================================== */
@@ -1744,5 +1702,5 @@ html[data-theme="light"] .horizon-reply { color: var(--text-primary); }
   .hero-detail-actions { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dot-pulse, .hub-btn.listening .hub-logo-svg { animation: none !important; }
+  .dot-pulse { animation: none !important; }
 }
