@@ -165,7 +165,8 @@ EOF
     --channel "$CHANNEL" \
     --arch "$ARCH" \
     --seed "$PUBLISHER_DIR/publisher.seed"
-  cp "$SDBOOT" "$REPO_DIR/ukis/systemd-boot${EFI_ARCH}.efi"
+  rm -f "$REPO_DIR/ukis/systemd-boot${EFI_ARCH}.efi"
+  install -m 0644 "$SDBOOT" "$REPO_DIR/ukis/systemd-boot${EFI_ARCH}.efi"
 else
   echo "Syncing MinOS + UXP sources to remote Linux builder ($REMOTE_HOST) and building Gen $GEN..."
   RSYNC_PROGRESS=(--progress)
@@ -192,7 +193,8 @@ else
 
   echo "Syncing published Generation $GEN repository to local $REPO_DIR..."
   mkdir -p "$REPO_DIR"
-  rsync -a "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
+  chmod -f u+w "$REPO_DIR/ukis/"*.efi 2>/dev/null || true
+  rsync -a --chmod=Du+rwx,Fu+rw "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
 fi
 
 if [ -n "$SYNC_DEST" ]; then
