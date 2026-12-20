@@ -24,13 +24,149 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::UNIX_EPOCH;
 
 pub const ROOT_INO: u64 = 1;
 pub const SHARD_INO_BASE: u64 = 2; // 2..=257 => shards 0x00..=0xff
 pub const FIRST_BLOB_INO: u64 = 258;
 pub const MAX_SEALED_MEMFD_BYTES: u64 = 16 * 1024 * 1024;
+
+pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
+
+/// Encode the successful `FUSE_LISTXATTR` payload for an inode with no xattrs:
+/// - `size == 0` (`fuse_getxattr_in.size == 0`) returns `fuse_getxattr_out { size: 0, padding: 0 }` (8 zero bytes).
+/// - `size > 0` returns an empty byte list (`&[]`, 0 bytes).
+pub fn encode_empty_listxattr_reply(body: &[u8]) -> &'static [u8] {
+    let req_size = if body.len() >= 4 {
+        u32::from_ne_bytes(body[0..4].try_into().unwrap())
+    } else {
+        0
+    };
+    if req_size == 0 { &[0u8; 8] } else { &[] }
+}
+
+/// Shared kernel passthrough backing registration for a single FUSE inode.
+///
+/// Linux `fuse_inode_uncached_io_start` (`fs/fuse/iomode.c`) requires all concurrent opens of the
+/// same FUSE inode to share a single `struct fuse_backing` (`backing_id`), failing with `-EBUSY`
+/// (`-EIO`) if two concurrent opens supply different `backing_id`s.
+pub struct SharedPassthroughBacking<C: Fn(i32) + Send + Sync = Box<dyn Fn(i32) + Send + Sync>> {
+    pub file: File,
+    pub backing_id: i32,
+    on_close: C,
+}
+
+impl<C: Fn(i32) + Send + Sync> Drop for SharedPassthroughBacking<C> {
+    fn drop(&mut self) {
+        (self.on_close)(self.backing_id);
+    }
+}
+
+pub enum CasOpenMode<C: Fn(i32) + Send + Sync> {
+    Passthrough(Arc<SharedPassthroughBacking<C>>),
+    Direct(File),
+}
+
+impl<C: Fn(i32) + Send + Sync> CasOpenMode<C> {
+    pub fn open_flags(&self) -> u32 {
+        match self {
+            // Linux `fuse_file_passthrough_open` rejects `FOPEN_KEEP_CACHE | FOPEN_PASSTHROUGH`
+            // (`0x82`) with `-EINVAL` -> `-EIO`; passthrough opens must set `FOPEN_PASSTHROUGH`
+            // without `FOPEN_KEEP_CACHE`.
+            Self::Passthrough(_) => FOPEN_PASSTHROUGH,
+            Self::Direct(_) => FOPEN_KEEP_CACHE,
+        }
+    }
+
+    pub fn backing_id(&self) -> i32 {
+        match self {
+            Self::Passthrough(b) => b.backing_id,
+            Self::Direct(_) => 0,
+        }
+    }
+
+    pub fn backing_file(&self) -> &File {
+        match self {
+            Self::Passthrough(b) => &b.file,
+            Self::Direct(f) => f,
+        }
+    }
+}
+
+type InodeSlot<C> = Arc<Mutex<Weak<SharedPassthroughBacking<C>>>>;
+
+/// Per-inode pool coordinating shared `FOPEN_PASSTHROUGH` registrations across concurrent opens.
+pub struct InodePassthroughPool<C: Fn(i32) + Send + Sync> {
+    slots: Mutex<HashMap<u64, InodeSlot<C>>>,
+}
+
+impl<C: Fn(i32) + Send + Sync> Default for InodePassthroughPool<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
+    pub fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Acquire or create an open handle for `nodeid`, invoking `insert_handle` while still holding
+    /// the per-inode lock so concurrent openers never race against `FUSE_RELEASE` handle removal.
+    pub fn acquire_or_open<O, R, F>(
+        &self,
+        nodeid: u64,
+        open_file: O,
+        register_passthrough: R,
+        make_closer: impl FnOnce() -> C,
+        insert_handle: F,
+    ) -> Result<(u32, i32), BootError>
+    where
+        O: FnOnce() -> Result<File, BootError>,
+        R: FnOnce(&File) -> Option<i32>,
+        F: FnOnce(CasOpenMode<C>),
+    {
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(nodeid)
+                    .or_insert_with(|| Arc::new(Mutex::new(Weak::new()))),
+            )
+        };
+        let mut slot_guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(shared) = slot_guard.upgrade() {
+            let mode = CasOpenMode::Passthrough(shared);
+            let flags = mode.open_flags();
+            let bid = mode.backing_id();
+            insert_handle(mode);
+            return Ok((flags, bid));
+        }
+
+        let backing_file = open_file()?;
+        if let Some(bid) = register_passthrough(&backing_file) {
+            let shared = Arc::new(SharedPassthroughBacking {
+                file: backing_file,
+                backing_id: bid,
+                on_close: make_closer(),
+            });
+            *slot_guard = Arc::downgrade(&shared);
+            let mode = CasOpenMode::Passthrough(shared);
+            let flags = mode.open_flags();
+            insert_handle(mode);
+            Ok((flags, bid))
+        } else {
+            let mode = CasOpenMode::Direct(backing_file);
+            let flags = mode.open_flags();
+            insert_handle(mode);
+            Ok((flags, 0))
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VerifiedBlobEntry {
@@ -488,7 +624,7 @@ pub mod linux_fuse {
     use std::os::unix::fs::FileExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
 
     // FUSE 7.x opcodes
     const FUSE_LOOKUP: u32 = 1;
@@ -517,9 +653,6 @@ pub mod linux_fuse {
     const FUSE_INIT_EXT: u32 = 1 << 30;
     const FUSE_PASSTHROUGH_FLAG2: u32 = 1 << 5; // bit 37 in 64-bit init flags
 
-    const FOPEN_KEEP_CACHE: u32 = 1 << 1;
-    const FOPEN_PASSTHROUGH: u32 = 1 << 7;
-
     // _IOW(229, 1, struct fuse_backing_map [16 bytes]) and _IOW(229, 2, uint32_t [4 bytes])
     const FUSE_DEV_IOC_BACKING_OPEN: libc::c_ulong = 0x4010_e501;
     const FUSE_DEV_IOC_BACKING_CLOSE: libc::c_ulong = 0x4004_e502;
@@ -533,19 +666,8 @@ pub mod linux_fuse {
         padding: u64,
     }
 
-    struct OpenHandle {
-        file: File,
-        fuse_dev: Arc<File>,
-        backing_id: Option<i32>,
-    }
-
-    impl Drop for OpenHandle {
-        fn drop(&mut self) {
-            if let Some(bid) = self.backing_id {
-                close_passthrough(self.fuse_dev.as_raw_fd(), bid);
-            }
-        }
-    }
+    type FuseCloser = Box<dyn Fn(i32) + Send + Sync>;
+    type OpenHandle = CasOpenMode<FuseCloser>;
 
     struct FuseJob {
         opcode: u32,
@@ -556,6 +678,8 @@ pub mod linux_fuse {
 
     /// Mount `/dev/fuse` at `mount_dir` and serve verified CAS blobs until unmounted.
     pub fn serve_cas_fuse(resolver: CasResolver, mount_dir: &Path) -> Result<(), BootError> {
+        raise_nofile_limit();
+
         let fuse_dev = Arc::new(
             fs::OpenOptions::new()
                 .read(true)
@@ -575,6 +699,8 @@ pub mod linux_fuse {
         let next_fh = Arc::new(AtomicU64::new(1));
         let handles: Arc<Mutex<HashMap<u64, Arc<OpenHandle>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let inode_backings: Arc<InodePassthroughPool<FuseCloser>> =
+            Arc::new(InodePassthroughPool::new());
 
         const WORKER_COUNT: usize = 4;
         let (tx, rx) = mpsc::channel::<FuseJob>();
@@ -585,6 +711,7 @@ pub mod linux_fuse {
             let resolver = Arc::clone(&resolver);
             let fuse_dev = Arc::clone(&fuse_dev);
             let handles = Arc::clone(&handles);
+            let inode_backings = Arc::clone(&inode_backings);
             let next_fh = Arc::clone(&next_fh);
             let passthrough_enabled = Arc::clone(&passthrough_enabled);
             workers.push(std::thread::spawn(move || {
@@ -599,6 +726,7 @@ pub mod linux_fuse {
                         &resolver,
                         &fuse_dev,
                         &handles,
+                        &inode_backings,
                         &next_fh,
                         passthrough_enabled.load(Ordering::Acquire),
                     );
@@ -714,11 +842,13 @@ pub mod linux_fuse {
         write_reply(fuse_dev, unique, &out);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_fuse_job(
         job: FuseJob,
         resolver: &CasResolver,
         fuse_dev: &Arc<File>,
         handles: &Mutex<HashMap<u64, Arc<OpenHandle>>>,
+        inode_backings: &InodePassthroughPool<FuseCloser>,
         next_fh: &AtomicU64,
         passthrough_enabled: bool,
     ) {
@@ -784,9 +914,14 @@ pub mod linux_fuse {
                 }
             }
 
-            // OverlayFS checks xattrs on lower layers; MUST return ENODATA (not ENOSYS).
-            FUSE_GETXATTR | FUSE_LISTXATTR => {
+            // OverlayFS checks xattrs on lower layers; GETXATTR must return ENODATA (not ENOSYS),
+            // while LISTXATTR must succeed with an empty attribute list (size = 0).
+            FUSE_GETXATTR => {
                 write_error(fuse_dev, unique, libc::ENODATA);
+            }
+
+            FUSE_LISTXATTR => {
+                write_reply(fuse_dev, unique, encode_empty_listxattr_reply(&body));
             }
 
             FUSE_ACCESS => {
@@ -817,8 +952,39 @@ pub mod linux_fuse {
                     return;
                 };
 
-                let backing_file = match open_verified_backing_file(&blob, passthrough_enabled) {
-                    Ok(f) => f,
+                let fh = next_fh.fetch_add(1, Ordering::Relaxed);
+                let open_res = if passthrough_enabled {
+                    let close_dev = Arc::clone(fuse_dev);
+                    inode_backings.acquire_or_open(
+                        nodeid,
+                        || open_verified_backing_file(&blob, true),
+                        |f| try_register_passthrough(fuse_dev.as_raw_fd(), f.as_raw_fd()),
+                        move || {
+                            Box::new(move |bid| {
+                                close_passthrough(close_dev.as_raw_fd(), bid);
+                            })
+                        },
+                        |mode| {
+                            handles
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(fh, Arc::new(mode));
+                        },
+                    )
+                } else {
+                    open_verified_backing_file(&blob, false).map(|backing_file| {
+                        let mode = CasOpenMode::Direct(backing_file);
+                        let flags = mode.open_flags();
+                        handles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(fh, Arc::new(mode));
+                        (flags, 0)
+                    })
+                };
+
+                let (open_flags, backing_id_out) = match open_res {
+                    Ok(pair) => pair,
                     Err(BootError::IntegrityMismatch { cid }) => {
                         tracing::error!(
                             cid = %cid,
@@ -827,36 +993,16 @@ pub mod linux_fuse {
                         write_error(fuse_dev, unique, libc::EIO);
                         return;
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        tracing::warn!(
+                            cid = %blob.cid_hex,
+                            error = %e,
+                            "CAS backing open failed; failing closed with EIO"
+                        );
                         write_error(fuse_dev, unique, libc::EIO);
                         return;
                     }
                 };
-
-                let mut open_flags = FOPEN_KEEP_CACHE;
-                let mut backing_id_out: i32 = 0;
-                let mut registered_backing: Option<i32> = None;
-
-                if passthrough_enabled {
-                    if let Some(bid) =
-                        try_register_passthrough(fuse_dev.as_raw_fd(), backing_file.as_raw_fd())
-                    {
-                        open_flags |= FOPEN_PASSTHROUGH;
-                        backing_id_out = bid;
-                        registered_backing = Some(bid);
-                    }
-                }
-
-                let fh = next_fh.fetch_add(1, Ordering::Relaxed);
-                let handle = Arc::new(OpenHandle {
-                    file: backing_file,
-                    fuse_dev: Arc::clone(fuse_dev),
-                    backing_id: registered_backing,
-                });
-                handles
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(fh, handle);
 
                 let mut out = [0u8; 16];
                 out[0..8].copy_from_slice(&fh.to_ne_bytes());
@@ -885,7 +1031,7 @@ pub mod linux_fuse {
 
                 let cap = size.min(128 * 1024);
                 let mut data = vec![0u8; cap];
-                match read_full_at(&handle.file, &mut data, offset) {
+                match read_full_at(handle.backing_file(), &mut data, offset) {
                     Ok(read_n) => {
                         write_reply(fuse_dev, unique, &data[..read_n]);
                     }
@@ -1107,6 +1253,20 @@ pub mod linux_fuse {
         hdr[4..8].copy_from_slice(&(-errno.abs()).to_ne_bytes());
         hdr[8..16].copy_from_slice(&unique.to_ne_bytes());
         let _ = fuse_dev.write_all(&hdr);
+    }
+
+    fn raise_nofile_limit() {
+        unsafe {
+            let mut rlim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 && rlim.rlim_cur < rlim.rlim_max
+            {
+                rlim.rlim_cur = rlim.rlim_max;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rlim);
+            }
+        }
     }
 
     fn mount_fuse_fs(
@@ -1335,5 +1495,116 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_upper, BootError::Cmdline(_)));
+    }
+
+    #[test]
+    fn listxattr_returns_zero_size_instead_of_error_and_passthrough_omits_keep_cache() {
+        // Size query (req_size == 0) returns 8-byte fuse_getxattr_out { size: 0, padding: 0 }.
+        assert_eq!(encode_empty_listxattr_reply(&0u32.to_ne_bytes()), &[0u8; 8]);
+        assert_eq!(encode_empty_listxattr_reply(&[]), &[0u8; 8]);
+        // Buffer fill (req_size > 0) returns 0 bytes.
+        assert_eq!(encode_empty_listxattr_reply(&256u32.to_ne_bytes()), &[] as &[u8]);
+
+        // Linux `fuse_file_passthrough_open` (`fs/fuse/iomode.c`) rejects any bits outside
+        // `FOPEN_PASSTHROUGH | FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES | FOPEN_NOFLUSH` (0xe1).
+        const KERNEL_ALLOWED_PASSTHROUGH_MASK: u32 = 0xe1;
+        assert_eq!(FOPEN_PASSTHROUGH & !KERNEL_ALLOWED_PASSTHROUGH_MASK, 0);
+        assert_ne!(
+            (FOPEN_PASSTHROUGH | FOPEN_KEEP_CACHE) & !KERNEL_ALLOWED_PASSTHROUGH_MASK,
+            0
+        );
+    }
+
+    #[test]
+    fn passthrough_pool_shares_single_backing_id_across_concurrent_opens_and_closes_on_last_release()
+    {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+        let blob_path = tmp.path().join("blob.bin");
+        fs::write(&blob_path, b"shared binary payload").unwrap();
+
+        type Closer = Box<dyn Fn(i32) + Send + Sync>;
+        let pool: Arc<InodePassthroughPool<Closer>> = Arc::new(InodePassthroughPool::new());
+        let handles: Arc<Mutex<HashMap<u64, Arc<CasOpenMode<Closer>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let opens_count = Arc::new(AtomicUsize::new(0));
+        let next_bid = Arc::new(AtomicI32::new(100));
+        let closed_bids: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Spawn 8 concurrent openers against the same FUSE inode (nodeid = 300).
+        let mut threads = Vec::new();
+        for fh in 1u64..=8 {
+            let pool = Arc::clone(&pool);
+            let handles = Arc::clone(&handles);
+            let opens_count = Arc::clone(&opens_count);
+            let next_bid = Arc::clone(&next_bid);
+            let closed_bids = Arc::clone(&closed_bids);
+            let blob_path = blob_path.clone();
+            threads.push(std::thread::spawn(move || {
+                pool.acquire_or_open(
+                    300,
+                    || {
+                        opens_count.fetch_add(1, Ordering::SeqCst);
+                        File::open(&blob_path).map_err(|e| BootError::io(&blob_path, e))
+                    },
+                    |_| Some(next_bid.fetch_add(1, Ordering::SeqCst)),
+                    || {
+                        let closed = Arc::clone(&closed_bids);
+                        Box::new(move |bid| {
+                            closed.lock().unwrap().push(bid);
+                        })
+                    },
+                    |mode| {
+                        handles.lock().unwrap().insert(fh, Arc::new(mode));
+                    },
+                )
+                .unwrap()
+            }));
+        }
+
+        let results: Vec<(u32, i32)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        for &(flags, bid) in &results {
+            assert_eq!(flags, FOPEN_PASSTHROUGH);
+            assert_eq!(flags & FOPEN_KEEP_CACHE, 0);
+            assert_eq!(bid, 100);
+        }
+        // Only ONE disk open + passthrough registration occurred across all 8 concurrent handles!
+        assert_eq!(opens_count.load(Ordering::SeqCst), 1);
+        assert!(closed_bids.lock().unwrap().is_empty());
+
+        // Releasing 7 of the 8 handles keeps backing_id 100 alive.
+        for fh in 1u64..=7 {
+            handles.lock().unwrap().remove(&fh);
+        }
+        assert!(closed_bids.lock().unwrap().is_empty());
+
+        // Releasing the final handle closes backing_id 100 exactly once.
+        handles.lock().unwrap().remove(&8);
+        assert_eq!(*closed_bids.lock().unwrap(), vec![100]);
+
+        // A subsequent open after all handles closed registers a fresh backing_id (101).
+        let (flags2, bid2) = pool
+            .acquire_or_open(
+                300,
+                || {
+                    opens_count.fetch_add(1, Ordering::SeqCst);
+                    File::open(&blob_path).map_err(|e| BootError::io(&blob_path, e))
+                },
+                |_| Some(next_bid.fetch_add(1, Ordering::SeqCst)),
+                || {
+                    let closed = Arc::clone(&closed_bids);
+                    Box::new(move |bid| {
+                        closed.lock().unwrap().push(bid);
+                    })
+                },
+                |mode| {
+                    handles.lock().unwrap().insert(9, Arc::new(mode));
+                },
+            )
+            .unwrap();
+        assert_eq!(flags2, FOPEN_PASSTHROUGH);
+        assert_eq!(bid2, 101);
+        assert_eq!(opens_count.load(Ordering::SeqCst), 2);
     }
 }

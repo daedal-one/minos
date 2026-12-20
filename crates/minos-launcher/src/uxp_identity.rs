@@ -804,6 +804,495 @@ pub fn pair_peer_via_socket(
     )
 }
 
+/// Register an externally discovered Pairing Mode candidate (e.g. via BlueZ BLE GATT) in `uxp-agent`.
+#[cfg(unix)]
+pub fn submit_pairing_candidate_via_socket(
+    socket_path: &Path,
+    candidate: &PairingCandidate,
+) -> Result<(), IdentityError> {
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "submit_pairing_candidate",
+            "candidate": {
+                "device_id": candidate.device_id,
+                "device_name": candidate.device_name,
+                "fabric_id": candidate.fabric_id,
+                "role": candidate.role,
+                "medium": candidate.medium,
+                "invite_uri": candidate.invite_uri,
+                "endpoints": [],
+                "last_seen": 0,
+                "expires_at": candidate.expires_at,
+            }
+        }),
+        "submit_pairing_candidate failed",
+        Some(Duration::from_secs(2)),
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuickStartBeginReply {
+    pub session_id: String,
+    pub session_tag: u8,
+    pub joiner_device_id: String,
+    pub hello_chunks_b64: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QuickStartBootstrapReply {
+    pub status: String,
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub wifi_password: Option<String>,
+    #[serde(default)]
+    pub invite_uri: Option<String>,
+    #[serde(default)]
+    pub owner_user: Option<String>,
+    #[serde(default)]
+    pub owner_full_name: Option<String>,
+}
+
+#[cfg(unix)]
+pub fn quick_start_begin_via_socket(
+    socket_path: &Path,
+    host_device_id: &str,
+    device_name: Option<&str>,
+) -> Result<QuickStartBeginReply, IdentityError> {
+    let val = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_begin",
+            "host_device_id": host_device_id,
+            "device_name": device_name,
+        }),
+        "quick_start_begin failed",
+        Some(Duration::from_secs(5)),
+    )?;
+    serde_json::from_value(val).map_err(|e| IdentityError::Format(e.to_string()))
+}
+
+#[cfg(unix)]
+pub fn quick_start_accept_kem_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    chunks_b64: &[String],
+) -> Result<String, IdentityError> {
+    let val = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_accept_kem",
+            "session_id": session_id,
+            "chunks_b64": chunks_b64,
+        }),
+        "quick_start_accept_kem failed",
+        Some(Duration::from_secs(5)),
+    )?;
+    val.get("sas")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| IdentityError::Format("missing sas in quick_start_accept_kem".into()))
+}
+
+#[cfg(unix)]
+pub fn quick_start_open_bootstrap_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    chunks_b64: &[String],
+) -> Result<QuickStartBootstrapReply, IdentityError> {
+    let val = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_open_bootstrap",
+            "session_id": session_id,
+            "chunks_b64": chunks_b64,
+        }),
+        "quick_start_open_bootstrap failed",
+        Some(Duration::from_secs(5)),
+    )?;
+    serde_json::from_value(val).map_err(|e| IdentityError::Format(e.to_string()))
+}
+
+#[cfg(unix)]
+pub fn quick_start_cancel_via_socket(socket_path: &Path) {
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({ "cmd": "quick_start_cancel" }),
+        "quick_start_cancel failed",
+        Some(Duration::from_secs(1)),
+    );
+}
+
+/// Non-secret user account & MinOS preference metadata mirrored across a personal UXP fabric.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirroredFabricProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_peer: Option<String>,
+    /// True when `username` came directly from `home/.minos/profile.json` or a peer's `sys/info`
+    /// rather than being inferred heuristically from a device hostname.
+    #[serde(default)]
+    pub authoritative_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_intent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_comms: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_offload: Option<bool>,
+}
+
+const RESERVED_PROFILE_USERNAMES: &[&str] = &[
+    "root",
+    "nobody",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "minos-setup",
+    "cosmic-greeter",
+    "greetd",
+    "messagebus",
+    "systemd-network",
+    "systemd-resolve",
+    "systemd-timesync",
+];
+
+pub fn sanitize_mirrored_username(raw: &str) -> Option<String> {
+    let lowered: String = raw
+        .trim()
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+        .take(31)
+        .collect();
+    let first = lowered.chars().next()?;
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return None;
+    }
+    if RESERVED_PROFILE_USERNAMES.contains(&lowered.as_str()) {
+        return None;
+    }
+    Some(lowered)
+}
+
+pub fn sanitize_mirrored_real_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if RESERVED_PROFILE_USERNAMES.contains(&lower.as_str()) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Conservative fallback when pairing with an older `uxp-agent` peer that doesn't yet expose
+/// `"user"` / `"full_name"` in `sys/info` (e.g. `"Carlo's MacBook Pro"` or `"carlo-mac"`).
+pub fn infer_profile_from_peer_alias(alias: &str) -> (Option<String>, Option<String>) {
+    const GENERIC_DEVICE_WORDS: &[&str] = &[
+        "mac",
+        "macbook",
+        "mbp",
+        "mba",
+        "imac",
+        "studio",
+        "mini",
+        "minos",
+        "linux",
+        "nixos",
+        "uxp",
+        "desktop",
+        "laptop",
+        "workstation",
+        "server",
+        "node",
+        "host",
+        "pc",
+        "vm",
+        "qemu",
+    ];
+
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+
+    // Case 1: Possessive friendly name ("Carlo's MacBook Pro" / "Carlo’s iMac").
+    for sep in ["'s ", "’s "] {
+        if let Some((owner, _rest)) = trimmed.split_once(sep) {
+            let real = sanitize_mirrored_real_name(owner);
+            let first_word = owner.split_whitespace().next().unwrap_or(owner);
+            let user = sanitize_mirrored_username(first_word)
+                .filter(|u| !GENERIC_DEVICE_WORDS.contains(&u.as_str()));
+            if user.is_some() {
+                return (user, real);
+            }
+        }
+    }
+
+    // Case 2: Hyphenated hostname ("carlo-macbook", "carlo-desktop").
+    if let Some((prefix, suffix)) = trimmed.split_once('-') {
+        let suffix_first = suffix
+            .split('-')
+            .next()
+            .unwrap_or(suffix)
+            .to_ascii_lowercase();
+        if GENERIC_DEVICE_WORDS.contains(&suffix_first.as_str())
+            && let Some(user) = sanitize_mirrored_username(prefix)
+            && !GENERIC_DEVICE_WORDS.contains(&user.as_str())
+        {
+            let mut chars = user.chars();
+            let title = match chars.next() {
+                Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                None => user.clone(),
+            };
+            return (Some(user), Some(title));
+        }
+    }
+
+    (None, None)
+}
+
+fn decode_ctl_text_field(val: &serde_json::Value) -> Option<String> {
+    if let Some(txt) = val.get("text").and_then(|t| t.as_str()) {
+        return Some(txt.to_string());
+    }
+    let b64 = val.get("data_b64").and_then(|d| d.as_str())?;
+    let bytes = B64.decode(b64).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Query a newly paired `uxp-agent` for user/account metadata from `home/.minos/profile.json`
+/// and connected peers' `sys/info`.
+#[cfg(unix)]
+pub fn mirror_profile_via_socket(
+    socket_path: &Path,
+    fallback_peer_name: Option<&str>,
+) -> MirroredFabricProfile {
+    let mut profile = MirroredFabricProfile {
+        source_peer: fallback_peer_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    };
+
+    // 1. Check replicated `home/.minos/profile.json` (contains username, real_name & MinOS prefs).
+    if let Ok(home_res) = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({ "cmd": "home_read", "path": ".minos/profile.json" }),
+        "home_read failed",
+        Some(Duration::from_millis(1200)),
+    ) && let Some(txt) = decode_ctl_text_field(&home_res)
+        && let Ok(parsed) = serde_json::from_str::<MirroredFabricProfile>(&txt)
+    {
+        profile.username = parsed.username.as_deref().and_then(sanitize_mirrored_username);
+        profile.real_name = parsed
+            .real_name
+            .as_deref()
+            .and_then(sanitize_mirrored_real_name);
+        if profile.username.is_some() {
+            profile.authoritative_user = true;
+        }
+        profile.ai_enabled = parsed.ai_enabled;
+        profile.ai_provider = parsed.ai_provider;
+        profile.ai_model = parsed.ai_model;
+        profile.auto_intent = parsed.auto_intent;
+        profile.confirm_comms = parsed.confirm_comms;
+        profile.voice_offload = parsed.voice_offload;
+    }
+
+    // 2. Query connected peers' `sys/info` directly over QUIC for immediate owner user + full_name.
+    let mut peer_aliases: Vec<String> = Vec::new();
+    if let Ok(status) = query_agent_status(socket_path)
+        && let Some(peers) = status.get("peers").and_then(|p| p.as_array())
+    {
+        for p in peers {
+            let peer_id = p.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+            let alias = p.get("alias").and_then(|v| v.as_str()).unwrap_or("");
+            if !alias.is_empty() {
+                if profile.source_peer.is_none() {
+                    profile.source_peer = Some(alias.to_string());
+                }
+                peer_aliases.push(alias.to_string());
+            }
+            if (profile.username.is_none() || profile.real_name.is_none()) && !peer_id.is_empty() {
+                if let Ok(read_res) = agent_socket_rpc_with_timeout(
+                    socket_path,
+                    &serde_json::json!({
+                        "cmd": "read",
+                        "peer": peer_id,
+                        "path": "sys/info"
+                    }),
+                    "peer sys/info read failed",
+                    Some(Duration::from_millis(2500)),
+                ) && let Some(txt) = decode_ctl_text_field(&read_res)
+                    && let Ok(info) = serde_json::from_str::<serde_json::Value>(&txt)
+                {
+                    if profile.username.is_none()
+                        && let Some(u) = info
+                            .get("user")
+                            .and_then(|v| v.as_str())
+                            .and_then(sanitize_mirrored_username)
+                    {
+                        profile.username = Some(u);
+                        profile.authoritative_user = true;
+                        if !alias.is_empty() {
+                            profile.source_peer = Some(alias.to_string());
+                        }
+                    }
+                    if profile.real_name.is_none()
+                        && let Some(full) = info
+                            .get("full_name")
+                            .and_then(|v| v.as_str())
+                            .and_then(sanitize_mirrored_real_name)
+                    {
+                        profile.real_name = Some(full);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. If username was found without a separate full_name, derive a tidy capitalized display name.
+    if profile.real_name.is_none()
+        && let Some(ref u) = profile.username
+    {
+        let mut chars = u.chars();
+        if let Some(first) = chars.next() {
+            profile.real_name = Some(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()));
+        }
+    }
+
+    // 4. Fallback: infer suggested editable defaults from peer alias if peer ran an older uxp-agent.
+    if profile.username.is_none() {
+        if let Some(ref peer_name) = profile.source_peer {
+            peer_aliases.push(peer_name.clone());
+        }
+        for alias in &peer_aliases {
+            let (u, r) = infer_profile_from_peer_alias(alias);
+            if u.is_some() {
+                profile.username = u;
+                if profile.real_name.is_none() {
+                    profile.real_name = r;
+                }
+                break;
+            }
+        }
+    }
+
+    profile
+}
+
+#[cfg(not(unix))]
+pub fn mirror_profile_via_socket(
+    _socket_path: &Path,
+    fallback_peer_name: Option<&str>,
+) -> MirroredFabricProfile {
+    MirroredFabricProfile {
+        source_peer: fallback_peer_name.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+/// Publish non-secret MinOS account & preference metadata to `uxp://<fabric>/home/.minos/profile.json`
+/// so future devices added to the same fabric can mirror them during first-boot onboarding.
+#[cfg(unix)]
+pub fn publish_profile_via_socket(
+    socket_path: &Path,
+    profile: &MirroredFabricProfile,
+) -> Result<(), IdentityError> {
+    let payload =
+        serde_json::to_vec_pretty(profile).map_err(|e| IdentityError::Format(e.to_string()))?;
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "home_write",
+            "path": ".minos/profile.json",
+            "data_b64": B64.encode(payload),
+        }),
+        "home_write .minos/profile.json failed",
+        Some(Duration::from_secs(2)),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn publish_profile_via_socket(
+    _socket_path: &Path,
+    _profile: &MirroredFabricProfile,
+) -> Result<(), IdentityError> {
+    Ok(())
+}
+
+/// Read the active user's `(username, real_name)` from POSIX `getpwuid_r` (skipping system accounts).
+#[cfg(unix)]
+pub fn detect_local_user_profile() -> (Option<String>, Option<String>) {
+    use std::ffi::CStr;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        let user = if pwd.pw_name.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_str()
+                .ok()
+                .and_then(sanitize_mirrored_username)
+        };
+        if user.is_none() {
+            return (None, None);
+        }
+        let full = if pwd.pw_gecos.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(pwd.pw_gecos) }
+                .to_str()
+                .ok()
+                .and_then(|g| g.split(',').next())
+                .and_then(sanitize_mirrored_real_name)
+        };
+        return (user, full);
+    }
+    (None, None)
+}
+
+#[cfg(not(unix))]
+pub fn detect_local_user_profile() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1154,6 +1643,77 @@ mod tests {
             Some("macbook")
         );
         stop_pairing_via_socket(&sock).unwrap();
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn infers_and_sanitizes_mirrored_profiles() {
+        assert_eq!(sanitize_mirrored_username("carlo"), Some("carlo".into()));
+        assert_eq!(sanitize_mirrored_username("root"), None);
+        assert_eq!(sanitize_mirrored_username("minos-setup"), None);
+        assert_eq!(
+            infer_profile_from_peer_alias("Carlo's MacBook Pro"),
+            (Some("carlo".into()), Some("Carlo".into()))
+        );
+        assert_eq!(
+            infer_profile_from_peer_alias("carlo-mac"),
+            (Some("carlo".into()), Some("Carlo".into()))
+        );
+        assert_eq!(infer_profile_from_peer_alias("minos-desktop"), (None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mirrors_and_publishes_fabric_profile_over_agent_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tmpdir("mirror-profile");
+        let sock = dir.join("uxp-agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for incoming in listener.incoming().take(3) {
+                let mut stream = incoming.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let resp = match req.get("cmd").and_then(|v| v.as_str()) {
+                    Some("home_read") => serde_json::json!({
+                        "ok": false,
+                        "error": "not found"
+                    }),
+                    Some("status") => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "device_id": "d-newlaptop",
+                            "fabric_id": "f-fab123",
+                            "peers": [
+                                { "device_id": "d-mac123", "alias": "macbook-pro" }
+                            ]
+                        }
+                    }),
+                    Some("read") => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "text": "{\"alias\":\"macbook-pro\",\"user\":\"carlo\",\"full_name\":\"Carlo\"}"
+                        }
+                    }),
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected" }),
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                stream.write_all(out.as_bytes()).unwrap();
+            }
+        });
+
+        let mirrored = mirror_profile_via_socket(&sock, Some("macbook-pro"));
+        assert_eq!(mirrored.username.as_deref(), Some("carlo"));
+        assert_eq!(mirrored.real_name.as_deref(), Some("Carlo"));
+        assert_eq!(mirrored.source_peer.as_deref(), Some("macbook-pro"));
+        assert!(mirrored.authoritative_user);
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(dir);
