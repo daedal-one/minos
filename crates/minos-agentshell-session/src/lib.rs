@@ -76,6 +76,9 @@ pub enum SessionError {
         last_error: String,
     },
 
+    #[error("failed to authenticate the AgentShell browser with minosd: {0}")]
+    Bootstrap(String),
+
     #[error("health probe failed: {0}")]
     HealthProbe(String),
 
@@ -336,6 +339,71 @@ pub fn build_browser_command(config: &SessionConfig) -> CommandSpec {
     args.extend(config.extra_browser_args.iter().cloned());
 
     CommandSpec::new(config.browser_bin.clone(), args)
+}
+
+/// File name of the one-shot bootstrap page inside the `0700` session runtime directory.
+pub const BOOTSTRAP_PAGE_NAME: &str = "agentshell-boot.html";
+
+/// Point the browser at a `0600` page that forwards to `app_url#bootstrap=<code>`. The
+/// single-use code thereby stays out of argv, which other users can read through `/proc`.
+pub fn write_bootstrap_page(
+    runtime_dir: &Path,
+    app_url: &str,
+    code: &str,
+    browser: &mut CommandSpec,
+) -> io::Result<PathBuf> {
+    if !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed bootstrap code",
+        ));
+    }
+    let path = runtime_dir.join(BOOTSTRAP_PAGE_NAME);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={app_url}/#bootstrap={code}\">\n"
+    );
+    io::Write::write_all(&mut options.open(&path)?, page.as_bytes())?;
+
+    let encoded = path
+        .display()
+        .to_string()
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    let app_arg = format!("--app={app_url}");
+    for arg in &mut browser.args {
+        if *arg == app_arg {
+            *arg = format!("--app=file://{encoded}");
+        }
+    }
+    Ok(path)
+}
+
+/// Ask the daemon, over its socket and with the UI secret, for a bootstrap code.
+async fn mint_bootstrap_code(socket_path: &Path) -> Result<String, SessionError> {
+    let reply = minosd::MinosdClient::new(socket_path)
+        .call("minosd.ui.bootstrap", serde_json::json!({}))
+        .await
+        .map_err(|e| SessionError::Bootstrap(e.to_string()))?;
+    reply
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| SessionError::Bootstrap("daemon returned no code".to_string()))
 }
 
 /// Build the `cosmic-comp` Wayland compositor command line.
@@ -726,6 +794,21 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
         .insert("WAYLAND_DISPLAY".to_string(), wayland_display);
     propagate_systemd_session_env(&plan.env).await;
 
+    // Minted last: the code is short-lived.
+    let socket_path = plan
+        .env
+        .get("MINOSD_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| plan.runtime_dir.join("minosd.sock"));
+    let code = mint_bootstrap_code(&socket_path).await?;
+    let boot_page = write_bootstrap_page(
+        &plan.runtime_dir,
+        &plan.app_url,
+        &code,
+        &mut plan.browser_command,
+    )
+    .map_err(|e| SessionError::Bootstrap(e.to_string()))?;
+
     let mut browser_child = Command::new(&plan.browser_command.program)
         .args(&plan.browser_command.args)
         .envs(&plan.env)
@@ -754,6 +837,8 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
             130
         }
     };
+
+    let _ = std::fs::remove_file(boot_page);
 
     if let Some(minosd_child) = owned_minosd {
         tracing::info!("stopping session-owned minosd child");
@@ -1769,6 +1854,29 @@ mod tests {
 
         let err = ensure_session_runtime_dir_from(None, None).unwrap_err();
         assert!(err.to_string().contains("/tmp"));
+    }
+
+    #[test]
+    fn bootstrap_code_reaches_browser_through_private_file_not_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = SessionConfig::default();
+        let mut browser = build_browser_command(&cfg);
+        let code = "ab".repeat(32);
+        let page = write_bootstrap_page(tmp.path(), &cfg.app_url(), &code, &mut browser)
+            .expect("bootstrap page");
+
+        assert_eq!(
+            std::fs::metadata(&page).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            std::fs::read_to_string(&page)
+                .unwrap()
+                .contains(&format!("{}/#bootstrap={code}", cfg.app_url()))
+        );
+        assert!(browser.args.iter().all(|arg| !arg.contains(&code)));
+        assert!(browser.args[0].starts_with("--app=file://"));
     }
 
     #[test]

@@ -14,6 +14,55 @@
       __defProp(target, name, { get: all[name], enumerable: true });
   };
 
+  // minos/apps/agentshell/src/core/ui-session.js
+  function storage() {
+    try {
+      return globalThis.window?.sessionStorage || null;
+    } catch {
+      return null;
+    }
+  }
+  function loadUiToken() {
+    return memoryToken || storage()?.getItem(STORAGE_KEY) || null;
+  }
+  function uiAuthHeaders() {
+    const token = loadUiToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+  async function establishUiSession({
+    locationObj,
+    fetchImpl,
+    httpBaseUrl,
+    historyObj = globalThis.window?.history
+  }) {
+    const match = /^#bootstrap=([0-9a-f]{64})$/.exec(locationObj?.hash || "");
+    if (!match || !fetchImpl) return loadUiToken();
+    historyObj?.replaceState?.(null, "", `${locationObj.pathname || "/"}${locationObj.search || ""}`);
+    try {
+      const resp = await fetchImpl(`${httpBaseUrl}/api/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: match[1] })
+      });
+      if (resp.ok) {
+        const { token } = await resp.json();
+        if (typeof token === "string" && token) {
+          memoryToken = token;
+          storage()?.setItem(STORAGE_KEY, token);
+        }
+      }
+    } catch {
+    }
+    return loadUiToken();
+  }
+  var STORAGE_KEY, memoryToken;
+  var init_ui_session = __esm({
+    "minos/apps/agentshell/src/core/ui-session.js"() {
+      STORAGE_KEY = "minos.ui.token";
+      memoryToken = null;
+    }
+  });
+
   // minos/apps/agentshell/src/genui/mcp-app-host.js
   function sanitizeColor(candidate, fallback) {
     if (typeof candidate === "string") {
@@ -5422,7 +5471,7 @@ ${err.message}`;
       const endpoint = `${baseUrl}/api/rpc`;
       const resp = await fetch(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...uiAuthHeaders() },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: nextId++,
@@ -5767,6 +5816,7 @@ ${err.message}`;
       init_vt100_terminal();
       init_trace_inspector();
       init_supervisor_overlay();
+      init_ui_session();
       import_meta2 = {};
       hood_latch_default = initHoodLatch;
     }
@@ -6804,6 +6854,7 @@ ${err.message}`;
   };
 
   // minos/apps/agentshell/src/core/rpc-client.js
+  init_ui_session();
   var PROTOCOL_VERSION = "minosd/v1";
   var POP_UNDO_WINDOW_MS = 8e3;
   var ERR_NOT_FOUND = -32001;
@@ -8500,6 +8551,11 @@ ${cmdOut}minos$ `;
         });
         return this.snapshot;
       }
+      await establishUiSession({
+        locationObj: this.locationObj,
+        fetchImpl: this.fetchImpl,
+        httpBaseUrl: this.httpBaseUrl
+      });
       try {
         await this._openWebSocket({ quietFallback: false });
       } catch {
@@ -8518,7 +8574,7 @@ ${cmdOut}minos$ `;
       try {
         const resp = await this.fetchImpl(`${this.httpBaseUrl}/api/state`, {
           method: "GET",
-          headers: { Accept: "application/json" }
+          headers: { Accept: "application/json", ...uiAuthHeaders() }
         });
         if (!resp.ok) return false;
         const raw = await resp.json();
@@ -8560,6 +8616,10 @@ ${cmdOut}minos$ `;
           this.mode = "ws";
           this._reconnectAttempt = 0;
           try {
+            const token = loadUiToken();
+            if (token) {
+              await this._sendWsRpc("minosd.auth", { token });
+            }
             await this._sendWsRpc("minosd.subscribe", { topics: ["*"] });
             await this.refreshState();
             if (!settled) {
@@ -8570,6 +8630,10 @@ ${cmdOut}minos$ `;
             if (!settled) {
               settled = true;
               reject(err);
+            }
+            if (err?.code === -32007) {
+              this.mode = "offline";
+              sock.close();
             }
           }
         };
@@ -8685,7 +8749,11 @@ ${cmdOut}minos$ `;
       const id = this._nextRpcId++;
       const resp = await this.fetchImpl(`${this.httpBaseUrl}/api/rpc`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...uiAuthHeaders()
+        },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id,

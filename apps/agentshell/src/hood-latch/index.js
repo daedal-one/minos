@@ -27,6 +27,7 @@ import {
   inferModelTierForFocus,
 } from './trace-inspector.js';
 import { SupervisorOverlay } from './supervisor-overlay.js';
+import { uiAuthHeaders } from '../core/ui-session.js';
 
 export {
   Vt100Screen,
@@ -110,7 +111,7 @@ function createFallbackHttpRpc(baseUrl = '') {
     const endpoint = `${baseUrl}/api/rpc`;
     const resp = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...uiAuthHeaders() },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: nextId++,

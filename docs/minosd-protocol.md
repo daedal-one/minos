@@ -104,9 +104,18 @@ flowchart TB
 - **Parent Directory:** Created and verified with `0700` (`(meta.mode() & 0o077) == 0`), real directory (`!meta.file_type().is_symlink()`), `meta.uid() == geteuid()`.
 - **Socket File:** Stale socket removal checks `meta.file_type().is_socket()` via `symlink_metadata` first (refusing to unlink regular files or symlinks). Bound under restrictive umask and explicitly `chmod`ded to `0600` before accepting connections.
 - **`SO_PEERCRED` Verification:** Every accepted `UnixStream` verifies `ucred.uid == geteuid()` before reading bytes.
-- **Caller Principal Classification (`PeerRole`):**
-  - By default, direct local user processes (`minos-launcher`, `cosmic-applet-uxp`, `minosctl`) connect on `minosd.sock`. To prevent a local child agent process or MCP subprocess running under the same Linux UID from impersonating `TrustedUi` to read `confirm_token`s, `minosd` mints a 256-bit `trusted_ui_secret` at startup in `$XDG_RUNTIME_DIR/minos-mcp/minosd.ui-token` (`0600`) **and** spawns harness subprocesses inside a sanitized environment (with `MINOS_AGENT_TOKEN` scoped to their `BubbleId`, and without `minosd.ui-token` FD access; under Bubblewrap/`bwrap` sandboxing, `minosd.ui-token` is excluded from the agent mount namespace while a dedicated proxy or `MINOSD_AGENT_SOCKET` / token handshake authenticates the agent strictly as `PeerRole::AgentMcp { bubble_id }`).
-  - Connections presenting `minosd.ui-token` in an initial `minosd.auth` header or handshake upgrade to `PeerRole::TrustedUi`; connections presenting `MINOS_AGENT_TOKEN` are permanently locked to `PeerRole::AgentMcp { bubble_id }` for the lifetime of the stream.
+- **Caller Principal Classification (`PeerRole`):** Matching the UID is necessary but grants nothing, because agents run under the same UID as the user. Every connection, on either transport, starts as `PeerRole::Anonymous` and may only call `minosd.ping` / `minosd.health` / `minosd.status` (which answer `{"ok":true,"protocol":"minosd/v1"}`) and `minosd.auth`. Everything else, including `minosd.subscribe`, returns `-32007`, and no events are delivered.
+- **`minosd.auth {"token": "..."}`:** the token alone decides the role. Optional `role` / `bubble_id` params must agree with it.
+
+| Token | Where it lives | Grants |
+| :--- | :--- | :--- |
+| UI secret, 256 random bits | `minosd.ui-token` (`0600`) next to `minosd.sock`, in the `0700` runtime directory. Never in argv, the environment, state, traces or URLs. Reused across daemon restarts while the directory lasts. | `TrustedUi` |
+| UI session token, derived from the UI secret | Browser `sessionStorage`, obtained with a bootstrap code (§2.2) | `TrustedUi` |
+| Agent token, one per bubble, keyed with a random key held only in daemon memory | `MINOS_AGENT_TOKEN` in the harness environment and in the MCP server `env` of the bubble's `0600` `mcp_config.json` | `AgentMcp { bubble_id }`, locked for the life of the connection; it never upgrades |
+
+- **Agent scope:** deny by default. An agent sees only its bubble (state, lists, events), may request approvals and read their status, and may drive only PTYs it opened in its own bubble. It cannot resolve approvals, receive `confirm_token`, switch harness, change COSMIC settings, reset the UI, create, pop or focus bubbles, switch rooms, launch apps or touch removable media.
+
+What this does **not** protect against is described in `agentshell-architecture.md`, "What the credentials do and do not protect".
 
 #### Wire Framing (UDS)
 - **Encoding:** UTF-8 newline-delimited JSON-RPC 2.0 (`\n`, `0x0A`). Each message MUST be a single JSON object containing no unescaped raw newlines.
@@ -129,9 +138,11 @@ flowchart LR
     HostRouter -->|"Host: <view_uuid>.views.localhost:4319"| GuestZone["Zone 2: Untrusted Guest MCP App Origin"]
     HostRouter -->|"Any other Host (DNS Rebinding)"| Reject["421 Misdirected Request / 403 Forbidden"]
 
-    HostZone -->|"Bearer minosd.ui-token + Origin check"| WsEp["GET /ws (JSON-RPC 2.0 + Events + PTY)"]
-    HostZone -->|"Bearer minosd.ui-token"| StateEp["GET /api/health & GET /api/state"]
-    HostZone -->|"Loopback debug / explicit UUID"| DirectFrame["GET /frame/<view_uuid> (307 Redirect to Subdomain Origin)"]
+    HostZone -->|"Bearer token, or first-frame minosd.auth"| WsEp["GET /ws (JSON-RPC 2.0 + Events + PTY)"]
+    HostZone -->|"Bearer token"| StateEp["GET /api/state, POST /api/rpc"]
+    HostZone -->|"no credential"| OpenEp["GET /api/health, static assets"]
+    HostZone -->|"single-use bootstrap code"| SessionEp["POST /api/session"]
+    HostZone -->|"always 307"| DirectFrame["GET /frame/<view_uuid> to the subdomain origin"]
 
     GuestZone -->|"ONLY GET /frame allowed"| ServeApp["Serve SEP-1865 HTML + Strict CSP + window.McpExtApps"]
     GuestZone -->|"/ws or /api/* requested"| DenyCross["403 Forbidden (Guest Origins Blocked from Control API)"]
@@ -139,14 +150,19 @@ flowchart LR
 
 #### Zone 1: Trusted Host Shell Endpoints (`Host: 127.0.0.1:4319` or `Host: localhost:4319`)
 
-All control endpoints require the per-session `minosd.ui-token` (`Authorization: Bearer <token>` on HTTP, or `Sec-WebSocket-Protocol: minosd.v1.<token>` / first-frame `minosd.auth` before any RPC/subscription on `/ws`) **plus** `Origin` header verification (`Origin` MUST be absent for non-browser CLI tools or exactly `http://127.0.0.1:4319` / `http://localhost:4319` / `minos-shell://host`). This defeats cross-site WebSocket hijacking (CSWSH), drive-by localhost `fetch()` CSRF, and DNS-rebinding attacks.
+`Host` must name a trusted host **and** the listening port (a missing or foreign `Host` gets `421`). A request that carries an `Origin` must carry exactly `http://<Host>` (or `minos-shell://host`); any other loopback port, and every guest origin, gets `403`.
+
+`GET /api/state` needs `Authorization: Bearer <token>` (`401` otherwise). `POST /api/rpc` and `GET /ws` accept the same header, and reject an invalid one with `401`; without it they stay anonymous. Browsers cannot set headers on a WebSocket, so the web UI sends `minosd.auth` as its first frame. No credential is accepted in a query string or cookie.
+
+**Browser bootstrap.** `minos-agentshell-session` calls `minosd.ui.bootstrap` (TrustedUi only) over the socket, which returns a code that works once and expires after 120 s. It writes a `0600` page in the runtime directory that forwards to `http://127.0.0.1:4319/#bootstrap=<code>` and passes the browser that file path, so the code never appears in argv. The UI removes the fragment, exchanges the code at `POST /api/session` (`Content-Type: application/json`, body `{"code":"..."}`, reply `{"token":"..."}`) and keeps the token in `sessionStorage`. A cookie is deliberately not used: cookies are not isolated by port, so any other loopback server the browser touched would receive it.
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
 | `GET /ws` | WebSocket (RFC 6455) | Full-duplex JSON-RPC 2.0 transport, `minosd.event` subscription stream, and multiplexed PTY terminal frames (`pty.input`, `pty.output`, `pty.resize`). Text frames carry UTF-8 JSON objects up to 4 MiB. |
-| `GET /api/health` | HTTP/1.1 `GET` | Lightweight health probe returning `{"ok":true,"version":"0.1.0","protocol":"minosd/v1","uptime_ms":...,"bridge_connected":true}`. |
-| `GET /api/state` | HTTP/1.1 `GET` | Full JSON snapshot equivalent to `minosd.state.get` (`Cache-Control: no-store`). Includes `confirm_token` **only** when authenticated with `minosd.ui-token`. |
-| `GET /frame/<view_uuid>` | HTTP/1.1 `GET` | Direct view lookup. When accessed by `AgentShell` in browser/webview mode, responds `307 Temporary Redirect` to `http://<view_uuid>.views.localhost:4319/frame` so origin isolation is always enforced; when `?direct=1` is passed by an already-sandboxed opaque WebView (`sandbox="allow-scripts"` without `allow-same-origin`), serves the SEP-1865 payload directly with the identical CSP. |
+| `GET /api/health` | HTTP/1.1 `GET` | Lightweight health probe returning `{"ok":true,"service":"minosd","version":"...","protocol":"minosd/v1","uptime_ms":...,"revision":...}`. |
+| `GET /api/state` | HTTP/1.1 `GET` | Full JSON snapshot equivalent to `minosd.state.get` (`Cache-Control: no-store`). Needs a bearer token; `confirm_token` is included **only** for `TrustedUi`, and an agent sees only its bubble. |
+| `POST /api/session` | HTTP/1.1 `POST` | Exchanges a single-use bootstrap code for a UI session token. |
+| `GET /frame/<view_uuid>` | HTTP/1.1 `GET` | Always `307 Temporary Redirect` to `http://<view_uuid>.views.localhost:4319/frame`: guest HTML is never served from the trusted origin. |
 
 #### Zone 2: Origin-Isolated SEP-1865 Guest Framing (`Host: <view_uuid>.views.localhost:4319`)
 
@@ -171,7 +187,6 @@ Every mounted MCP App lens instance receives an ephemeral random **UUIDv4 `view_
    Content-Security-Policy: <computed-strict-csp>
    Cache-Control: no-store, max-age=0
    X-Content-Type-Options: nosniff
-   X-Frame-Options: ALLOW-FROM http://127.0.0.1:4319
    Referrer-Policy: no-referrer
    Cross-Origin-Opener-Policy: same-origin
    Permissions-Policy: camera=(), microphone=(), geolocation=(), usb=(), bluetooth=(), serial=(), hid=(), payment=()
@@ -485,7 +500,7 @@ Whenever a harness tool invocation or SEP-1865 `tools/call` triggers `uxp_mcp_br
 > Every `ApprovalGate` carries a 256-bit cryptographically random `confirm_token` (32 bytes from OS CSPRNG, hex-encoded, verified via constant-time byte comparison).
 > 1. `confirm_token` is serialized (`Some(token)`) **ONLY** over connections authenticated as `PeerRole::TrustedUi` (`minos-launcher`, `cosmic-applet-uxp`, `minosctl` run interactively by the user, and `AgentShell` host chrome on `127.0.0.1:4319`).
 > 2. `confirm_token` is **ALWAYS `None` (`#[serde(skip_serializing_if = "Option::is_none")]`)** for `PeerRole::AgentMcp` connections (`minos-shell`, `minos-genui`, harness subprocesses), is **NEVER** written to `trace.jsonl` or `mcp_config.json`, and is **NEVER** forwarded into `<view_uuid>.views.localhost:4319` iframes.
-> 3. `minosd.approval.resolve` rejects any call from `PeerRole::AgentMcp` with `-32004` (`ERR_PRIVILEGED_UI_ONLY`) **and** rejects any call with a missing, expired, or mismatched `confirm_token` with `-32005` (`ERR_APPROVAL_TOKEN_INVALID`). Even a completely compromised LLM harness or rogue MCP server cannot self-approve a pending gate.
+> 3. `minosd.approval.resolve` rejects any call from `PeerRole::AgentMcp` with `-32004` (`ERR_PRIVILEGED_UI_ONLY`) **and** rejects any call with a missing, expired, or mismatched `confirm_token` with `-32005` (`ERR_APPROVAL_TOKEN_INVALID`). This holds for a harness or MCP server that uses the credentials it is given. It is not a boundary against same-UID code that goes and reads the UI secret; see `agentshell-architecture.md`.
 
 ```rust
 use uxp_mcp_bridge::policy::{ConsentTier, ToolDomain};
@@ -626,6 +641,7 @@ Every RPC request over `$XDG_RUNTIME_DIR/minos-mcp/minosd.sock` or `ws://127.0.0
 | `-32002` | `ERR_POP_EXPIRED` | `minosd.bubble.restore` called after the 8,000 ms `PopSnapshot` Undo TTL expired. |
 | `-32003` | `ERR_CROSS_BUBBLE_FORBIDDEN` | `PeerRole::AgentMcp { bubble_id }` attempted to mutate or inspect another Bubble outside its scope. |
 | `-32004` | `ERR_PRIVILEGED_UI_ONLY` | Non-`TrustedUi` client attempted a restricted operation (`minosd.approval.resolve`, `minosd.harness.switch` global override, or raw `confirm_token` read). |
+| `-32007` | `ERR_UNAUTHENTICATED` | No credential, or an invalid one. |
 | `-32005` | `ERR_APPROVAL_TOKEN_INVALID` | Missing, expired, or mismatched out-of-band `confirm_token` on `minosd.approval.resolve`. |
 | `-32006` | `ERR_LEASE_DENIED` | `uxp-mcp-bridge` rejected the operation (master AI switch disabled or lease revoked/expired). |
 | `-32010` | `ERR_GUARDRAIL_CONTRAST` | `minosd.ui.adapt` patch violated WCAG AA relative luminance contrast ratios (`4.5:1` / `3.0:1`). |

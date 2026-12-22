@@ -209,6 +209,8 @@ impl HarnessKind {
         if let Some(mcp_cfg) = req.mcp_config_path.as_ref() {
             cmd.env("MINOS_MCP_CONFIG", mcp_cfg);
         }
+        // Never pass an inherited credential on; a bubble's own token arrives in `extra_env`.
+        cmd.env_remove("MINOS_AGENT_TOKEN");
         for (k, v) in &req.extra_env {
             cmd.env(k, v);
         }

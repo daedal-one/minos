@@ -141,6 +141,16 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<CliArgs>
     }))
 }
 
+/// Make `/proc/<pid>/{mem,environ,fd}` unreadable to other same-UID processes and refuse
+/// ptrace attach from them. Best effort: the files on disk stay readable by that UID.
+fn harden_process() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_DUMPABLE takes integer arguments only.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        tracing::warn!("prctl(PR_SET_DUMPABLE, 0) failed");
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -159,6 +169,8 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    harden_process();
 
     let has_custom_data_dir = cli.data_dir.is_some();
     let resolved_data_dir = match cli.data_dir {

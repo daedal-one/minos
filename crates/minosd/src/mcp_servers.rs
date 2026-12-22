@@ -64,9 +64,10 @@ impl BuiltinMcpServer {
         kind: BuiltinMcpKind,
         bubble_id: impl Into<String>,
         socket_path: impl Into<std::path::PathBuf>,
+        agent_token: impl Into<String>,
     ) -> Self {
         let bid = bubble_id.into();
-        let client = MinosdClient::for_agent(socket_path, bid.clone());
+        let client = MinosdClient::for_agent(socket_path, bid.clone(), agent_token);
         Self {
             kind,
             bubble_id: bid,
