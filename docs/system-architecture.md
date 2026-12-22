@@ -144,7 +144,7 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
      4. `fsync(/boot/EFI/Linux)`
    - **Never overwrite or delete** blessed `minos-gen<N>.efi` before `N+1` is blessed.
 3. **Reboot & Assess:**
-   - If `N+1` fails (kernel panic, initrd error, network down, power loss) 3 times, `systemd-boot` automatically boots `minos-gen<N>.efi`.
+   - If `N+1` fails (kernel panic, initrd error, failed health check, power loss) 3 times (see Boot assessment below), `systemd-boot` automatically boots `minos-gen<N>.efi`.
    - Because `minos-gen<N>.efi` pins generation `N`'s exact ID/CID in its signed `.cmdline`, `uxp-boot` mounts the locally retained generation `N` from `distd_store` **without triggering rollback watermark rejection** and **without needing network access** (blessed generations keep their boot-critical blobs hydrated and pinned).
    - Once `N+1` reaches `boot-complete.target`, `systemd-bless-boot` marks `minos-gen<N+1>.efi` permanent, unpins `N-1` in `distd_store`, and cleans up old ESP UKIs and `/persist/gen-<N-1>` reflinks.
 
@@ -162,6 +162,14 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
 | Record missing or unreadable | Keep the current state, log it, and start a new record. |
 
 A restore writes a complete copy to `persist/.restore-staging`, syncs it, renames it to `.restore-ready`, moves `current` to `failed-<N>`, then renames `.restore-ready` to `current`. After power loss, a `.restore-ready` with no `current` is moved into place; otherwise it is discarded and the decision is taken again from the record.
+
+### Boot assessment and automatic fallback
+
+On a boot-counted entry, `boot-complete.target` (and with it blessing) requires `minos-boot-check.service`: the store daemon, the state volume and its bind mounts are mounted, the store reads, and `greetd` is active with the Wayland socket of the greeter's (or first-boot GUI's) compositor, or a graphical user session, unchanged for 30 s. It gives up after 5 minutes. No user login or network is needed, and time spent suspended is not counted.
+
+`minos-boot-guard.service` reboots when `boot-complete.target` fails (any requirement, or emergency mode) or has no verdict after 15 minutes, so the boot counter reaches the previous generation unattended. It reboots only if systemd-boot counted this boot, it is one of the generation's three attempts, the generation is unblessed and the ESP holds a blessed older one. With a user logged in it does not reboot and the generation stays unblessed. In the initrd the same applies to emergency mode and hangs; a disk still waiting for its passphrase never leads to a reboot. Counted boots also reboot 60 s after a kernel panic (a panic before the initrd runs does so on any boot).
+
+Why a boot failed is logged in `/mnt/state/boot-failures/generation-<N>.log`, which state rollback does not touch; the state the failed generation left behind is in `/mnt/state/persist/failed-<N>`.
 
 ### Ultimate Recovery Escape Hatch
 - **LUKS2 Recovery Passphrase:** Enrolled alongside the TPM2 keyslot so firmware/BIOS updates that alter PCRs never brick the machine.
