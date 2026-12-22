@@ -1078,6 +1078,14 @@ struct RpcResponseEnvelope {
     error: Option<RpcErrorPayload>,
 }
 
+/// A process started by an agent must not pick up the UI secret by itself (a guard against
+/// accidents, not against a hostile same-UID agent).
+fn may_discover_ui_token() -> bool {
+    !["MINOS_AGENT_TOKEN", "MINOS_HARNESS", "MINOS_AGENT_PTY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+}
+
 /// Lightweight newline-delimited JSON-RPC 2.0 client for `minosd.sock`.
 #[derive(Debug)]
 pub struct MinosdClient {
@@ -1107,20 +1115,20 @@ impl MinosdClient {
             socket_path: socket_path.into(),
             timeout: SOCKET_IO_TIMEOUT,
             ui_token: None,
-            auto_discover_ui_token: false,
+            auto_discover_ui_token: may_discover_ui_token(),
             next_id: AtomicU64::new(1),
         }
     }
 
     /// Resolve `minosd.sock` via `MINOSD_SOCKET` or [`uxp_mcp_bridge::control::ensure_secure_runtime_dir`],
-    /// automatically loading an adjacent `0600` `minosd.ui-token` if present.
+    /// automatically loading an adjacent `0600` `minosd.ui-token` if present (as does [`Self::new`]).
     pub fn from_env() -> std::io::Result<Self> {
         let socket_path = default_minosd_socket_path()?;
         Ok(Self {
             socket_path,
             timeout: SOCKET_IO_TIMEOUT,
             ui_token: None,
-            auto_discover_ui_token: true,
+            auto_discover_ui_token: may_discover_ui_token(),
             next_id: AtomicU64::new(1),
         })
     }

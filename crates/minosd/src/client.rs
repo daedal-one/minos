@@ -74,6 +74,7 @@ pub fn default_minosd_socket_path_from(
 pub struct MinosdClient {
     socket_path: PathBuf,
     role: PeerRole,
+    credential: Credential,
     next_id: AtomicU64,
 }
 
@@ -82,34 +83,106 @@ impl Clone for MinosdClient {
         Self {
             socket_path: self.socket_path.clone(),
             role: self.role.clone(),
+            credential: self.credential.clone(),
             next_id: AtomicU64::new(self.next_id.load(Ordering::Relaxed)),
         }
     }
 }
 
+/// How a client proves its role on each new connection.
+#[derive(Clone)]
+enum Credential {
+    /// Read the `0600` `minosd.ui-token` next to the socket at connect time.
+    UiSecretFile,
+    Token(String),
+    None,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UiSecretFile => "UiSecretFile",
+            Self::Token(_) => "Token(<redacted>)",
+            Self::None => "None",
+        })
+    }
+}
+
+/// Environment markers of an agent process. A client started by an agent must not pick up
+/// the UI secret by itself (a guard against accidents, not against a hostile agent).
+fn is_agent_environment() -> bool {
+    ["MINOS_AGENT_TOKEN", "MINOS_HARNESS", "MINOS_AGENT_PTY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+}
+
 impl MinosdClient {
-    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+    fn build(socket_path: impl Into<PathBuf>, role: PeerRole, credential: Credential) -> Self {
         Self {
             socket_path: socket_path.into(),
-            role: PeerRole::TrustedUi,
+            role,
+            credential,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// The user's own client (`minosctl`, the session supervisor): authenticates with the UI
+    /// secret. Inside an agent environment it stays unauthenticated instead.
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        let credential = if is_agent_environment() {
+            std::env::var("MINOS_AGENT_TOKEN")
+                .map(Credential::Token)
+                .unwrap_or(Credential::None)
+        } else {
+            Credential::UiSecretFile
+        };
+        Self::build(socket_path, PeerRole::TrustedUi, credential)
     }
 
     pub fn from_default_env() -> io::Result<Self> {
         Ok(Self::new(default_minosd_socket_path()?))
     }
 
-    /// Create an unprivileged agent-scoped client locked permanently to `PeerRole::AgentMcp`
-    /// on every connection via an initial `minosd.auth` handshake.
-    pub fn for_agent(socket_path: impl Into<PathBuf>, bubble_id: impl Into<String>) -> Self {
-        Self {
-            socket_path: socket_path.into(),
-            role: PeerRole::AgentMcp {
+    /// A client presenting no credential.
+    pub fn anonymous(socket_path: impl Into<PathBuf>) -> Self {
+        Self::build(socket_path, PeerRole::Anonymous, Credential::None)
+    }
+
+    /// A client presenting exactly `token`.
+    pub fn with_token(socket_path: impl Into<PathBuf>, token: impl Into<String>) -> Self {
+        Self::build(socket_path, PeerRole::TrustedUi, Credential::Token(token.into()))
+    }
+
+    /// Create an agent-scoped client bound to `bubble_id` by that bubble's agent token. It
+    /// never touches the UI secret.
+    pub fn for_agent(
+        socket_path: impl Into<PathBuf>,
+        bubble_id: impl Into<String>,
+        agent_token: impl Into<String>,
+    ) -> Self {
+        Self::build(
+            socket_path,
+            PeerRole::AgentMcp {
                 bubble_id: bubble_id.into(),
             },
-            next_id: AtomicU64::new(1),
-        }
+            Credential::Token(agent_token.into()),
+        )
+    }
+
+    fn auth_params(&self) -> Option<Value> {
+        let token = match &self.credential {
+            Credential::UiSecretFile => {
+                crate::auth::read_ui_secret(&crate::auth::ui_token_path(&self.socket_path)).ok()?
+            }
+            Credential::Token(token) => token.clone(),
+            Credential::None => return None,
+        };
+        Some(match &self.role {
+            PeerRole::AgentMcp { bubble_id } => {
+                json!({ "token": token, "role": "agent_mcp", "bubble_id": bubble_id })
+            }
+            _ => json!({ "token": token }),
+        })
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -131,17 +204,9 @@ impl MinosdClient {
         let (reader_half, mut writer_half) = stream.into_split();
         let mut reader = BufReader::new(reader_half);
 
-        // If operating as an unprivileged agent MCP subprocess, perform mandatory downgrade handshake first.
-        if let PeerRole::AgentMcp { ref bubble_id } = self.role {
+        if let Some(params) = self.auth_params() {
             let auth_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let auth_req = RpcRequest::new(
-                auth_id,
-                "minosd.auth",
-                json!({
-                    "role": "agent_mcp",
-                    "bubble_id": bubble_id,
-                }),
-            );
+            let auth_req = RpcRequest::new(auth_id, "minosd.auth", params);
             send_json_line(&self.socket_path, &mut writer_half, &auth_req).await?;
             let auth_resp = read_rpc_response(&self.socket_path, &mut reader).await?;
             if let Some(err) = auth_resp.error {
@@ -300,12 +365,8 @@ impl MinosdClient {
         let (reader_half, mut writer_half) = stream.into_split();
         let mut reader = BufReader::new(reader_half);
 
-        if let PeerRole::AgentMcp { ref bubble_id } = self.role {
-            let auth_req = RpcRequest::new(
-                1,
-                "minosd.auth",
-                json!({ "role": "agent_mcp", "bubble_id": bubble_id }),
-            );
+        if let Some(params) = self.auth_params() {
+            let auth_req = RpcRequest::new(1, "minosd.auth", params);
             send_json_line(&self.socket_path, &mut writer_half, &auth_req).await?;
             let auth_resp = read_rpc_response(&self.socket_path, &mut reader).await?;
             if let Some(err) = auth_resp.error {

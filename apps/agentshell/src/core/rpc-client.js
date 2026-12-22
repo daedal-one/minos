@@ -12,6 +12,7 @@ import {
   parseNaturalUiIntent,
   validateUiProfile,
 } from '../adaptation/profile-engine.js';
+import { establishUiSession, loadUiToken, uiAuthHeaders } from './ui-session.js';
 
 export const PROTOCOL_VERSION = 'minosd/v1';
 export const POP_UNDO_WINDOW_MS = 8000;
@@ -1852,6 +1853,12 @@ export class MinosdRpcClient {
       return this.snapshot;
     }
 
+    await establishUiSession({
+      locationObj: this.locationObj,
+      fetchImpl: this.fetchImpl,
+      httpBaseUrl: this.httpBaseUrl,
+    });
+
     try {
       await this._openWebSocket({ quietFallback: false });
     } catch {
@@ -1872,7 +1879,7 @@ export class MinosdRpcClient {
     try {
       const resp = await this.fetchImpl(`${this.httpBaseUrl}/api/state`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', ...uiAuthHeaders() },
       });
       if (!resp.ok) return false;
       const raw = await resp.json();
@@ -1917,6 +1924,10 @@ export class MinosdRpcClient {
         this.mode = 'ws';
         this._reconnectAttempt = 0;
         try {
+          const token = loadUiToken();
+          if (token) {
+            await this._sendWsRpc('minosd.auth', { token });
+          }
           await this._sendWsRpc('minosd.subscribe', { topics: ['*'] });
           await this.refreshState();
           if (!settled) {
@@ -1927,6 +1938,10 @@ export class MinosdRpcClient {
           if (!settled) {
             settled = true;
             reject(err);
+          }
+          if (err?.code === -32007) {
+            this.mode = 'offline';
+            sock.close();
           }
         }
       };
@@ -2052,7 +2067,11 @@ export class MinosdRpcClient {
     const id = this._nextRpcId++;
     const resp = await this.fetchImpl(`${this.httpBaseUrl}/api/rpc`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...uiAuthHeaders(),
+      },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id,

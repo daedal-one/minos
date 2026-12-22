@@ -38,6 +38,9 @@ pub struct McpConfigOptions {
     pub minosctl_bin: String,
     pub uxp_control_socket: Option<PathBuf>,
     pub extra_servers: BTreeMap<String, McpServerEntry>,
+    /// Per-bubble `minosd` agent token, exported to the MinOS MCP servers as
+    /// `MINOS_AGENT_TOKEN` (env in the `0600` file, never argv).
+    pub agent_token: Option<String>,
 }
 
 impl Default for McpConfigOptions {
@@ -47,6 +50,7 @@ impl Default for McpConfigOptions {
             minosctl_bin: "minosctl".to_string(),
             uxp_control_socket: None,
             extra_servers: BTreeMap::new(),
+            agent_token: None,
         }
     }
 }
@@ -116,6 +120,10 @@ pub fn synthesize_mcp_config_with_options(
     minos_env.insert("MINOS_BUBBLE_ID".to_string(), trimmed_bubble.to_string());
     if let Some(lid) = lease_id.filter(|s| !s.is_empty()) {
         minos_env.insert("MINOS_LEASE_ID".to_string(), lid.to_string());
+    }
+
+    if let Some(token) = opts.agent_token.as_ref() {
+        minos_env.insert("MINOS_AGENT_TOKEN".to_string(), token.clone());
     }
 
     mcp_servers.insert(

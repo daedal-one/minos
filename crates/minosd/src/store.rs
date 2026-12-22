@@ -3,6 +3,7 @@
 //! SEP-1865 MCP App resources, persistent PTYs, per-bubble workspaces & `TraceStore`s,
 //! and multi-harness turn execution via `minos-harness`.
 
+use crate::auth::Authority;
 use crate::cosmic_theme::{
     CosmicThemePatch, CosmicThemeState, cosmic_config_mtime_fingerprint, cosmic_swatches_json,
     read_cosmic_theme_from_dir, write_cosmic_theme_to_dir,
@@ -11,7 +12,7 @@ use crate::protocol::{
     ApprovalDecision, ApprovalGate, ApprovalId, ApprovalSeverity, ApprovalStatus, Bubble, BubbleId,
     BubbleMessage, BubbleResidency, BubbleStatus, CatalogLensKind, DaemonEvent,
     DaemonStateSnapshot, ERR_APPROVAL_TOKEN_INVALID, ERR_CROSS_BUBBLE_FORBIDDEN, ERR_NOT_FOUND,
-    ERR_POP_EXPIRED, ERR_PRIVILEGED_UI_ONLY, FocusGovernorState, INVALID_PARAMS, LensId,
+    ERR_POP_EXPIRED, ERR_UNAUTHENTICATED, ERR_PRIVILEGED_UI_ONLY, FocusGovernorState, INVALID_PARAMS, LensId,
     LensInstance, LensSpec, McpAppResource, MessageRole, NativeAppDescriptor, NativeAppSession,
     NativeStageSlot, POP_UNDO_WINDOW_MS, PROTOCOL_VERSION, PeerRole, PopSnapshotSummary, PtySize,
     RpcError, Room, RoomId, SedimentReason, TaskItem, TaskPriority, TaskStatus, UsbVolumeSummary,
@@ -25,11 +26,12 @@ use base64::Engine;
 use minos_harness::{
     AutoEffortRouter, FocusGovernor, HarnessKind, HarnessRegistry, HarnessRequest,
     HarnessTurnResult, HarnessUiDirective, ModelTier, TraceEvent, TraceEventKind, TraceEventPatch,
-    TraceStore, mint_bubble_lease, synthesize_mcp_config, unix_now_ms,
+    McpConfigOptions, TraceStore, mint_bubble_lease, synthesize_mcp_config_with_options,
+    unix_now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,22 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use uxp_mcp_bridge::control::InProcessControl;
 use uxp_mcp_bridge::policy::{ConsentTier, PolicyEngine, ToolDomain};
+
+/// Write a bubble's `0600` `mcp_config.json`, handing its MCP servers the agent token.
+fn write_agent_mcp_config(
+    authority: &Authority,
+    session_dir: &Path,
+    bubble_id: &str,
+    minosd_socket: &Path,
+    lease_id: Option<&str>,
+) -> std::io::Result<()> {
+    let options = McpConfigOptions {
+        agent_token: Some(authority.agent_token(bubble_id)),
+        ..McpConfigOptions::default()
+    };
+    synthesize_mcp_config_with_options(session_dir, bubble_id, minosd_socket, lease_id, &options)
+        .map(|_| ())
+}
 
 /// Persisted JSON schema stored at `<data_dir>/state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +100,7 @@ struct PopSnapshot {
 
 struct StoreMutable {
     state: PersistedState,
-    /// Private server-side map of `approval_id -> 128-bit hex confirm_token`.
+    /// Private server-side map of `approval_id -> 256-bit hex confirm_token`.
     /// NEVER serialized to disk, NEVER logged to `trace.jsonl`, and NEVER exposed to MCP tools.
     private_confirm_tokens: HashMap<ApprovalId, String>,
     pop_snapshots: Vec<PopSnapshot>,
@@ -100,6 +118,9 @@ pub struct MinosStateStore {
     policy_engine: Arc<PolicyEngine>,
     harness_registry: RwLock<HarnessRegistry>,
     events_tx: broadcast::Sender<DaemonEvent>,
+    authority: Arc<Authority>,
+    /// PTYs opened by an agent role; the only ones an agent may drive or read.
+    agent_ptys: Mutex<HashSet<String>>,
 }
 
 impl MinosStateStore {
@@ -183,6 +204,7 @@ impl MinosStateStore {
         let policy_engine = Arc::new(PolicyEngine::new());
         let control = InProcessControl::new(Arc::clone(&policy_engine));
 
+        let authority = Arc::new(Authority::new());
         let mut trace_stores = HashMap::new();
         for bubble in &mut persisted.bubbles {
             let bdir = bubble_base_dir(&data_dir, &bubble.room_id, &bubble.bubble_id);
@@ -212,7 +234,8 @@ impl MinosStateStore {
                 bubble.lease_ids.push(lease.lease_id);
             }
 
-            let _ = synthesize_mcp_config(
+            let _ = write_agent_mcp_config(
+                &authority,
                 &sdir,
                 &bubble.bubble_id,
                 &minosd_socket_hint,
@@ -260,6 +283,8 @@ impl MinosStateStore {
             policy_engine,
             harness_registry: RwLock::new(HarnessRegistry::new(prefer_external_harnesses)),
             events_tx: events_tx.clone(),
+            authority,
+            agent_ptys: Mutex::new(HashSet::new()),
         });
 
         // Persist initial seeded state if `state.json` did not exist yet
@@ -302,6 +327,32 @@ impl MinosStateStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.authority
+    }
+
+    pub fn has_bubble(&self, bubble_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("store mutex poisoned")
+            .state
+            .bubbles
+            .iter()
+            .any(|b| b.bubble_id == bubble_id)
+    }
+
+    /// Lens owner: `None` if no such lens, `Some(None)` for a room-level lens.
+    pub fn lens_owner(&self, lens_id: &str) -> Option<Option<BubbleId>> {
+        self.inner
+            .lock()
+            .expect("store mutex poisoned")
+            .state
+            .lenses
+            .iter()
+            .find(|l| l.lens_id == lens_id)
+            .map(|l| l.bubble_id.clone())
     }
 
     pub fn pty_manager(&self) -> &Arc<PtyManager> {
@@ -399,7 +450,7 @@ impl MinosStateStore {
             .map(|p| p.summary.clone())
             .collect();
 
-        DaemonStateSnapshot {
+        let mut snapshot = DaemonStateSnapshot {
             protocol_version: PROTOCOL_VERSION.to_string(),
             revision: guard.state.revision,
             timestamp_ms: now,
@@ -422,7 +473,9 @@ impl MinosStateStore {
             ui_profile: guard.state.ui_history.current.clone(),
             ui_revision: guard.state.ui_history.ui_revision,
             cosmic_theme: guard.state.cosmic_theme.clone(),
-        }
+        };
+        scope_snapshot(&mut snapshot, role);
+        snapshot
     }
 
     // ========================================================================
@@ -585,7 +638,8 @@ impl MinosStateStore {
             lease_ids.push(lease.lease_id);
         }
 
-        let _ = synthesize_mcp_config(
+        let _ = write_agent_mcp_config(
+            &self.authority,
             &sdir,
             &bubble_id,
             &self.minosd_socket_hint,
@@ -1157,6 +1211,7 @@ impl MinosStateStore {
             ));
         }
         let scoped_bubble = match role {
+            PeerRole::Anonymous => return Err(unauthenticated()),
             PeerRole::TrustedUi => bubble_id,
             PeerRole::AgentMcp { bubble_id: own } => {
                 if let Some(ref req_b) = bubble_id
@@ -1181,6 +1236,17 @@ impl MinosStateStore {
         } else {
             room_id.unwrap_or_else(|| guard.state.active_room_id.clone())
         };
+
+        if let PeerRole::AgentMcp { bubble_id: own } = role
+            && let Some(ref tid) = task_id
+            && let Some(existing) = guard.state.tasks.iter().find(|t| &t.task_id == tid)
+            && existing.bubble_id.as_ref() != Some(own)
+        {
+            return Err(RpcError::new(
+                ERR_CROSS_BUBBLE_FORBIDDEN,
+                format!("agent '{own}' cannot mutate task '{tid}'"),
+            ));
+        }
 
         let item = if let Some(ref tid) = task_id
             && let Some(existing) = guard.state.tasks.iter_mut().find(|t| &t.task_id == tid)
@@ -1230,6 +1296,9 @@ impl MinosStateStore {
         task_id: &str,
         explicit_status: Option<TaskStatus>,
     ) -> Result<TaskItem, RpcError> {
+        if matches!(role, PeerRole::Anonymous) {
+            return Err(unauthenticated());
+        }
         let mut guard = self.inner.lock().expect("store mutex poisoned");
         let Some(task) = guard.state.tasks.iter_mut().find(|t| t.task_id == task_id) else {
             return Err(RpcError::new(
@@ -1238,12 +1307,11 @@ impl MinosStateStore {
             ));
         };
         if let PeerRole::AgentMcp { bubble_id } = role
-            && let Some(ref owner) = task.bubble_id
-            && owner != bubble_id
+            && task.bubble_id.as_ref() != Some(bubble_id)
         {
             return Err(RpcError::new(
                 ERR_CROSS_BUBBLE_FORBIDDEN,
-                format!("agent '{bubble_id}' cannot toggle task owned by '{owner}'"),
+                format!("agent '{bubble_id}' cannot toggle a task it does not own"),
             ));
         }
 
@@ -1491,8 +1559,15 @@ impl MinosStateStore {
                 format!("lens '{lens_id}' not found"),
             ));
         };
-        if let Some(ref bid) = guard.state.lenses[idx].bubble_id {
-            self.check_bubble_scope(role, bid)?;
+        match guard.state.lenses[idx].bubble_id {
+            Some(ref bid) => self.check_bubble_scope(role, bid)?,
+            None if !role.is_trusted_ui() => {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "only the trusted UI may close a room-level lens",
+                ));
+            }
+            None => {}
         }
 
         let removed = guard.state.lenses.remove(idx);
@@ -1581,10 +1656,10 @@ impl MinosStateStore {
     }
 
     // ========================================================================
-    // OS-Trusted Approval Gates (128-bit Private Server-Side `confirm_token`)
+    // OS-Trusted Approval Gates (256-bit Private Server-Side `confirm_token`)
     // ========================================================================
 
-    /// Mint a new pending [`ApprovalGate`] whose 128-bit hex `confirm_token` is stored
+    /// Mint a new pending [`ApprovalGate`] whose 256-bit hex `confirm_token` is stored
     /// ONLY in `private_confirm_tokens` (never returned to MCP tools, never written to
     /// `trace.jsonl`; delivered solely to `PeerRole::TrustedUi` clients on `minosd.sock` / `/ws`).
     pub fn request_approval(
@@ -1622,7 +1697,7 @@ impl MinosStateStore {
         guard.state.bubbles[b_idx].last_active_at_ms = now;
 
         let approval_id = mint_prefixed_id("apr");
-        let confirm_token = mint_128bit_hex_token();
+        let confirm_token = mint_256bit_hex_token();
         guard
             .private_confirm_tokens
             .insert(approval_id.clone(), confirm_token.clone());
@@ -1941,6 +2016,7 @@ impl MinosStateStore {
         actor_filter: Option<String>,
     ) -> Result<(u64, u64, UiProfile), RpcError> {
         let effective_filter = match role {
+            PeerRole::Anonymous => return Err(unauthenticated()),
             PeerRole::TrustedUi => actor_filter,
             PeerRole::AgentMcp { bubble_id } => Some(format!("agent:{bubble_id}")),
         };
@@ -2024,6 +2100,16 @@ impl MinosStateStore {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<PtySession, RpcError> {
+        match role {
+            PeerRole::Anonymous => return Err(unauthenticated()),
+            PeerRole::AgentMcp { bubble_id: own } if bubble_id != Some(own.as_str()) => {
+                return Err(RpcError::new(
+                    ERR_CROSS_BUBBLE_FORBIDDEN,
+                    format!("agent '{own}' may only open PTYs inside its own bubble"),
+                ));
+            }
+            _ => {}
+        }
         if let Some(bid) = bubble_id {
             self.check_bubble_scope(role, bid)?;
         }
@@ -2066,6 +2152,7 @@ impl MinosStateStore {
         let session = self
             .pty_manager
             .spawn(PtySpawnSpec {
+                agent_owned: !role.is_trusted_ui(),
                 pty_id: pty_id.clone(),
                 room_id: resolved_room,
                 bubble_id: bubble_id.map(ToString::to_string),
@@ -2080,6 +2167,12 @@ impl MinosStateStore {
                 },
             })
             .map_err(io_to_rpc)?;
+        if !role.is_trusted_ui() {
+            self.agent_ptys
+                .lock()
+                .expect("agent pty lock")
+                .insert(pty_id.clone());
+        }
 
         let rev = {
             let mut guard = self.inner.lock().expect("store mutex poisoned");
@@ -2101,6 +2194,36 @@ impl MinosStateStore {
         Ok(session)
     }
 
+    /// Look up a PTY, enforcing that `role` may drive it. Agents are limited to PTYs they
+    /// opened themselves: a user's shell on the same bubble stays private.
+    fn pty_for(&self, role: &PeerRole, pty_id: &str) -> Result<PtySession, RpcError> {
+        if matches!(role, PeerRole::Anonymous) {
+            return Err(unauthenticated());
+        }
+        let session = self.pty_manager.get(pty_id);
+        if let PeerRole::AgentMcp { bubble_id } = role {
+            let owned = self
+                .agent_ptys
+                .lock()
+                .expect("agent pty lock")
+                .contains(pty_id);
+            if !owned || session.as_ref().and_then(|s| s.bubble_id()) != Some(bubble_id.as_str()) {
+                return Err(RpcError::new(
+                    ERR_CROSS_BUBBLE_FORBIDDEN,
+                    format!("agent '{bubble_id}' cannot access PTY '{pty_id}'"),
+                ));
+            }
+        }
+        session.ok_or_else(|| RpcError::new(ERR_NOT_FOUND, format!("pty '{pty_id}' not found")))
+    }
+
+    pub fn close_pty(&self, role: &PeerRole, pty_id: &str) -> Result<bool, RpcError> {
+        if !role.is_trusted_ui() {
+            self.pty_for(role, pty_id)?;
+        }
+        Ok(self.pty_manager.close(pty_id))
+    }
+
     pub fn write_pty_input(
         &self,
         role: &PeerRole,
@@ -2108,20 +2231,7 @@ impl MinosStateStore {
         data_b64: Option<&str>,
         data_utf8: Option<&str>,
     ) -> Result<usize, RpcError> {
-        let Some(session) = self.pty_manager.get(pty_id) else {
-            return Err(RpcError::new(
-                ERR_NOT_FOUND,
-                format!("pty '{pty_id}' not found"),
-            ));
-        };
-        if let PeerRole::AgentMcp { ref bubble_id } = *role
-            && session.bubble_id() != Some(bubble_id.as_str())
-        {
-            return Err(RpcError::new(
-                ERR_CROSS_BUBBLE_FORBIDDEN,
-                format!("agent '{bubble_id}' cannot write to PTY '{pty_id}'"),
-            ));
-        }
+        let session = self.pty_for(role, pty_id)?;
 
         let raw_bytes = if let Some(b64) = data_b64 {
             base64::engine::general_purpose::STANDARD
@@ -2141,18 +2251,14 @@ impl MinosStateStore {
 
     pub fn resize_pty(
         &self,
+        role: &PeerRole,
         pty_id: &str,
         cols: u16,
         rows: u16,
         pixel_width: u16,
         pixel_height: u16,
     ) -> Result<(), RpcError> {
-        let Some(session) = self.pty_manager.get(pty_id) else {
-            return Err(RpcError::new(
-                ERR_NOT_FOUND,
-                format!("pty '{pty_id}' not found"),
-            ));
-        };
+        let session = self.pty_for(role, pty_id)?;
         session
             .resize_with_pixels(PtySize {
                 cols,
@@ -2173,16 +2279,12 @@ impl MinosStateStore {
 
     pub fn pty_history(
         &self,
+        role: &PeerRole,
         pty_id: &str,
         since_seq_bytes: Option<u64>,
         max_bytes: Option<usize>,
     ) -> Result<PtyHistorySlice, RpcError> {
-        let Some(session) = self.pty_manager.get(pty_id) else {
-            return Err(RpcError::new(
-                ERR_NOT_FOUND,
-                format!("pty '{pty_id}' not found"),
-            ));
-        };
+        let session = self.pty_for(role, pty_id)?;
         Ok(session.history(since_seq_bytes, max_bytes))
     }
 
@@ -2322,6 +2424,14 @@ impl MinosStateStore {
             if let Some(lid) = b.lease_ids.first() {
                 hreq = hreq.with_lease_id(lid.clone());
             }
+            hreq.extra_env.insert(
+                "MINOS_AGENT_TOKEN".to_string(),
+                self.authority.agent_token(&b.bubble_id),
+            );
+            hreq.extra_env.insert(
+                "MINOSD_SOCKET".to_string(),
+                self.minosd_socket_hint.to_string_lossy().into_owned(),
+            );
 
             let ts = self.ensure_trace_store_locked(&mut guard, bubble_id)?;
             let rev = bump_and_persist(&self.data_dir, &mut guard.state);
@@ -2500,6 +2610,7 @@ impl MinosStateStore {
 
     fn check_bubble_scope(&self, role: &PeerRole, target_bubble_id: &str) -> Result<(), RpcError> {
         match role {
+            PeerRole::Anonymous => Err(unauthenticated()),
             PeerRole::TrustedUi => Ok(()),
             PeerRole::AgentMcp { bubble_id } => {
                 if bubble_id == target_bubble_id {
@@ -2699,6 +2810,7 @@ impl MinosStateStore {
         let (pid, spawn_mode) = if spawn_os_process && wayland_active {
             match std::process::Command::new(&desc.exec_program)
                 .args(&exec_args)
+                .env_remove("MINOS_AGENT_TOKEN")
                 .current_dir(&bubble.workspace_dir)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -3294,6 +3406,43 @@ fn write_atomic_0600(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(tmp, dst)
 }
 
+fn unauthenticated() -> RpcError {
+    RpcError::new(ERR_UNAUTHENTICATED, "authentication required")
+}
+
+/// Cut a snapshot down to what `role` may see.
+fn scope_snapshot(snap: &mut DaemonStateSnapshot, role: &PeerRole) {
+    let own = match role {
+        PeerRole::TrustedUi => return,
+        PeerRole::AgentMcp { bubble_id } => Some(bubble_id.as_str()),
+        PeerRole::Anonymous => None,
+    };
+    snap.bubbles.retain(|b| Some(b.bubble_id.as_str()) == own);
+    let room = snap.bubbles.first().map(|b| b.room_id.clone());
+    let leases: Vec<String> = snap
+        .bubbles
+        .iter()
+        .flat_map(|b| b.lease_ids.iter().cloned())
+        .collect();
+    snap.rooms.retain(|r| Some(&r.room_id) == room.as_ref());
+    snap.tasks
+        .retain(|t| own.is_some() && t.bubble_id.as_deref() == own);
+    snap.lenses
+        .retain(|l| own.is_some() && l.bubble_id.as_deref() == own);
+    snap.native_apps
+        .retain(|a| Some(a.bubble_id.as_str()) == own);
+    snap.approvals
+        .retain(|a| Some(a.bubble_id.as_str()) == own);
+    snap.ptys
+        .retain(|p| own.is_some() && p.bubble_id.as_deref() == own);
+    snap.pop_undo_buffer
+        .retain(|p| Some(p.bubble_id.as_str()) == own);
+    snap.active_leases.retain(|l| leases.contains(&l.lease_id));
+    if snap.focused_bubble_id.as_deref() != own {
+        snap.focused_bubble_id = None;
+    }
+}
+
 fn mint_prefixed_id(prefix: &str) -> String {
     let mut rnd = [0u8; 8];
     let _ = getrandom::fill(&mut rnd);
@@ -3304,11 +3453,11 @@ fn mint_prefixed_id(prefix: &str) -> String {
     format!("{prefix}_{hex}")
 }
 
-/// Mint a random 128-bit lowercase hex token (32 hex chars) via OS CSPRNG.
-pub fn mint_128bit_hex_token() -> String {
-    let mut rnd = [0u8; 16];
+/// Mint a random 256-bit lowercase hex token (64 hex chars) via OS CSPRNG.
+pub fn mint_256bit_hex_token() -> String {
+    let mut rnd = [0u8; 32];
     getrandom::fill(&mut rnd).expect("OS CSPRNG available");
-    let mut hex = String::with_capacity(32);
+    let mut hex = String::with_capacity(64);
     for b in rnd {
         hex.push_str(&format!("{b:02x}"));
     }
@@ -3877,13 +4026,13 @@ mod tests {
         let agent_snap = store.snapshot(&agent_role, None);
         assert!(agent_snap.approvals[0].confirm_token.is_none());
 
-        // TrustedUi snapshot DOES receive the 128-bit hex confirm_token!
+        // TrustedUi snapshot DOES receive the 256-bit hex confirm_token!
         let ui_snap = store.snapshot(&PeerRole::TrustedUi, None);
         let secret = ui_snap.approvals[0]
             .confirm_token
             .clone()
             .expect("TrustedUi receives confirm_token");
-        assert_eq!(secret.len(), 32);
+        assert_eq!(secret.len(), 64);
 
         // Agent cannot call resolve_approval even if it somehow guessed a token!
         let err_agent = store
