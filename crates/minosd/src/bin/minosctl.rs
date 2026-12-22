@@ -30,7 +30,7 @@ fn print_usage() {
            ui adapt <JSON_PATCH>          Apply a GuardrailValidator-checked UiProfile patch\n  \
            ui rollback                    Revert the most recent UI adaptation\n  \
            ui reset                       Restore factory Safe-Mode UiProfile defaults\n  \
-           approve <GATE_ID> <TOKEN>      Approve (or --deny) a pending OS-Trusted Approval Gate\n  \
+           approve <GATE_ID>              Approve (or --deny) a pending OS-Trusted Approval Gate\n  \
            mcp-shell --bubble <ID>        Run built-in minos-shell MCP server over stdio\n  \
            mcp-genui --bubble <ID>        Run built-in minos-genui SEP-1865 MCP server over stdio",
         ver = env!("CARGO_PKG_VERSION")
@@ -108,7 +108,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         };
 
-        let server = BuiltinMcpServer::new_remote(kind, bid, sock_path);
+        // Env only: argv is world-readable through /proc.
+        let Some(token) = std::env::var("MINOS_AGENT_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            eprintln!("error: {} requires MINOS_AGENT_TOKEN", positional[0]);
+            return ExitCode::from(2);
+        };
+        let server = BuiltinMcpServer::new_remote(kind, bid, sock_path, token);
         if let Err(e) = server.run_stdio().await {
             eprintln!("MCP server error: {e}");
             return ExitCode::FAILURE;
@@ -329,14 +337,21 @@ async fn run_command(
         }
 
         "approve" => {
-            if args.len() < 3 {
-                return Err("usage: minosctl approve <gate_id> <token> [--deny]".to_string());
+            if args.len() < 2 {
+                return Err("usage: minosctl approve <gate_id> [--deny]".to_string());
             }
             let gate_id = &args[1];
-            let token = &args[2];
-            let decision = if args[3..].iter().any(|a| a == "--deny") {
+            // The confirm token is read from the authenticated state, never taken from argv.
+            let state = client.get_state(None).await.map_err(|e| e.to_string())?;
+            let token = state
+                .approvals
+                .iter()
+                .find(|gate| &gate.approval_id == gate_id)
+                .and_then(|gate| gate.confirm_token.clone())
+                .ok_or_else(|| format!("no pending approval gate '{gate_id}'"))?;
+            let decision = if args[2..].iter().any(|a| a == "--deny") {
                 ApprovalDecision::Deny
-            } else if let Some(d) = extract_flag(&args[3..], "--decision") {
+            } else if let Some(d) = extract_flag(&args[2..], "--decision") {
                 match d.as_str() {
                     "deny" => ApprovalDecision::Deny,
                     "allow_for_lease" => ApprovalDecision::AllowForLease,
@@ -346,7 +361,7 @@ async fn run_command(
                 ApprovalDecision::AllowOnce
             };
             let res = client
-                .resolve_approval(gate_id, token, decision)
+                .resolve_approval(gate_id, &token, decision)
                 .await
                 .map_err(|e| e.to_string())?;
             print_value(&res, force_json);

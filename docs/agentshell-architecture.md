@@ -74,7 +74,26 @@ minos-agentshell-session list-volumes --pretty
 AgentShell separates the **Trusted Shell Host** from untrusted **Generative UI / MCP App** surfaces at the browser origin boundary:
 
 - **Trusted Host Zone (`http://127.0.0.1:4319` / `http://minos.localhost:4319`):** Owns the `/ws` JSON-RPC 2.0 `PeerRole::TrustedUi` channel, Omni-Input bar, OS-Trusted Approval Gate banners (`confirm_token` resolution), Panic Revoke button, and UI Reset controls. Cross-origin requests from `*.views.localhost` to trusted endpoints receive `403 Forbidden`.
-- **Guest MCP App Zone (`http://<view_uuid>.views.localhost:4319/frame`):** Every SEP-1865 `mcp_app` Lens runs inside a unique UUIDv4 subdomain origin (resolved natively to `127.0.0.1` by Chromium and `systemd-resolved` per RFC 6761) with a per-resource Content Security Policy (`default-src 'none'`, explicit allowlists only) and an injected `window.McpExtApps` `postMessage` guest SDK. Guest iframes have **zero** direct access to `minosd.sock`, `/ws`, or `PeerRole::TrustedUi` RPCs; all tool calls traverse `AppBridge` and `minosd` approval gates.
+- **Guest MCP App Zone (`http://<view_uuid>.views.localhost:4319/frame`):** Every SEP-1865 `mcp_app` Lens runs inside a unique UUIDv4 subdomain origin (resolved natively to `127.0.0.1` by Chromium and `systemd-resolved` per RFC 6761) with a per-resource Content Security Policy (`default-src 'none'`, explicit allowlists only) and an injected `window.McpExtApps` `postMessage` guest SDK. Guest iframes have **zero** direct access to `minosd.sock`, `/ws`, or `PeerRole::TrustedUi` RPCs; tool calls traverse `AppBridge`, which the shell executes with its own `TrustedUi` session: it refuses approval resolution and UI reset by name, but a guest can still make the shell create tasks, adapt the UI or send a prompt to its bubble.
+
+### `minosd` Authentication
+Every connection starts anonymous. The trusted role needs the UI secret (`minosd.ui-token`, `0600`, beside the socket) or a browser session token obtained with a single-use bootstrap code; each agent gets a token that works only for its own bubble and never upgrades. Protocol details are in `minosd-protocol.md` §2.
+
+### What the credentials do and do not protect
+**They do stop:**
+- another local user, over TCP or the socket;
+- web pages, including other loopback ports and guest `*.views.localhost` frames;
+- an agent, or any other local process, that only speaks the protocol: it cannot approve, read `confirm_token`, or get a shell without a token, and an agent token gives no way to the trusted role.
+
+**They do not stop hostile code running as your UID.** Agents are not sandboxed today: no bwrap, Landlock, seccomp or separate UID is applied to harnesses, MCP servers or PTYs. Such code can:
+- read `minosd.ui-token`, or the bootstrap page before the browser redeems it (and so become the trusted UI);
+- read the browser profile, where the session token may be written to disk, or attach to the browser process;
+- read other bubbles' `mcp_config.json` and use their agent tokens;
+- replace the binaries, unit files or web assets the user runs.
+
+`minosd` sets `PR_SET_DUMPABLE=0` on Linux, which keeps same-UID processes out of its memory, but that does nothing about the files above. `minosctl` and the launcher client refuse to read the UI secret when `MINOS_AGENT_TOKEN`, `MINOS_HARNESS` or `MINOS_AGENT_PTY` is set; this prevents accidents only, since an agent can unset them.
+
+**What a real boundary needs (not implemented).** Run every harness, its MCP servers and agent PTYs either (a) under a separate, per-user agent account (for example `DynamicUser` or a `minos-agent` UID in a transient systemd unit), or (b) in a mount, PID and network namespace sandbox (`bwrap`) that bind-mounts only the bubble workspace, its `session/mcp_config.json` and a socket on which `minosd` accepts agent tokens only. It must hide `$XDG_RUNTIME_DIR/minos-mcp` otherwise, the browser profile and the user's home, give no ptrace access to host processes, and not share the host loopback (or filter it). Agent PTYs must be spawned inside that sandbox rather than by `minosd`, or `pty.open` becomes an escape from it.
 
 ### Guarded UI Adaptation (`minosd.ui.*`)
 Users and agents can personalize styles, shader presets (`metaball-aurora`, `calm-paper`, `cyber-grid`, `minimal-matte`), layout topologies (`orbital-cluster`, `docked-columns`, `focus-zen`, `grid-bento`), and lens navigation via `minosd.ui.adapt`. Every patch is validated by `GuardrailValidator` in `minosd`:

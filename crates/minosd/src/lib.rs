@@ -1,6 +1,7 @@
 //! Shared MinOS session, Organic Focus bubble, SEP-1865 MCP Apps / Generative UI,
 //! persistent POSIX PTY, multi-harness, and guarded UI-adaptation daemon (`minosd`).
 
+pub mod auth;
 pub mod client;
 pub mod cosmic_theme;
 pub mod mcp_servers;
@@ -10,6 +11,7 @@ pub mod server;
 pub mod store;
 pub mod ui_guardrails;
 
+pub use auth::{Authority, TokenClaim, UI_TOKEN_FILE_NAME, read_ui_secret, ui_token_path};
 pub use client::{ClientError, MinosdClient, UnixEventSubscription, default_minosd_socket_path};
 pub use cosmic_theme::{
     COSMIC_ACCENT_SWATCHES, CosmicDensity, CosmicRoundness, CosmicThemePatch, CosmicThemeState,

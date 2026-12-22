@@ -32,6 +32,8 @@ pub const ERR_GUARDRAIL_CONTRAST: i64 = -32010;
 pub const ERR_PROTECTED_CHROME: i64 = -32011;
 pub const ERR_SANITIZATION_FAILED: i64 = -32012;
 pub const ERR_ROLLBACK_EMPTY: i64 = -32013;
+/// The connection has not authenticated, or presented an invalid credential.
+pub const ERR_UNAUTHENTICATED: i64 = -32007;
 
 pub type RoomId = String;
 pub type BubbleId = String;
@@ -43,6 +45,9 @@ pub type PtyId = String;
 /// Authenticated privilege level of a connected client stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerRole {
+    /// A connection that has presented no valid credential. Every connection starts here
+    /// and may do nothing beyond health checks and `minosd.auth`.
+    Anonymous,
     /// OS-trusted UI client (`minos-launcher`, `cosmic-applet-uxp`, interactive `minosctl`,
     /// or `AgentShell` host chrome on `127.0.0.1:4319`). Eligible to receive out-of-band
     /// `confirm_token`s and call `minosd.approval.resolve`.
@@ -59,6 +64,7 @@ impl PeerRole {
 
     pub fn actor_label(&self) -> String {
         match self {
+            Self::Anonymous => "anonymous".to_string(),
             Self::TrustedUi => "user".to_string(),
             Self::AgentMcp { bubble_id } => format!("agent:{bubble_id}"),
         }
@@ -177,6 +183,28 @@ impl DaemonEvent {
             revision,
             timestamp_ms,
             data,
+        }
+    }
+
+    /// Whether this event may be delivered to `role` at all.
+    pub fn visible_to(&self, role: &PeerRole) -> bool {
+        match role {
+            PeerRole::TrustedUi => true,
+            PeerRole::Anonymous => false,
+            PeerRole::AgentMcp { bubble_id } => {
+                // PTY traffic may belong to the user's own shell on the same bubble.
+                if self.topic == "pty" {
+                    return false;
+                }
+                if self.topic == "ui" {
+                    return true;
+                }
+                ["/bubble_id", "/bubble/bubble_id", "/task/bubble_id", "/lens/bubble_id"]
+                    .iter()
+                    .any(|p| {
+                        self.data.pointer(p).and_then(Value::as_str) == Some(bubble_id.as_str())
+                    })
+            }
         }
     }
 
