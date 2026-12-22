@@ -733,9 +733,9 @@ pub fn fetch_upstream_object_with_options(
                 "--connect-timeout",
                 "10",
                 "--max-time",
-                "20",
+                "120",
                 "--max-filesize",
-                "268435456",
+                "536870912",
                 "--retry",
                 "1",
                 &url,
@@ -762,15 +762,38 @@ pub fn fetch_upstream_object_with_options(
 }
 
 #[cfg(unix)]
+enum SockTarget<'a> {
+    Home(String),
+    Peer { peer: &'a str, full_path: String },
+}
+
+#[cfg(unix)]
+fn parse_uxp_sock_target<'a>(target: &'a str, clean_rel: &str) -> Result<SockTarget<'a>, BootError> {
+    if let Some(home_prefix) = target.strip_prefix("home/") {
+        Ok(SockTarget::Home(format!(
+            "{}/{clean_rel}",
+            home_prefix.trim_matches('/')
+        )))
+    } else if let Some(peer_rest) = target.strip_prefix("peer/") {
+        let (peer, prefix) = peer_rest
+            .split_once('/')
+            .unwrap_or((peer_rest, "fs/os"));
+        Ok(SockTarget::Peer {
+            peer,
+            full_path: format!("{}/{clean_rel}", prefix.trim_matches('/')),
+        })
+    } else {
+        Err(BootError::Cmdline(format!(
+            "unsupported uxp-sock target {target:?}"
+        )))
+    }
+}
+
+#[cfg(unix)]
 fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, BootError> {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
-
-    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
     let (sock_str, target) = spec
         .split_once("::")
@@ -784,62 +807,139 @@ fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, Bo
         )));
     }
 
-    let req = if let Some(home_prefix) = target.strip_prefix("home/") {
-        let full_path = format!("{}/{clean_rel}", home_prefix.trim_matches('/'));
-        serde_json::json!({
-            "cmd": "home_read",
-            "path": full_path,
-        })
-    } else if let Some(peer_rest) = target.strip_prefix("peer/") {
-        let (peer, prefix) = peer_rest
-            .split_once('/')
-            .unwrap_or((peer_rest, "fs/os"));
-        let full_path = format!("{}/{clean_rel}", prefix.trim_matches('/'));
-        serde_json::json!({
-            "cmd": "read",
-            "peer": peer,
-            "path": full_path,
-        })
-    } else {
-        return Err(BootError::Cmdline(format!(
-            "unsupported uxp-sock target {target:?}"
-        )));
-    };
-
+    let parsed_target = parse_uxp_sock_target(target, clean_rel)?;
     let mut stream = UnixStream::connect(sock_path).map_err(|e| BootError::io(sock_path, e))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut line =
-        serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    fetch_via_uxp_agent_stream(&mut stream, sock_path, &parsed_target, clean_rel)
+}
+
+#[cfg(unix)]
+fn fetch_via_uxp_agent_stream(
+    stream: &mut std::os::unix::net::UnixStream,
+    sock_path: &Path,
+    parsed_target: &SockTarget<'_>,
+    clean_rel: &str,
+) -> Result<Vec<u8>, BootError> {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
+    const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
+
+    let read_stream = stream
+        .try_clone()
         .map_err(|e| BootError::io(sock_path, e))?;
+    let mut reader = BufReader::new(read_stream);
+
+    let mut out = Vec::new();
+    let mut offset: u64 = 0;
+    let mut expected_total: Option<u64> = None;
     let mut reply = String::new();
-    BufReader::new((&stream).take(MAX_AGENT_LINE_BYTES))
-        .read_line(&mut reply)
-        .map_err(|e| BootError::io(sock_path, e))?;
-    if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
-        return Err(BootError::Command(
-            "uxp-agent response exceeded 16 MiB line limit".into(),
-        ));
-    }
-    let parsed: serde_json::Value = serde_json::from_str(reply.trim())
-        .map_err(|e| BootError::Command(format!("invalid uxp-agent JSON reply: {e}")))?;
-    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let err = parsed
-            .get("error")
+
+    loop {
+        let req = match parsed_target {
+            SockTarget::Home(full_path) => serde_json::json!({
+                "cmd": "home_read",
+                "path": full_path,
+                "offset": offset,
+                "length": CHUNK_BYTES,
+            }),
+            SockTarget::Peer { peer, full_path } => serde_json::json!({
+                "cmd": "read",
+                "peer": peer,
+                "path": full_path,
+                "offset": offset,
+                "length": CHUNK_BYTES,
+            }),
+        };
+
+        let mut line =
+            serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
+        line.push('\n');
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|e| BootError::io(sock_path, e))?;
+        stream.flush().map_err(|e| BootError::io(sock_path, e))?;
+
+        reply.clear();
+        let n = (&mut reader)
+            .take(MAX_AGENT_LINE_BYTES)
+            .read_line(&mut reply)
+            .map_err(|e| BootError::io(sock_path, e))?;
+        if n == 0 {
+            return Err(BootError::Command(format!(
+                "UXP fetch {clean_rel}: uxp-agent closed socket unexpectedly at offset {offset}"
+            )));
+        }
+        if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
+            return Err(BootError::Command(
+                "uxp-agent response exceeded 16 MiB line limit".into(),
+            ));
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(reply.trim())
+            .map_err(|e| BootError::Command(format!("invalid uxp-agent JSON reply: {e}")))?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("uxp-agent read error");
+            return Err(BootError::Command(format!("UXP fetch {clean_rel}: {err}")));
+        }
+        let result = parsed
+            .get("result")
+            .ok_or_else(|| BootError::Command("missing result in uxp-agent reply".into()))?;
+        let b64 = result
+            .get("data_b64")
+            .or_else(|| Some(result))
             .and_then(|v| v.as_str())
-            .unwrap_or("uxp-agent read error");
-        return Err(BootError::Command(format!("UXP fetch {clean_rel}: {err}")));
+            .ok_or_else(|| BootError::Command("missing data_b64 in uxp-agent reply".into()))?;
+        let chunk = B64.decode(b64.trim()).map_err(|e| {
+            BootError::Command(format!("invalid base64 payload from uxp-agent: {e}"))
+        })?;
+
+        let reported_total = result.get("total_size").and_then(|v| v.as_u64());
+        let Some(total) = reported_total.or(expected_total) else {
+            // Legacy peer/agent without range-read `total_size` metadata returns full payload in 1 shot.
+            return Ok(chunk);
+        };
+        if total > MAX_OBJECT_BYTES {
+            return Err(BootError::Command(format!(
+                "UXP fetch {clean_rel}: object size {total} exceeds 512 MiB safety cap"
+            )));
+        }
+        if expected_total.is_none() {
+            expected_total = Some(total);
+            out.reserve(usize::try_from(total).unwrap_or(0));
+        }
+
+        if chunk.is_empty() {
+            break;
+        }
+        offset = offset.saturating_add(chunk.len() as u64);
+        if offset > MAX_OBJECT_BYTES {
+            return Err(BootError::Command(format!(
+                "UXP fetch {clean_rel}: streamed bytes exceeded 512 MiB safety cap"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+        if offset >= total {
+            break;
+        }
     }
-    let b64 = parsed
-        .get("result")
-        .and_then(|r| r.get("data_b64").or_else(|| Some(r)))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| BootError::Command("missing data_b64 in uxp-agent reply".into()))?;
-    B64.decode(b64.trim())
-        .map_err(|e| BootError::Command(format!("invalid base64 payload from uxp-agent: {e}")))
+
+    if let Some(total) = expected_total {
+        if out.len() as u64 != total {
+            return Err(BootError::Command(format!(
+                "UXP fetch {clean_rel}: truncated stream ({} of {total} bytes)",
+                out.len()
+            )));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(not(unix))]
@@ -1950,5 +2050,77 @@ mod tests {
             open_verified_backing_file(&first, true),
             Err(BootError::IntegrityMismatch { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_via_uxp_agent_socket_reassembles_multi_chunk_large_blob() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut client_stream, mut server_stream) = UnixStream::pair().unwrap();
+
+        let total_len: usize = 18 * 1024 * 1024 + 4321;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(29) ^ (i >> 10)) & 0xFF) as u8)
+                .collect(),
+        );
+        let server_payload = Arc::clone(&payload);
+
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server_stream.try_clone().unwrap());
+            let mut requests = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 {
+                    break;
+                }
+                requests += 1;
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req["cmd"], "read");
+                assert_eq!(req["peer"], "mac");
+                assert_eq!(req["path"], "fs/os/images/root.erofs");
+                let offset = req["offset"].as_u64().unwrap() as usize;
+                let length = req["length"].as_u64().unwrap() as usize;
+                let start = offset.min(server_payload.len());
+                let end = start.saturating_add(length).min(server_payload.len());
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "result": {
+                        "data_b64": B64.encode(&server_payload[start..end]),
+                        "total_size": server_payload.len() as u64,
+                    }
+                });
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                assert!(
+                    out.len() < 16 * 1024 * 1024,
+                    "each chunk JSON line must stay well under 16 MiB"
+                );
+                server_stream.write_all(out.as_bytes()).unwrap();
+                server_stream.flush().unwrap();
+            }
+            requests
+        });
+
+        let target = parse_uxp_sock_target("peer/mac/fs/os", "images/root.erofs").unwrap();
+        let fetched = fetch_via_uxp_agent_stream(
+            &mut client_stream,
+            Path::new("/tmp/mock-agent.sock"),
+            &target,
+            "images/root.erofs",
+        )
+        .unwrap();
+        drop(client_stream);
+        let req_count = handle.join().unwrap();
+
+        assert_eq!(req_count, 5);
+        assert_eq!(fetched.len(), payload.len());
+        assert_eq!(fetched, *payload);
     }
 }
