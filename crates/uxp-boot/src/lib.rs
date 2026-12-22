@@ -11,6 +11,7 @@ pub mod release;
 pub mod repo;
 pub mod secure_boot;
 pub mod stage;
+pub mod tpm_seal;
 
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};

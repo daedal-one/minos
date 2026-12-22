@@ -9,7 +9,7 @@ This document specifies the low-level OS architecture for **MinOS** — a NixOS-
 1. **Impermanent, Stateless Root:** `/` is an ephemeral `tmpfs` rebuilt on every boot from `/nix/store` and a minimal persistent state directory (`/persist`).
 2. **Lazy, Verified `/nix/store`:** Store closures are transported over authenticated QUIC (`distd` / UXP-STORE) into a shared persistent CAS (`distd_store`, ADR-0009 CDC chunk trees) and mounted read-only via `OverlayFS` over an `EROFS` metadata image and a passthrough-capable FUSE CAS daemon (`@uxp-casd`).
 3. **Minimal Two-Partition Layout:** One `FAT32` EFI System Partition (ESP) for signed boot artifacts and one big `LUKS2`-encrypted `XFS` partition for all persistent machine state, CAS blobs, and user profiles.
-4. **Two-Tier Encryption:** Machine state and OS cache auto-unlock unattended at boot via **TPM2** (bound to Secure Boot + UKI PCRs) so the system boots cleanly into `cosmic-greeter`, while user data and personal UXP keys remain sealed inside per-user **`systemd-homed` LUKS2** volumes until login (and lock on suspend).
+4. **Two-Tier Encryption:** Machine state and OS cache auto-unlock unattended at boot via **TPM2** (bound to PCR 7, the Secure Boot policy; only when Secure Boot is enforcing) so the system boots cleanly into `cosmic-greeter`, while user data and personal UXP keys remain sealed inside per-user **`systemd-homed` LUKS2** volumes until login (and lock on suspend).
 5. **Full Boot Redundancy:** Every OS and kernel update is atomic and reboot-only, pairing **`systemd-boot` boot counting** with **pinned `distd_store` generations** and **XFS reflink `/persist` checkpoints** so a failed update, bad kernel, offline reboot, or power loss always falls back to the last blessed generation.
 6. **Zero-Patch Upstream Policy:** Upstream COSMIC, ArtCraft apps, and the Linux kernel remain unpatched; integration lives in NixOS modules, `systemd-initrd`, `distd_store`, and out-of-tree Rust daemons.
 
@@ -95,11 +95,11 @@ User / App Process
       │ selects highest-priority UKI with tries > 0 (e.g. minos-gen43+3.efi → +2-1)
       ▼
 [3] Signed UKI (kernel + systemd-initrd + signed .cmdline pinning exact gen ID & root CID)
-      │ systemd-stub measures UKI sections into TPM2 PCR 11
+      │
       ▼
 [4] systemd-initrd
-      │ a. Auto-unlocks p2 (LUKS2 → XFS) via TPM2 (bound to PCR 7 + signed PCR 11 policy;
-      │    falls back to recovery passphrase if PCRs changed; Rescue UKI excluded from TPM2)
+      │ a. Auto-unlocks p2 (LUKS2 → XFS) via TPM2 (bound to PCR 7 only; falls back to the
+      │    recovery key / passphrase if not sealed or PCR 7 changed; Rescue UKI excluded from TPM2)
       │ b. Mounts /mnt/state (XFS), replays journal
       │ c. Runs `uxp-boot`:
       │      - Loads device key & rollback watermark from /mnt/state
@@ -149,7 +149,7 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
 
 ### Ultimate Recovery Escape Hatch
 - **LUKS2 Recovery Passphrase:** Enrolled alongside the TPM2 keyslot so firmware/BIOS updates that alter PCRs never brick the machine.
-- **Self-Contained Rescue UKI (`minos-rescue.efi`):** Signed with the custom Secure Boot key, contains `xfs_repair`, `cryptsetup`, and `uxp-boot`, and is **explicitly excluded from the TPM2 PCR 11 auto-unlock policy** so it requires the recovery passphrase to inspect or repair `/mnt/state`.
+- **Self-Contained Rescue UKI (`minos-rescue.efi`):** Signed with the custom Secure Boot key, contains `xfs_repair`, `cryptsetup`, and `uxp-boot`, and is **excluded from TPM2 auto-unlock** (`tpm2-device=none`, and rescue boot extends PCR 7 before anything runs) so it requires the recovery passphrase to inspect or repair `/mnt/state`.
 
 ---
 
@@ -157,13 +157,20 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
 
 | Attack Scenario | Primary Defense | Hardening Requirement |
 | :--- | :--- | :--- |
-| **Stolen powered-off device** *(NVMe pulled or Live USB booted)* | Outer XFS locked by LUKS2 + TPM2 (PCR 7 + signed PCR 11). User data double-locked by `systemd-homed` LUKS2 (password/FIDO2). | Remove third-party (Microsoft) Secure Boot keys where hardware allows; bind TPM2 with `systemd-pcrlock` / signed PCR 11. |
-| **Evil Maid on unencrypted FAT32 ESP** *(kernel/initrd/cmdline tampering)* | Custom Secure Boot keys + signed UKIs (`systemd-stub` ignores external `cmdline` overrides under Secure Boot). | Keep Secure Boot signing private key **off the laptop**; exclude `minos-rescue.efi` from TPM2 auto-unlock; set `editor no` in `loader.conf`. |
-| **Evil Maid UKI downgrade** *(replaying an older still-signed UKI)* | `distd` durable rollback watermark blocks older remote releases. | Revoke old PCR 11 phase signatures (or update `dbx`) when retiring vulnerable kernels. |
+| **Stolen powered-off device** *(NVMe pulled or Live USB booted)* | Outer XFS locked by LUKS2; TPM2 releases the key only for the same PCR 7 (Secure Boot enforcing with the device keys, see 6.1). User data double-locked by `systemd-homed` LUKS2 (password/FIDO2). | Keep Secure Boot enforcing with only the device keys; set a firmware password. Signed PCR 11 / `systemd-pcrlock` binding is **not implemented**. |
+| **Evil Maid on unencrypted FAT32 ESP** *(kernel/initrd/cmdline tampering)* | Custom Secure Boot keys + signed UKIs (`systemd-stub` ignores external `cmdline` overrides under Secure Boot). | Keep Secure Boot signing private key **off the laptop**; exclude `minos-rescue.efi` from TPM2 auto-unlock; set `editor no` in `loader.conf`. Note that the device `db.key` is kept on the encrypted state volume so updates can be signed locally. |
+| **Evil Maid UKI downgrade** *(replaying an older still-signed UKI)* | `distd` durable rollback watermark blocks older remote releases. | Update `dbx` when retiring vulnerable kernels: PCR 7 does not tell one image signed by the device `db` key from another. |
 | **Physical access to sleeping laptop** *(cold boot / DMA / wake)* | `systemd-homed` (`luks`) runs `luksSuspend` on sleep, wiping user home & UXP keys from RAM. | Enable strict IOMMU (`iommu.strict=1`) against Thunderbolt/PCIe DMA; use TPM2 salted session encryption (`systemd-cryptenroll`) against SPI/LPC bus sniffing. |
 | **Compromised `builder` or network MITM** | Explicit QUIC TLS / UXP ML-DSA-65 pinning (no TOFU). OS admission requires an offline ML-DSA-65 publisher signature + monotonic watermark (separate from UXP fetch tokens). | Keep OS publisher ML-DSA-65 private key separate from `builder`'s runtime host key. |
 | **XFS disk corruption / local blob tampering** | `@uxp-casd` verifies every chunk's BLAKE3 hash against its verified Merkle tree node (`EIO` on mismatch); warm files served via sealed `memfd`s. | Fails closed (`EIO`), never executes tampered bytes. |
-| **Compromised AI agent or userspace app** | Ephemeral `tmpfs` `/` + read-only `/nix/store`; agents have zero ambient access to `$HOME` and run behind holder-bound, caveated UXP leases in `uxp-mcp-bridge` with 1-click panic revoke in `cosmic-applet-uxp`. | Unprivileged persistence is confined to the active user's `.home` volume while logged in. |
+| **Compromised AI agent or userspace app** | Ephemeral `tmpfs` `/` + read-only `/nix/store`; agents have zero ambient access to `$HOME` and run behind holder-bound, caveated UXP leases in `uxp-mcp-bridge` with 1-click panic revoke in `cosmic-applet-uxp`. | Unprivileged persistence is confined to the active user's `.home` volume while logged in. `sudo` asks for the password; the only passwordless actions are starting `minos-updater.service` and `minos-vault-escrow.service`. |
+
+### 6.1 When the state volume is TPM-sealed
+
+- Sealing (PCR 7 only) happens at first boot, or with `sudo minos-reseal-tpm2`, only if `SecureBoot=1`, `SetupMode=0`, `PK` is this machine's `PK` and `db` contains this machine's `db` certificate. Missing variables count as not enforcing.
+- Otherwise nothing is sealed: the recovery key or passphrase is typed at every boot, **which needs a physical keyboard** (the initrd has no on-screen keyboard). The installer says so before wiping the disk.
+- Opt-in: `minos.bareMetal.tpmWithoutSecureBoot = true` (or installer `--tpm-without-secure-boot`) seals anyway. PCR 7 is then the same for any OS booted on that machine with Secure Boot off, so it can unseal the disk. It protects only a drive moved to another machine.
+- The installer's one-boot plaintext key on the ESP (`EFI/Linux/.firstboot-tpm2.key`) lets the first boot through. Its keyslot is wiped and the file removed at first boot whether or not sealing happens, but only after the recovery key is verified to open a keyslot; otherwise it is kept and retried each boot. Until then, anyone with physical access to the ESP can unlock the disk.
 
 ---
 
@@ -215,9 +222,9 @@ Updates are distributed directly over your personal UXP fabric (`~/UXP-Shared/os
    ```
 2. **Plug into physical hardware & confirm once (`minos-tik`):**
    - Booting the USB stick auto-launches `minos-tik` on `tty1` (zero CLI flags, zero partitioning/user/URL forms).
-   - Auto-detects the internal non-USB disk, asks for a single confirmation to deploy, uses **TPM 2.0 Auto-Seal + 256-bit Recovery Key** when TPM 2.0 is present (or **Passphrase Fallback** when absent), generates on-device Secure Boot keys, locally PE-signs Generation 1, auto-enrolls Secure Boot if BIOS is in Setup Mode, and prompts to remove the USB stick and reboot.
+   - Auto-detects the internal non-USB disk, asks for a single confirmation to deploy, uses **TPM 2.0 (only with Secure Boot, see 6.1) + 256-bit Recovery Key** when TPM 2.0 is present (or **Passphrase Fallback** when absent), generates on-device Secure Boot keys, locally PE-signs Generation 1, auto-enrolls Secure Boot if BIOS is in Setup Mode, and prompts to remove the USB stick and reboot.
 3. **First-Boot Graphical Onboarding & Vault Escrow:**
-   - Boot #1 seals TPM 2.0 PCR 7 to the live post-reboot UEFI Secure Boot state, shreds the one-boot transition keyslot before `greetd` starts, and opens COSMIC first-boot onboarding (`minos-launcher --first-boot`) to create the user's LUKS2-encrypted `systemd-homed` `.home` account.
+   - Boot #1 seals TPM 2.0 PCR 7 if Secure Boot is enforcing (6.1), wipes the one-boot transition keyslot before `greetd` starts either way, and opens COSMIC first-boot onboarding (`minos-launcher --first-boot`) to create the user's LUKS2-encrypted `systemd-homed` `.home` account.
    - Upon signing in, 1-click **Pairing Mode** joins the user's personal UXP fabric and immediately escrows `hardware-vault.json` into `.vault/hardware/<device_id>.json`.
 4. **Publish future OS updates (`N+1`) over your personal UXP fabric:**
    ```bash

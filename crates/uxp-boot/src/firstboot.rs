@@ -498,7 +498,7 @@ fn build_homed_identity_json(
         "storage": "luks",
         "fileSystemType": "ext4",
         "imagePath": image_path.to_string_lossy(),
-        "memberOf": ["wheel", "users", "video", "audio", "networkmanager", "input"],
+        "memberOf": ["wheel", "users", "video", "audio", "networkmanager"],
         "privileged": {
             "hashedPassword": [hashed_password]
         },
