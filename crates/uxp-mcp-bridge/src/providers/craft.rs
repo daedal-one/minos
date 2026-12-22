@@ -119,6 +119,22 @@ fn live_control_call(app: &str, method: &str, params: Value) -> Result<Value, Pr
     }
 }
 
+/// The mounted files behind the call's `rids`, which the policy engine checked against the lease.
+fn rid_paths(args: &Value) -> Vec<PathBuf> {
+    let root = PathBuf::from(std::env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
+    let Ok(real_root) = std::fs::canonicalize(&root) else {
+        return Vec::new();
+    };
+    args.get("rids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|rid| rid.as_str()?.strip_prefix("ux://me/"))
+        .map(|rest| root.join(rest))
+        .filter(|path| std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&real_root)))
+        .collect()
+}
+
 impl ToolProvider for CraftProvider {
     fn tools(&self) -> Vec<ToolSpec> {
         let mut out = Vec::new();
@@ -225,6 +241,11 @@ impl ToolProvider for CraftProvider {
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or("ui.menu.invoke");
+                if !matches!(method, "ui.menu.invoke" | "engine.execute") {
+                    return Err(ProviderError::InvalidArgs(format!(
+                        "unknown method '{method}'"
+                    )));
+                }
                 let params = if method == "engine.execute" {
                     json!({
                         "command": id,
@@ -253,9 +274,11 @@ impl ToolProvider for CraftProvider {
                     .unwrap_or_default();
 
                 let bin = format!("{app}-cli");
-                let output = Command::new(&bin)
-                    .arg(cmd)
-                    .args(&cli_args)
+                let mut all_args = vec![cmd.to_string()];
+                all_args.extend(cli_args);
+                let argv = crate::confine::argv(&bin, &all_args, None, rid_paths(args))?;
+                let output = Command::new(&argv[0])
+                    .args(&argv[1..])
                     .output()
                     .map_err(|e| ProviderError::Unavailable(format!("failed to spawn '{bin}': {e}")))?;
 

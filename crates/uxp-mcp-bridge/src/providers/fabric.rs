@@ -292,9 +292,18 @@ impl ToolProvider for FabricProvider {
                 }
 
                 // 3. Local execution when target == "local"
-                let mut command = Command::new("/bin/sh");
-                command.arg("-c").arg(cmd);
-                if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+                let cwd = cwd.filter(|d| !d.trim().is_empty()).map(PathBuf::from);
+                let in_place = minos_sandbox::inside() || minos_sandbox::unsandboxed();
+                let argv = crate::confine::argv(
+                    "/bin/sh",
+                    &["-c".to_string(), cmd.to_string()],
+                    cwd.clone(),
+                    Vec::new(),
+                )?;
+                let mut command = Command::new(&argv[0]);
+                command.args(&argv[1..]);
+                // A new sandbox enters `cwd` itself.
+                if in_place && let Some(dir) = cwd {
                     command.current_dir(dir);
                 }
                 let out = command.output()?;
