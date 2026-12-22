@@ -129,8 +129,24 @@ fn push_uxp_notification(title: &str, body: &str) {
 #[cfg(not(unix))]
 fn push_uxp_notification(_title: &str, _body: &str) {}
 
+fn try_route_to_phone_peer(
+    authorized_peer: &str,
+    rel_path: &str,
+    data: &[u8],
+) -> Result<Option<String>, ProviderError> {
+    match write_to_peer(authorized_peer, rel_path, data) {
+        Some(Ok(())) => Ok(Some(authorized_peer.to_string())),
+        Some(Err(error)) => match crate::consent::explain_error(&error, authorized_peer) {
+            Some(message) => Err(ProviderError::Unavailable(message)),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// `None` when the agent gave no answer, `Some(Err)` when it refused.
 #[cfg(unix)]
-fn try_route_to_phone_peer(authorized_peer: &str, rel_path: &str, data: &[u8]) -> Option<String> {
+fn write_to_peer(authorized_peer: &str, rel_path: &str, data: &[u8]) -> Option<Result<(), String>> {
     use std::os::unix::net::UnixStream;
     if authorized_peer == "local" || validate_peer_name(authorized_peer).is_err() {
         return None;
@@ -154,13 +170,13 @@ fn try_route_to_phone_peer(authorized_peer: &str, rel_path: &str, data: &[u8]) -
     read_bounded_line(&mut reader, &mut reply, MAX_LINE_BYTES).ok()?;
     let v: Value = serde_json::from_str(reply.trim()).ok()?;
     if v.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Some(authorized_peer.to_string());
+        return Some(Ok(()));
     }
-    None
+    Some(Err(v.get("error").and_then(Value::as_str).unwrap_or_default().to_string()))
 }
 
 #[cfg(not(unix))]
-fn try_route_to_phone_peer(_authorized_peer: &str, _rel_path: &str, _data: &[u8]) -> Option<String> {
+fn write_to_peer(_authorized_peer: &str, _rel_path: &str, _data: &[u8]) -> Option<Result<(), String>> {
     None
 }
 
@@ -331,7 +347,7 @@ impl ToolProvider for PimCommsProvider {
                     peer,
                     "ipc/telephony/dial",
                     format!("{target}\n").as_bytes(),
-                );
+                )?;
 
                 let ctl = self
                     .uxp_root
@@ -381,7 +397,7 @@ impl ToolProvider for PimCommsProvider {
                     .map_err(|e| ProviderError::InvalidArgs(e.to_string()))?;
 
                 let routed_peer =
-                    try_route_to_phone_peer(peer, "ipc/messages/outbox", &bytes);
+                    try_route_to_phone_peer(peer, "ipc/messages/outbox", &bytes)?;
 
                 let ctl = self
                     .uxp_root
