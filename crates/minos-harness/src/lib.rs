@@ -12,6 +12,7 @@
 //!   `gemini`, `dsh`, `opencode`, and the deterministic offline [`MockAdapter`].
 
 pub mod adapters;
+mod credentials;
 pub mod governor;
 pub mod mcp_config;
 pub mod trace;
