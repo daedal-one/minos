@@ -90,7 +90,10 @@ let
           # Test instrumentation gives root an empty password for its console.
           users.users.root.hashedPasswordFile = lib.mkForce null;
 
-          environment.systemPackages = [ pkgs.jq ];
+          environment.systemPackages = [
+            pkgs.jq
+            pkgs.socat
+          ];
           environment.etc."minos-test-generation".text = "${toString generation}\n";
 
           # Stand-ins for the greeter and for the first-boot GUI's compositor (no COSMIC here).
@@ -305,6 +308,19 @@ pkgs.testers.nixosTest {
         target.succeed(f"grep -qw minos.gen={generation} /proc/cmdline")
         target.succeed(f"grep -qx {generation} /etc/minos-test-generation")
         target.succeed("mkdir -p /run/repo && mount -o ro /dev/disk/by-id/virtio-repo /run/repo")
+        assert_sandboxes_set_up()
+
+
+    def assert_sandboxes_set_up():
+        # A unit whose sandbox cannot be set up, or that was dropped to break an ordering cycle.
+        target.fail("journalctl -b | grep -E 'ordering cycle|status=(218/CAPABILITIES|226/NAMESPACE|228/SECCOMP)'")
+
+
+    def pull(repo):
+        # Through the service, so that the pull and its checkpoint happen inside its sandbox.
+        target.succeed(f"mkdir -p /etc/minos && echo /run/repo/{repo} > /etc/minos/update-sources.conf")
+        target.succeed("systemctl start minos-updater.service")
+        target.succeed("rm /etc/minos/update-sources.conf")
 
 
     def reconnect():
@@ -360,9 +376,17 @@ pkgs.testers.nixosTest {
         target.succeed("grep -qx 0 /proc/sys/kernel/panic")
         target.succeed("systemctl start minos-boot-check.service", timeout=300)
         target.succeed("pgrep -u minos-setup -f wayland-0")
+    with subtest("the sandboxed setup daemon creates an encrypted home account"):
+        request = '{"username":"alice","password":"test-passw0rd","adopt_uxp_pairing":false}'
+        reply = target.succeed(
+            f"echo '{request}' | runuser -u minos-setup -- socat -t300 - UNIX-CONNECT:/run/minos-setup/setup.sock",
+            timeout=600,
+        )
+        assert json.loads(reply) == {"ok": True}, reply + target.succeed("journalctl -b -u minos-setupd")
         # From here on this device has been set up: the normal greeter.
-        target.succeed("mkdir -p /mnt/state/persist/current/var/lib/minos")
-        target.succeed("touch /mnt/state/persist/current/var/lib/minos/setup-complete")
+        target.succeed("grep -qx alice /mnt/state/persist/current/var/lib/minos/setup-complete")
+        target.succeed("test -e /mnt/state/home/alice.home")
+        target.succeed("test -e /mnt/state/persist/current/var/lib/systemd/home/alice.identity")
 
     with subtest("the first-boot key is retired and the recovery key opens the disk"):
         target.succeed("test -e /dev/tpmrm0")
@@ -383,13 +407,16 @@ pkgs.testers.nixosTest {
 
     with subtest("tampered releases are refused"):
         target.succeed(f"echo from-gen1 > {STATE}/state-file")
+        # Ownership and a setgid bit, which checkpoints must carry over.
+        target.succeed(f"install -d -o nobody -g nogroup -m 2750 {STATE}/owned")
         for repo in ["bad-uki", "bad-signature"]:
             target.fail(f"minos-updater pull --source /run/repo/{repo}")
             target.fail(f"ls {ESP} | grep -E 'minos-gen[24]'")
             assert watermark()["watermark"] == 1, watermark()
 
     with subtest("signed update to generation 2 is staged, booted and blessed"):
-        target.succeed("minos-updater pull --source /run/repo/g2")
+        pull("g2")
+        target.succeed("test \"$(stat -c '%U %G %a' /mnt/state/persist/gen-1/var/lib/uxp/owned)\" = 'nobody nogroup 2750'")
         target.succeed(f"test -e {ESP}/minos-gen2+3.efi")
         target.shutdown()
         boot(2)
@@ -420,7 +447,7 @@ pkgs.testers.nixosTest {
         assert watermark()["watermark"] == 2, watermark()
 
     with subtest("a crash-looping or hanging generation 3 falls back to 2 by itself"):
-        target.succeed("minos-updater pull --source /run/repo/g3")
+        pull("g3")
         target.succeed(f"echo after-staging > {STATE}/after-staging")
         target.shutdown()
         target.start(allow_reboot=True)
@@ -434,6 +461,7 @@ pkgs.testers.nixosTest {
         target.succeed(f"grep -qx from-gen1 {STATE}/state-file")
         target.succeed(f"grep -qx after-staging {STATE}/after-staging")
         target.succeed(f"test ! -e {STATE}/gen3-only")
+        target.succeed(f"test \"$(stat -c '%U %G %a' {STATE}/owned)\" = 'nobody nogroup 2750'")
         failed = "/mnt/state/persist/failed-3/var/lib/uxp"
         target.succeed(f"grep -qx from-gen3 {failed}/state-file")
         target.succeed(f"test $(wc -l < {failed}/gen3-only) = 3")
