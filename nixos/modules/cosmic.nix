@@ -36,6 +36,18 @@ let
       $defaults_src > $out/${shortcutsDir}/defaults
   '';
 
+  # COSMIC's first-run panel layouts with the UXP applet added: access requests from paired
+  # devices are answered there, so it has to be on the panel without the user adding it.
+  minosPanelLayouts = pkgs.runCommand "minos-cosmic-panel-layouts" { } ''
+    cd ${pkgs.cosmic-initial-setup}/share/cosmic-layouts
+    for f in */com.system76.CosmicPanel.Panel/v1/plugins_wings; do
+      grep -q '"com.system76.CosmicAppletNotifications",' "$f"
+      mkdir -p "$out/share/cosmic-layouts/$(dirname "$f")"
+      sed 's|"com.system76.CosmicAppletNotifications",|"com.minos.CosmicAppletUxp",\n    &|' \
+        "$f" > "$out/share/cosmic-layouts/$f"
+    done
+  '';
+
   # Pure-Rust libcosmic desktop entries — zero Python, GTK, or Qt dependencies
   minosLauncherDesktop = pkgs.makeDesktopItem {
     name = "com.minos.Launcher";
@@ -317,6 +329,8 @@ in
         pop-launcher
         self.packages.${system}.cosmic-applet-uxp
         uxpAppletDesktop
+        (lib.hiPrio minosPanelLayouts)
+        libnotify # notify-send, for the applet and launcher
       ]
       ++ lib.optionals cfg.hudBridge [
         cosmicHudBundle
