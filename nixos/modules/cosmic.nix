@@ -205,9 +205,13 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Keep Qt, GTK and Python out of the system closure. Turns off the upstream COSMIC
-        defaults that pull them in: Qt theming (qt5ct/qt6ct), the GTK portal and
-        nm-applet, gvfs (GNOME Online Accounts, samba), udisks (xfsprogs), Orca and
+        Keep Qt, GTK and Python out of the COSMIC desktop. Web browsers are the exception:
+        `minos.browser` (Firefox) and `minos.agentShell` (Chromium) bring GTK 3 with them, and
+        Flatpak apps bring their own runtimes. `minos.agentShell` also brings Python (mpv's
+        yt-dlp, udisks' xfsprogs). Turns off the upstream COSMIC
+        defaults that pull those toolkits in: Qt theming (qt5ct/qt6ct), the GTK portal and
+        nm-applet, gvfs (GNOME Online Accounts, samba), udisks (xfsprogs; kept when
+        `minos.agentShell` is on, which needs it for removable media), Orca and
         speech-dispatcher, system76-scheduler (bcc), switcheroo-control, geoclue,
         gnome-keyring and the nixos-rebuild tools; stubs Orca in cosmic-greeter and drops
         gstreamer's Python doc script. Costs: no screen reader, no network/trash mounts in
@@ -224,12 +228,13 @@ in
     ];
     qt.enable = lib.mkForce false;
     xdg.portal.extraPortals = lib.mkForce [ pkgs.xdg-desktop-portal-cosmic ];
-    # gnome-keyring links GTK 3 (gcr prompts); nothing in MinOS uses the Secret Service.
+    # gnome-keyring links GTK 3 (gcr prompts). Firefox has its own password store; Chromium and
+    # Flatpak apps that want the Secret Service fall back to their own unprotected store.
     services.gnome.gnome-keyring.enable = lib.mkForce false;
     services.orca.enable = lib.mkForce false;
     services.speechd.enable = lib.mkForce false;
     services.gvfs.enable = lib.mkForce false;
-    services.udisks2.enable = lib.mkForce false;
+    services.udisks2.enable = lib.mkForce config.minos.agentShell.enable;
     services.system76-scheduler.enable = lib.mkForce false;
     services.switcherooControl.enable = lib.mkForce false;
     # geoclue's demo agent links GTK 3; location is only used for night-light timing.

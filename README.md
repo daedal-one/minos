@@ -11,6 +11,17 @@ MinOS brings together:
 - **UXP** (Unified cross-device Protocol) — capability-scoped, cross-device resource fabric (`/uxp`, `uxp-portal`, `ipc/mcp`, `ipc/exec`).
 - **ArtCraft (`storytold`)** — pure-Rust, Wayland-native creative & productivity apps (`PhotoCraft`, `VectorCraft`, `WordCraft`, `PdfCraft`) with native CLI and MCP control channels.
 
+## Desktop Contents
+
+Bare-metal images (and the HVF VM) ship:
+
+- **Two sessions** at the greeter: **COSMIC** (preselected, it sorts first) and **MinOS AgentShell** (`minos.agentShell`).
+- **ArtCraft apps:** PhotoCraft, VectorCraft, WordCraft and PdfCraft, built from the `daedal-one/*` `cosmic-minos` forks pinned in `flake.lock` (`minos.craftApps`; compiled at image build time).
+- **COSMIC Store** with Flatpak and Flathub (`minos.appStore`). Users in `wheel` install without a password prompt on their local session; others need an administrator. On bare metal, installed apps persist on the state partition and are not reverted by an OS rollback; in the VMs they are lost at shutdown.
+- **Firefox** with enterprise policies (`minos.browser`), default handler for web links. See [Browser policies](docs/system-architecture.md#8-browser-policies-and-applications).
+
+MinOS has no Secret Service keyring (`minos.cosmic.pureRust`): Firefox is unaffected, but Flatpak apps that expect one store logins unprotected inside the encrypted home, or ask to sign in again.
+
 ## Patch-Minimization Policy
 
 MinOS maintains **zero downstream patches** to COSMIC components and individual ArtCraft applications. All integration happens at clean architectural seams:
