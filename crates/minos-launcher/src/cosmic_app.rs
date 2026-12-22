@@ -330,7 +330,7 @@ pub enum Message {
     // Voice
     ToggleVoiceCapture,
     VoiceWaveformTick,
-    VoiceTranscribed(Result<String, String>),
+    VoiceTranscribed(Result<(String, Option<String>), String>),
     // Right-Side Assistant Drawer
     OpenDrawer,
     HideDrawer,
@@ -1615,7 +1615,10 @@ impl cosmic::Application for MinosApp {
             Message::VoiceTranscribed(res) => {
                 self.voice_transcribing = false;
                 match res {
-                    Ok(transcript) => {
+                    Ok((transcript, notice)) => {
+                        if let Some(notice) = notice {
+                            notify_refusal(notice);
+                        }
                         if self.pending_consent.is_some()
                             && let Some(reply) = parse_voice_consent(&transcript)
                         {
@@ -3879,6 +3882,16 @@ fn read_hardware_trust_summary() -> Option<String> {
         }
     }
     None
+}
+
+/// Shown as a notification because the launcher's status line is replaced by the next result.
+fn notify_refusal(notice: String) {
+    let body = notice.replace(['<', '>', '&'], "");
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name", "MinOS", "Another device refused", &body])
+            .status();
+    });
 }
 
 fn mirror_firstboot_profile_task(peer_name: String) -> Task<Message> {

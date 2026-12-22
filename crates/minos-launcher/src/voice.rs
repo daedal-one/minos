@@ -683,7 +683,7 @@ pub async fn transcribe_recorded_wav(
     route: &VoiceRoute,
     agent_sock: &Path,
     allow_remote_offload: bool,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let _wav_cleanup = RemoveOnDrop::new(wav_path.to_path_buf());
     let meta = fs::metadata(wav_path)
         .map_err(|e| format!("recorded audio missing at {}: {e}", wav_path.display()))?;
@@ -691,12 +691,16 @@ pub async fn transcribe_recorded_wav(
         return Err("No microphone audio captured (check your input device in COSMIC Sound settings).".into());
     }
 
-    if allow_remote_offload
-        && let VoiceRoute::Offloaded { peer } = route
-        && let Ok(remote_text) = try_offload_transcribe_via_uxp(wav_path, peer, agent_sock)
-        && !remote_text.trim().is_empty()
-    {
-        return Ok(clean_whisper_transcript(&remote_text));
+    // Why the peer refused, so the user learns it even though the local fallback works.
+    let mut notice = None;
+    if allow_remote_offload && let VoiceRoute::Offloaded { peer } = route {
+        match try_offload_transcribe_via_uxp(wav_path, peer, agent_sock) {
+            Ok(remote_text) if !remote_text.trim().is_empty() => {
+                return Ok((clean_whisper_transcript(&remote_text), None));
+            }
+            Ok(_) => {}
+            Err(error) => notice = uxp_mcp_bridge::consent::explain_error(&error, peer),
+        }
     }
 
     let model_path = ensure_stt_model().await?;
@@ -704,6 +708,7 @@ pub async fn transcribe_recorded_wav(
     tokio::task::spawn_blocking(move || run_local_whisper(&model_path, &wav))
         .await
         .map_err(|e| format!("STT worker error: {e}"))?
+        .map(|text| (text, notice))
 }
 
 fn try_offload_transcribe_via_uxp(
@@ -741,6 +746,9 @@ fn try_offload_transcribe_via_uxp(
             && let Ok(txt) = String::from_utf8(bytes)
         {
             return Ok(txt);
+        }
+        if let Some(error) = parsed.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
         }
     }
     #[cfg(not(unix))]

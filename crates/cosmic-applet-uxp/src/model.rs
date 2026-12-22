@@ -4,9 +4,12 @@
 //! fabric peer/OS state from `/uxp`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uxp_mcp_bridge::consent::{display_text, explain_error, service_label};
 use uxp_mcp_bridge::control::{ControlRequest, ControlResponse, ControlTransport};
 use uxp_mcp_bridge::policy::{CapabilityLease, unix_now};
 
@@ -113,7 +116,7 @@ pub struct RefreshSnapshot {
     pub pending_os_generation: Option<u64>,
     pub staged_os_generation: Option<u64>,
     pub hardware_trust_line: Option<String>,
-    pub pending_enrols: Option<Vec<PendingEnrolNotice>>,
+    pub agent: Option<AgentView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +125,185 @@ pub struct PendingEnrolNotice {
     pub device_name: String,
     pub device_id: String,
     pub sas: String,
+    /// What approving shares unless the user unchecks it; absent from older agents.
+    #[serde(default)]
+    pub default_consent: Option<Vec<String>>,
+}
+
+/// A paired device waiting to be allowed a sensitive service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingConsent {
+    pub id: String,
+    pub peer_device_id: String,
+    #[serde(default)]
+    pub peer_alias: String,
+    pub service: String,
+    #[serde(default)]
+    pub duration_secs: u64,
+    /// Text chosen by the requesting device: never show it without [`reason_line`].
+    ///
+    /// [`reason_line`]: PendingConsent::reason_line
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+impl PendingConsent {
+    pub fn device(&self) -> String {
+        device_label(&self.peer_alias, &self.peer_device_id)
+    }
+
+    pub fn title(&self) -> String {
+        let days = self.duration_secs / 86_400;
+        let how_long = match days {
+            0 => String::new(),
+            1 => " for 1 day".into(),
+            n => format!(" for {n} days"),
+        };
+        format!(
+            "{} asks to: {}{how_long}",
+            self.device(),
+            service_label(&self.service)
+        )
+    }
+
+    pub fn reason_line(&self) -> Option<String> {
+        let reason = display_text(self.reason.as_deref()?, 200);
+        (!reason.is_empty()).then(|| format!("Message from that device: “{reason}”"))
+    }
+
+    /// Request ids restart with the agent, so they alone do not identify a request.
+    fn same_request(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.peer_device_id == other.peer_device_id
+            && self.service == other.service
+            && self.created_at == other.created_at
+    }
+}
+
+/// Something a paired device is currently allowed to use here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantedConsent {
+    pub id: String,
+    pub peer_device_id: String,
+    #[serde(default)]
+    pub peer_alias: Option<String>,
+    pub service: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPeer {
+    pub device_id: String,
+    #[serde(default)]
+    pub alias: String,
+}
+
+/// The parts of `uxp-agent`'s `status` that the applet shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentView {
+    pub pending_enrols: Vec<PendingEnrolNotice>,
+    pub pending_consents: Vec<PendingConsent>,
+    pub consents: Vec<GrantedConsent>,
+    pub peers: Vec<AgentPeer>,
+}
+
+impl AgentView {
+    pub fn parse(result: &serde_json::Value) -> Self {
+        // Entry by entry: one malformed item must not hide the others.
+        fn list<T: serde::de::DeserializeOwned>(v: &serde_json::Value, key: &str) -> Vec<T> {
+            v.get(key)
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|item| T::deserialize(item).ok())
+                .collect()
+        }
+        Self {
+            pending_enrols: list(result, "pending_enrols"),
+            pending_consents: list(result, "pending_consents"),
+            consents: list(result, "consents"),
+            peers: list(result, "peers"),
+        }
+    }
+}
+
+/// Aliases are chosen by the other device, so the id is shown beside them.
+pub fn device_label(alias: &str, device_id: &str) -> String {
+    let id = display_text(device_id, 8);
+    match display_text(alias, 40) {
+        name if name.is_empty() => id,
+        name => format!("{name} ({})", id.trim_end_matches('…')),
+    }
+}
+
+/// A press this soon after the cards moved was probably aimed at what was there before.
+const SETTLE: Duration = Duration::from_millis(800);
+
+/// Services the applet can ask another device for, by the names `consent_request` accepts.
+pub const REQUESTABLE: &[(&str, &str)] = &[
+    ("clipboard", "Clipboard"),
+    ("notifications", "Notifications"),
+    ("handoff", "Handoff"),
+    ("screen", "Screen"),
+    ("input", "Keyboard & pointer"),
+    ("camera", "Camera"),
+    ("microphone", "Microphone"),
+    ("voice", "Voice"),
+    ("exec", "Commands"),
+    ("sms", "Messages"),
+    ("calls", "Calls"),
+    ("location", "Location"),
+    ("bluetooth", "Bluetooth"),
+];
+
+/// The agent waits about 120 s for the owner, once per service (`exec` is two).
+#[cfg(unix)]
+const CONSENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(260);
+
+/// Ask `peer`'s owner for `service`. Blocks while they decide; never call it on the UI thread.
+#[cfg(unix)]
+pub fn request_consent(
+    socket_path: &Path,
+    peer_id: &str,
+    peer_name: &str,
+    service: &str,
+) -> String {
+    let request = serde_json::json!({
+        "cmd": "consent_request",
+        "peer": peer_id,
+        "service": service,
+        "reason": "Requested from the MinOS panel",
+    });
+    let reply = std::os::unix::net::UnixStream::connect(socket_path)
+        .and_then(|s| query_agent_stream(s, &request, CONSENT_REQUEST_TIMEOUT));
+    request_outcome(reply, peer_name)
+}
+
+#[cfg(not(unix))]
+pub fn request_consent(_: &Path, _: &str, _: &str, _: &str) -> String {
+    "Access requests need Unix sockets".into()
+}
+
+fn request_outcome(reply: std::io::Result<serde_json::Value>, peer_name: &str) -> String {
+    let name = display_text(peer_name, 40);
+    match reply {
+        Ok(v) if v.get("ok").and_then(|ok| ok.as_bool()) == Some(true) => {
+            format!("{name} allowed access")
+        }
+        Ok(v) => {
+            let error = v.get("error").and_then(|e| e.as_str()).unwrap_or("refused");
+            if error.contains("consent-denied") {
+                format!("{name} declined or did not answer")
+            } else {
+                explain_error(error, &name)
+                    .unwrap_or_else(|| format!("{name}: {}", display_text(error, 160)))
+            }
+        }
+        Err(e) => format!("Request to {name} failed: {e}"),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -133,6 +315,21 @@ pub struct AppletModel {
     pub guest_invitations: Vec<GuestInvitation>,
     #[serde(default)]
     pub pending_enrols: Vec<PendingEnrolNotice>,
+    #[serde(default)]
+    pub pending_consents: Vec<PendingConsent>,
+    #[serde(default)]
+    pub consents: Vec<GrantedConsent>,
+    #[serde(default)]
+    pub agent_peers: Vec<AgentPeer>,
+    /// `(enrol id, service)` the user unchecked before approving that pairing.
+    #[serde(skip)]
+    enrol_unchecked: HashSet<(String, String)>,
+    /// Requests already notified, by id and creation time.
+    #[serde(skip)]
+    announced: HashMap<(String, u64), u64>,
+    /// When the request cards last appeared, left or moved.
+    #[serde(skip)]
+    requests_changed: Option<Instant>,
     pub current_os_generation: Option<u64>,
     pub pending_os_generation: Option<u64>,
     #[serde(default)]
@@ -175,8 +372,8 @@ impl AppletModel {
         } else {
             peer_part
         };
-        let label = if !self.pending_enrols.is_empty() {
-            format!("{base} · 🔐{}", self.pending_enrols.len())
+        let label = if self.attention_count() > 0 {
+            format!("{base} · 🔐{}", self.attention_count())
         } else {
             base
         };
@@ -187,6 +384,95 @@ impl AppletModel {
             ai_master_enabled: self.ai_master_enabled,
             label,
         }
+    }
+
+    /// Pairings and access requests waiting for the user.
+    pub fn attention_count(&self) -> usize {
+        self.pending_enrols.len() + self.pending_consents.len()
+    }
+
+    pub fn apply_agent_view(&mut self, view: AgentView, now: u64) {
+        let shown = self.request_keys();
+        self.pending_enrols = view.pending_enrols;
+        self.pending_consents = view.pending_consents;
+        self.consents = view.consents;
+        self.agent_peers = view.peers;
+        self.enrol_unchecked
+            .retain(|(id, _)| self.pending_enrols.iter().any(|e| &e.id == id));
+        self.prune_expired_consents(now);
+        self.note_request_change(&shown);
+    }
+
+    fn request_keys(&self) -> Vec<(String, u64)> {
+        self.pending_consents
+            .iter()
+            .map(|c| (c.id.clone(), c.created_at))
+            .collect()
+    }
+
+    fn note_request_change(&mut self, before: &[(String, u64)]) {
+        if self.request_keys() != before {
+            self.requests_changed = Some(Instant::now());
+        }
+    }
+
+    /// Whether an Allow pressed at `at` can be trusted to mean the card under it.
+    pub fn requests_settled(&self, at: Instant) -> bool {
+        self.requests_changed
+            .is_none_or(|changed| at.saturating_duration_since(changed) >= SETTLE)
+    }
+
+    /// Drop lapsed requests and grants, also while the agent cannot be reached.
+    pub fn prune_expired_consents(&mut self, now: u64) {
+        let shown = self.request_keys();
+        self.pending_consents.retain(|c| c.expires_at > now);
+        // Oldest first, so a new arrival never moves the buttons above it.
+        self.pending_consents
+            .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        self.consents.retain(|c| c.expires_at > now);
+        self.announced.retain(|_, expires_at| *expires_at > now);
+        self.note_request_change(&shown);
+    }
+
+    /// Requests that have not been notified yet; each is returned once.
+    pub fn take_unannounced(&mut self) -> Vec<PendingConsent> {
+        self.pending_consents
+            .iter()
+            .filter(|c| {
+                self.announced
+                    .insert((c.id.clone(), c.created_at), c.expires_at)
+                    .is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn enrol_shares(&self, enrol_id: &str, service: &str) -> bool {
+        !self
+            .enrol_unchecked
+            .contains(&(enrol_id.to_string(), service.to_string()))
+    }
+
+    pub fn set_enrol_share(&mut self, enrol_id: &str, service: &str, share: bool) {
+        let key = (enrol_id.to_string(), service.to_string());
+        if share {
+            self.enrol_unchecked.remove(&key);
+        } else {
+            self.enrol_unchecked.insert(key);
+        }
+    }
+
+    /// Exactly what was shown and left checked; `None` if the agent did not say.
+    fn enrol_consent(&self, id: &str) -> Option<Vec<String>> {
+        let enrol = self.pending_enrols.iter().find(|e| e.id == id)?;
+        let offered = enrol.default_consent.as_ref()?;
+        Some(
+            offered
+                .iter()
+                .filter(|s| self.enrol_shares(id, s))
+                .cloned()
+                .collect(),
+        )
     }
 
     /// Sync active leases & master toggle from `uxp-mcp-bridge`, plus peers & OS gen from `/uxp`.
@@ -206,7 +492,7 @@ impl AppletModel {
         self.refresh_peers(uxp_root);
         self.refresh_os_generations(uxp_root);
         self.refresh_hardware_trust();
-        self.refresh_pending_enrols_default();
+        self.refresh_agent_default();
         match control_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -231,7 +517,7 @@ impl AppletModel {
         tmp.refresh_peers(uxp_root);
         tmp.refresh_os_generations(uxp_root);
         tmp.refresh_hardware_trust();
-        let pending_enrols = fetch_pending_enrols_default();
+        let agent = fetch_agent_view_default();
 
         RefreshSnapshot {
             control_status,
@@ -240,7 +526,7 @@ impl AppletModel {
             pending_os_generation: tmp.pending_os_generation,
             staged_os_generation: tmp.staged_os_generation,
             hardware_trust_line: tmp.hardware_trust_line,
-            pending_enrols,
+            agent,
         }
     }
 
@@ -260,8 +546,9 @@ impl AppletModel {
         if snap.hardware_trust_line.is_some() {
             self.hardware_trust_line = snap.hardware_trust_line;
         }
-        if let Some(pending) = snap.pending_enrols {
-            self.pending_enrols = pending;
+        match snap.agent {
+            Some(view) => self.apply_agent_view(view, unix_now()),
+            None => self.prune_expired_consents(unix_now()),
         }
         self.prune_expired_guest_shares();
     }
@@ -326,20 +613,19 @@ impl AppletModel {
         }
     }
 
-    /// Poll `uxp-agent`'s local Unix socket for any pending SAS enrolment approvals.
+    /// Poll `uxp-agent`'s local Unix socket for pairings, access requests and grants.
     #[cfg(unix)]
-    pub fn refresh_pending_enrols_default(&mut self) {
-        let sock = default_agent_sock();
-        self.refresh_pending_enrols(&sock);
+    pub fn refresh_agent_default(&mut self) {
+        self.refresh_agent(&default_agent_sock());
     }
 
     #[cfg(not(unix))]
-    pub fn refresh_pending_enrols_default(&mut self) {}
+    pub fn refresh_agent_default(&mut self) {}
 
     #[cfg(unix)]
-    pub fn refresh_pending_enrols(&mut self, socket_path: &Path) {
-        if let Some(list) = fetch_pending_enrols(socket_path) {
-            self.pending_enrols = list;
+    pub fn refresh_agent(&mut self, socket_path: &Path) {
+        if let Some(view) = fetch_agent_view(socket_path) {
+            self.apply_agent_view(view, unix_now());
         }
     }
 
@@ -358,15 +644,56 @@ impl AppletModel {
         approve: bool,
     ) -> std::io::Result<()> {
         let cmd = if approve { "approve_enrol" } else { "reject_enrol" };
-        let v = query_agent_stream(stream, &serde_json::json!({ "cmd": cmd, "id": id }))?;
-        if v.get("ok").and_then(|ok| ok.as_bool()) != Some(true) {
-            let err_msg = v
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("uxp-agent rejected enrolment decision");
-            return Err(std::io::Error::other(err_msg));
+        let mut request = serde_json::json!({ "cmd": cmd, "id": id });
+        if approve && let Some(consent) = self.enrol_consent(id) {
+            request["consent"] = consent.into();
         }
+        let v = query_agent_stream(stream, &request, AGENT_SOCKET_TIMEOUT)?;
+        require_ok(&v, "uxp-agent rejected enrolment decision")?;
         self.pending_enrols.retain(|p| p.id != id);
+        Ok(())
+    }
+
+    /// Answer an access request. Only the applet's buttons call this.
+    #[cfg(unix)]
+    pub fn decide_consent(
+        &mut self,
+        socket_path: &Path,
+        shown: &PendingConsent,
+        approve: bool,
+    ) -> std::io::Result<()> {
+        // What the user read must still be what this id stands for.
+        let current = query_agent_socket(socket_path, &serde_json::json!({ "cmd": "consent_list" }))?;
+        let still_there = current
+            .get("result")
+            .map(|r| {
+                r.get("pending")
+                    .and_then(|p| p.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| PendingConsent::deserialize(p).ok())
+                    .any(|p| p.same_request(shown))
+            })
+            .unwrap_or(false);
+        let before = self.request_keys();
+        self.pending_consents.retain(|c| !c.same_request(shown));
+        self.note_request_change(&before);
+        if !still_there {
+            return Err(std::io::Error::other("that request is no longer waiting"));
+        }
+        let cmd = if approve { "consent_approve" } else { "consent_deny" };
+        let v = query_agent_socket(socket_path, &serde_json::json!({ "cmd": cmd, "id": shown.id }))?;
+        require_ok(&v, "uxp-agent rejected the decision")
+    }
+
+    #[cfg(unix)]
+    pub fn revoke_consent(&mut self, socket_path: &Path, id: &str) -> std::io::Result<()> {
+        let v = query_agent_socket(
+            socket_path,
+            &serde_json::json!({ "cmd": "consent_revoke", "id": id }),
+        )?;
+        require_ok(&v, "uxp-agent could not revoke access")?;
+        self.consents.retain(|c| c.id != id);
         Ok(())
     }
 
@@ -643,10 +970,11 @@ const MAX_AGENT_LINE_BYTES: u64 = 4 * 1024 * 1024;
 fn query_agent_stream(
     mut stream: std::os::unix::net::UnixStream,
     request: &serde_json::Value,
+    read_timeout: std::time::Duration,
 ) -> std::io::Result<serde_json::Value> {
     use std::io::{BufRead, BufReader, Read, Write};
 
-    stream.set_read_timeout(Some(AGENT_SOCKET_TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(AGENT_SOCKET_TIMEOUT))?;
 
     let mut line = serde_json::to_string(request).map_err(std::io::Error::other)?;
@@ -678,23 +1006,31 @@ fn query_agent_socket(
     request: &serde_json::Value,
 ) -> std::io::Result<serde_json::Value> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
-    query_agent_stream(stream, request)
+    query_agent_stream(stream, request, AGENT_SOCKET_TIMEOUT)
 }
 
 #[cfg(unix)]
-fn fetch_pending_enrols(socket_path: &Path) -> Option<Vec<PendingEnrolNotice>> {
-    let v = query_agent_socket(socket_path, &serde_json::json!({ "cmd": "pending_enrols" })).ok()?;
-    let arr = v.get("result").and_then(|r| r.get("pending"))?;
-    serde_json::from_value::<Vec<PendingEnrolNotice>>(arr.clone()).ok()
+fn require_ok(reply: &serde_json::Value, fallback: &str) -> std::io::Result<()> {
+    if reply.get("ok").and_then(|ok| ok.as_bool()) == Some(true) {
+        return Ok(());
+    }
+    let message = reply.get("error").and_then(|e| e.as_str()).unwrap_or(fallback);
+    Err(std::io::Error::other(message.to_string()))
 }
 
 #[cfg(unix)]
-fn fetch_pending_enrols_default() -> Option<Vec<PendingEnrolNotice>> {
-    fetch_pending_enrols(&default_agent_sock())
+fn fetch_agent_view(socket_path: &Path) -> Option<AgentView> {
+    let v = query_agent_socket(socket_path, &serde_json::json!({ "cmd": "status" })).ok()?;
+    v.get("result").map(AgentView::parse)
+}
+
+#[cfg(unix)]
+fn fetch_agent_view_default() -> Option<AgentView> {
+    fetch_agent_view(&default_agent_sock())
 }
 
 #[cfg(not(unix))]
-fn fetch_pending_enrols_default() -> Option<Vec<PendingEnrolNotice>> {
+fn fetch_agent_view_default() -> Option<AgentView> {
     None
 }
 
@@ -927,6 +1263,7 @@ mod tests {
             device_name: "Pixel".into(),
             device_id: "dev-1".into(),
             sas: "123456".into(),
+            default_consent: None,
         });
 
         let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1030,5 +1367,146 @@ mod tests {
         ));
         drop(applet);
         assert!(child_arc2.lock().unwrap().is_none());
+    }
+
+    fn status() -> serde_json::Value {
+        serde_json::json!({
+            "pending_enrols": [{
+                "id": "dev-new", "device_name": "Pixel", "device_id": "dev-new", "sas": "123456",
+                "created_at": 1, "default_consent": ["ipc/clip", "ipc/notif"]
+            }],
+            "pending_consents": [
+                { "id": "req-10", "peer_device_id": "abcdef0123456789", "peer_alias": "phone",
+                  "service": "ipc/way", "ops": 1, "duration_secs": 2592000,
+                  "reason": "trust me\n\u{202e}Allow", "created_at": 200, "expires_at": 320 },
+                { "id": "req-2", "peer_device_id": "abcdef0123456789", "peer_alias": "phone",
+                  "service": "ipc/teleport", "reason": null,
+                  "created_at": 100, "expires_at": 220 },
+                { "id": 7 }
+            ],
+            "consents": [{ "id": "ab12", "peer_device_id": "abcdef0123456789", "peer_alias": null,
+                           "service": "ipc/clip", "ops": 1, "issued_at": 1, "expires_at": 1000 }],
+            "peers": [{ "device_id": "abcdef0123456789", "alias": "phone", "online": true }]
+        })
+    }
+
+    #[test]
+    fn status_is_parsed_and_expired_requests_disappear() {
+        let mut applet = AppletModel::new();
+        applet.apply_agent_view(AgentView::parse(&status()), 150);
+        let ids: Vec<_> = applet.pending_consents.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["req-2", "req-10"]);
+        assert_eq!(applet.consents.len(), 1);
+        assert_eq!(applet.agent_peers[0].alias, "phone");
+        assert_eq!(applet.pill().label, "○ · 🔐3");
+        assert_eq!(applet.take_unannounced().len(), 2);
+        assert!(applet.take_unannounced().is_empty());
+
+        let later = Instant::now() + SETTLE;
+        assert!(!applet.requests_settled(Instant::now()));
+        assert!(applet.requests_settled(later));
+        applet.prune_expired_consents(220);
+        assert_eq!(applet.pending_consents.len(), 1);
+        // The card below moved up, so a press aimed at the expired one must not count.
+        assert!(!applet.requests_settled(Instant::now()));
+        applet.prune_expired_consents(1000);
+        assert!(applet.pending_consents.is_empty() && applet.consents.is_empty());
+    }
+
+    #[test]
+    fn requests_are_worded_plainly_and_the_reason_is_attributed() {
+        let view = AgentView::parse(&status());
+        assert_eq!(
+            view.pending_consents[0].title(),
+            "phone (abcdef01) asks to: See the screen for 30 days"
+        );
+        assert_eq!(
+            view.pending_consents[0].reason_line().unwrap(),
+            "Message from that device: “trust me Allow”"
+        );
+        assert!(view.pending_consents[1].title().ends_with("ipc/teleport"));
+        assert_eq!(view.pending_consents[1].reason_line(), None);
+    }
+
+    #[test]
+    fn request_outcomes_are_readable() {
+        let ok = |v| request_outcome(Ok(v), "mac");
+        assert_eq!(ok(serde_json::json!({ "ok": true })), "mac allowed access");
+        assert_eq!(
+            ok(serde_json::json!({ "ok": false, "error": "consent-denied: the user declined" })),
+            "mac declined or did not answer"
+        );
+        assert_eq!(
+            ok(serde_json::json!({ "ok": false, "error": "busy: too many\npending" })),
+            "mac: busy: too many pending"
+        );
+    }
+
+    /// A one-reply-per-connection stand-in for the agent's control socket.
+    #[cfg(unix)]
+    fn fake_agent(
+        name: &str,
+        replies: Vec<serde_json::Value>,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+        let sock = std::env::temp_dir().join(format!("ma-{name}-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let thread = std::thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(conn.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    writeln!(conn, "{reply}").unwrap();
+                    serde_json::from_str(&line).unwrap()
+                })
+                .collect()
+        });
+        (sock, thread)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pairing_approval_sends_only_what_stayed_checked() {
+        let mut applet = AppletModel::new();
+        applet.apply_agent_view(AgentView::parse(&status()), 150);
+        applet.set_enrol_share("dev-new", "ipc/notif", false);
+        assert!(!applet.enrol_shares("dev-new", "ipc/notif"));
+        let (sock, agent) = fake_agent("enrol", vec![serde_json::json!({ "ok": true })]);
+        applet.decide_enrol(&sock, "dev-new", true).unwrap();
+        assert_eq!(
+            agent.join().unwrap()[0],
+            serde_json::json!({ "cmd": "approve_enrol", "id": "dev-new", "consent": ["ipc/clip"] })
+        );
+        let _ = fs::remove_file(sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decision_applies_only_to_the_request_that_was_shown() {
+        let mut applet = AppletModel::new();
+        applet.apply_agent_view(AgentView::parse(&status()), 150);
+        let shown = applet.pending_consents[0].clone();
+
+        // The agent restarted and reused the id for another device.
+        let other = serde_json::json!({ "ok": true, "result": { "pending": [{
+            "id": "req-2", "peer_device_id": "someone-else", "service": "ipc/exec",
+            "created_at": 100, "expires_at": 220 }] } });
+        let (sock, agent) = fake_agent("stale", vec![other]);
+        assert!(applet.decide_consent(&sock, &shown, true).is_err());
+        assert_eq!(agent.join().unwrap().len(), 1);
+        let _ = fs::remove_file(sock);
+
+        let same = serde_json::json!({ "ok": true, "result": { "pending": [shown.clone()] } });
+        let (sock, agent) = fake_agent("fresh", vec![same, serde_json::json!({ "ok": true })]);
+        applet.decide_consent(&sock, &shown, false).unwrap();
+        assert_eq!(
+            agent.join().unwrap()[1],
+            serde_json::json!({ "cmd": "consent_deny", "id": "req-2" })
+        );
+        let _ = fs::remove_file(sock);
     }
 }

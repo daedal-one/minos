@@ -1,6 +1,7 @@
 //! `fabric.*` provider — cross-device state, job monitoring, and consent-gated remote execution
 //! across `/uxp/dev/*` and `uxp-agent`'s local Unix control socket.
 
+use crate::consent::explain_error;
 use crate::mcp::{MAX_LINE_BYTES, read_bounded_line, validate_peer_name};
 use crate::policy::{ConsentTier, ToolDomain};
 use crate::providers::{ProviderError, ToolProvider, ToolSpec};
@@ -65,7 +66,8 @@ fn build_exec_command(cmd: &str, cwd: Option<&str>) -> Result<String, ProviderEr
 }
 
 #[cfg(unix)]
-fn send_agent_exec_peer(peer: &str, cmd: &str) -> Option<Value> {
+/// `None` when the agent gave no answer, `Some(Err)` when it refused.
+fn send_agent_exec_peer(peer: &str, cmd: &str) -> Option<Result<Value, String>> {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(agent_socket_path()).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
@@ -82,14 +84,19 @@ fn send_agent_exec_peer(peer: &str, cmd: &str) -> Option<Value> {
     let mut reader = BufReader::new(stream);
     read_bounded_line(&mut reader, &mut reply, MAX_LINE_BYTES).ok()?;
     let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
-    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
+    parse_exec_reply(&parsed)
+}
+
+fn parse_exec_reply(reply: &Value) -> Option<Result<Value, String>> {
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        let error = reply.get("error").and_then(Value::as_str).unwrap_or_default();
+        return Some(Err(error.to_string()));
     }
-    parsed.get("result").cloned()
+    reply.get("result").cloned().map(Ok)
 }
 
 #[cfg(not(unix))]
-fn send_agent_exec_peer(_peer: &str, _cmd: &str) -> Option<Value> {
+fn send_agent_exec_peer(_peer: &str, _cmd: &str) -> Option<Result<Value, String>> {
     None
 }
 
@@ -242,14 +249,23 @@ impl ToolProvider for FabricProvider {
                 let full_cmd = build_exec_command(cmd, cwd)?;
 
                 // 1. Live UXP Continuity `exec_peer` via `uxp-agent.sock`
-                if target != "local"
-                    && let Some(remote_res) = send_agent_exec_peer(target, &full_cmd)
-                {
-                    return Ok(json!({
-                        "peer": target,
-                        "transport": "uxp-quic",
-                        "job": remote_res,
-                    }));
+                if target != "local" {
+                    match send_agent_exec_peer(target, &full_cmd) {
+                        Some(Ok(remote_res)) => {
+                            return Ok(json!({
+                                "peer": target,
+                                "transport": "uxp-quic",
+                                "job": remote_res,
+                            }));
+                        }
+                        // A consent refusal is final: the FUSE path would only hide it.
+                        Some(Err(error)) => {
+                            if let Some(message) = explain_error(&error, target) {
+                                return Err(ProviderError::Unavailable(message));
+                            }
+                        }
+                        None => {}
+                    }
                 }
 
                 // 2. Mounted `/uxp/dev/<target>/ipc/exec` FUSE file (`ExecSpawnReq` schema)
@@ -340,6 +356,15 @@ mod tests {
         assert!(build_exec_command("pwd", Some("/tmp\rtouch /tmp/pwn")).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exec_refusal_keeps_the_agents_error() {
+        let refused = json!({ "ok": false, "error": "consent-required: 'ipc/exec' needs approval" });
+        let error = parse_exec_reply(&refused).unwrap().unwrap_err();
+        assert!(explain_error(&error, "builder").unwrap().contains("Run commands"));
+        let done = json!({ "ok": true, "result": { "id": 1 } });
+        assert_eq!(parse_exec_reply(&done).unwrap().unwrap()["id"], json!(1));
     }
 
     #[test]
