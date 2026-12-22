@@ -76,7 +76,9 @@ in
     COSMIC_DATA_CONTROL_ENABLED = "1";
   };
 
-  security.sudo.wheelNeedsPassword = lib.mkDefault false;
+  # Any process in the session (agents included) could otherwise become root silently. The few
+  # unprivileged actions that need root have unit-scoped polkit rules (modules/updates.nix).
+  security.sudo.wheelNeedsPassword = lib.mkDefault true;
 
   nix.enable = false;
   users.mutableUsers = false;
