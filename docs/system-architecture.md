@@ -32,7 +32,8 @@ GPT Disk
 └── p2: Main State (LUKS2 [TPM2 + Recovery Passphrase] → XFS) ──► /mnt/state
         ├── persist/                                   (tiny mutable machine state)
         │   ├── current/                               (bind-mounted to /etc/machine-id, /var/lib/uxp, NetworkManager, etc.)
-        │   └── gen-42/                                (XFS reflink checkpoint taken before switching to gen 43)
+        │   ├── gen-42/                                (XFS reflink checkpoint taken before switching to gen 43)
+        │   └── failed-43/                             (state displaced by a rollback, kept for recovery)
         ├── cache/uxp/                                 (distd_store single-owner root)
         │   ├── db/                                    (redb metadata, PathInfo, generation pins, rollback watermarks)
         │   └── blobs/00..ff/<cid>                     (content-addressed verified chunk/file blobs)
@@ -146,6 +147,21 @@ OS and kernel updates are **atomic and reboot-only** (no live replacement of `/n
    - If `N+1` fails (kernel panic, initrd error, network down, power loss) 3 times, `systemd-boot` automatically boots `minos-gen<N>.efi`.
    - Because `minos-gen<N>.efi` pins generation `N`'s exact ID/CID in its signed `.cmdline`, `uxp-boot` mounts the locally retained generation `N` from `distd_store` **without triggering rollback watermark rejection** and **without needing network access** (blessed generations keep their boot-critical blobs hydrated and pinned).
    - Once `N+1` reaches `boot-complete.target`, `systemd-bless-boot` marks `minos-gen<N+1>.efi` permanent, unpins `N-1` in `distd_store`, and cleans up old ESP UKIs and `/persist/gen-<N-1>` reflinks.
+
+### Persistent State Rollback
+
+`persist/current/state-generation.json` records the generation that last ran on the state (`generation`) and the blessed generation it can be rolled back to (`rollback_to`). `uxp-boot` updates it in the initrd just before bind-mounting the state, so a candidate that fails earlier never counts as having touched it. The rollback watermark plays no part in this decision.
+
+| Booting generation, compared with the record | Action |
+| :--- | :--- |
+| Same | Nothing. |
+| Newer, recorded generation was blessed | Refresh `persist/gen-<recorded>` from `current` (superseding the checkpoint taken at staging, so nothing saved before the reboot is lost) and set `rollback_to`. |
+| Newer, recorded generation was never blessed | Keep the earlier `rollback_to`. |
+| Older, recorded generation was never blessed (failed update) | Restore `persist/gen-<rollback_to>`, once. The displaced state is kept as `persist/failed-<recorded>`; blessing keeps the two newest. |
+| Older, recorded generation was blessed (deliberate boot from the menu) | Keep the current state. Blessing leaves the newer generation blessed and pinned, so it remains the default boot. |
+| Record missing or unreadable | Keep the current state, log it, and start a new record. |
+
+A restore writes a complete copy to `persist/.restore-staging`, syncs it, renames it to `.restore-ready`, moves `current` to `failed-<N>`, then renames `.restore-ready` to `current`. After power loss, a `.restore-ready` with no `current` is moved into place; otherwise it is discarded and the decision is taken again from the record.
 
 ### Ultimate Recovery Escape Hatch
 - **LUKS2 Recovery Passphrase:** Enrolled alongside the TPM2 keyslot so firmware/BIOS updates that alter PCRs never brick the machine.

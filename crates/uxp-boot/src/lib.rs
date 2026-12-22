@@ -7,6 +7,7 @@ pub mod erofs;
 pub mod firstboot;
 pub mod initrd;
 pub mod install;
+pub mod persist;
 pub mod release;
 pub mod repo;
 pub mod secure_boot;
@@ -272,6 +273,8 @@ pub fn atomic_write_private_json<T: Serialize>(target: &Path, value: &T) -> Resu
 
 /// Ensure the base `/mnt/state` directory layout exists.
 pub fn ensure_state_layout(state_dir: &Path) -> Result<(), BootError> {
+    // Before creating `persist/current`, so an interrupted rollback is not mistaken for a new one.
+    persist::recover_interrupted_restore(state_dir)?;
     for rel in [
         "persist/current",
         "cache/uxp/db",

@@ -1,7 +1,7 @@
 //! Atomic OS update staging: signature verification, watermark advance, XFS reflink checkpoint, and FAT32 UKI staging.
 
 use crate::release::{PUBKEY_LEN, RollbackWatermark, SignedRelease};
-use crate::{BootError, atomic_write_bytes, sync_dir};
+use crate::{BootError, atomic_write_bytes, sync_dir, sync_filesystem};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,6 +156,9 @@ pub fn checkpoint_persist_dir(src: &Path, dst: &Path) -> Result<(), BootError> {
             return Err(e);
         }
     }
+
+    // `cp` does not fsync; the copy must be durable before it takes the destination name.
+    sync_filesystem(&tmp_dst)?;
 
     let had_existing = fs::symlink_metadata(dst).is_ok();
     if had_existing {
