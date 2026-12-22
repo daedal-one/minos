@@ -2,6 +2,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.appStore;
+  sandbox = import ../lib/sandbox.nix;
 in
 {
   options.minos.appStore = {
@@ -40,7 +41,12 @@ in
           StartLimitIntervalSec = 0;
           RequiresMountsFor = "/var/lib/flatpak";
         };
-        serviceConfig = {
+        serviceConfig = sandbox.strict // {
+          PrivateNetwork = false;
+          IPAddressDeny = "";
+          RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
+          StateDirectory = "flatpak";
+          ReadWritePaths = "-/var/lib/flatpak-cache";
           Type = "exec";
           Restart = "on-failure";
           RestartSec = 30;
@@ -66,9 +72,10 @@ in
           DefaultDependencies = false;
           RequiresMountsFor = "/mnt/state";
         };
-        serviceConfig = {
+        serviceConfig = sandbox.early // {
           Type = "oneshot";
           RemainAfterExit = true;
+          ReadWritePaths = "/mnt/state";
         };
         script = ''
           install -d -m 0755 /mnt/state/flatpak

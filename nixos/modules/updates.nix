@@ -12,6 +12,7 @@
 let
   cfg = config.minos.updates;
   system = pkgs.stdenv.hostPlatform.system;
+  sandbox = import ../lib/sandbox.nix;
   bootPkg =
     if config.minos.bareMetal.bootPackage != null then
       config.minos.bareMetal.bootPackage
@@ -210,9 +211,10 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "mnt-state.mount" ];
       unitConfig.ConditionPathExists = "${cfg.stateDir}/persist/current/var/lib/uxp/hardware-trust.json";
-      serviceConfig = {
+      serviceConfig = sandbox.strict // {
         Type = "oneshot";
         RemainAfterExit = true;
+        ReadWritePaths = "-/run/minos";
         ExecStart = "${pkgs.coreutils}/bin/install -D -m 0644 ${cfg.stateDir}/persist/current/var/lib/uxp/hardware-trust.json /run/minos/hardware-trust.json";
       };
     };
@@ -223,8 +225,12 @@ in
       description = "Escrow MinOS LUKS2 recovery key & Secure Boot fingerprints into personal UXP fabric";
       after = [ "mnt-state.mount" ];
       unitConfig.ConditionPathExists = "${cfg.stateDir}/persist/current/var/lib/uxp/hardware-vault.json";
-      serviceConfig = {
+      serviceConfig = sandbox.strict // {
         Type = "oneshot";
+        # Connects to the agent sockets under /run/user, which belong to their users.
+        ProtectHome = "read-only";
+        CapabilityBoundingSet = "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH";
+        ReadWritePaths = [ "-${cfg.stateDir}" "-/run/minos" ];
         ExecStart = "${escrowVaultBin}/bin/minos-escrow-vault";
       };
     };
@@ -248,8 +254,13 @@ in
       ];
       wants = [ "network-online.target" ];
       unitConfig.ConditionPathExists = "${cfg.stateDir}/cache/uxp/db/watermark.json";
-      serviceConfig = {
+      serviceConfig = sandbox.updateState // {
         Type = "oneshot";
+        ProtectHome = "read-only";
+        PrivateNetwork = false;
+        IPAddressDeny = "";
+        RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
+        ReadWritePaths = [ "-${cfg.stateDir}" "-${cfg.espDir}" "-/run/minos" ];
         ExecStart = "${updaterBin}/bin/minos-updater ${if cfg.autoStage then "pull" else "check"}";
       };
     };
