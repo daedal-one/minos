@@ -4,8 +4,9 @@
 # - Auto-detects the internal non-USB target disk (or shows a 1-key picker if >1 internal disk),
 #   asks for a single confirmation to deploy, and adapts automatically to hardware security:
 #     * Default Mode (TPM 2.0 present): generates a 256-bit 8x8-char LUKS2 Recovery Key (stored in
-#       `hardware-vault.json` for automatic UXP Fabric escrow on first boot) + stages seamless
-#       first-boot TPM 2.0 PCR 7 sealing across the USB -> NVMe Secure Boot transition.
+#       `hardware-vault.json` for automatic UXP Fabric escrow on first boot) + stages a one-boot
+#       key. First boot seals TPM 2.0 PCR 7 only if Secure Boot is enforcing with this machine's
+#       keys (or the owner opted in), and wipes the one-boot key either way.
 #     * Fallback Mode (No TPM 2.0): prompts solely for a disk encryption passphrase.
 # - Generates unique on-device UEFI Secure Boot `PK`/`KEK`/`db` keys inside `/mnt/state`, locally
 #   PE-signs `systemd-boot`, `minos-gen1.efi`, and `minos-rescue.efi` with the device's `db.key`
@@ -65,6 +66,7 @@ let
     FORCE_PASSPHRASE=0
     ENROLL_TPM2=1
     ENROLL_SB=1
+    TPM_WITHOUT_SB=0
     AUTO_REBOOT=0
     DISK=""
 
@@ -87,6 +89,9 @@ let
       --force-passphrase       Prompt for a LUKS2 passphrase even if TPM 2.0 is available
       --no-tpm2                Disable TPM 2.0 sealing and use passphrase mode
       --no-secure-boot         Skip UEFI Setup Mode NVRAM auto-enrollment (still stages keys)
+      --tpm-without-secure-boot
+                               Auto-unlock via TPM even without Secure Boot. Weak: another
+                               OS booted on this machine can then unlock the disk.
       --reboot                 Prompt to remove USB media and reboot/poweroff at completion
       --yes, -y                Non-interactive mode (wipes target disk without confirmation prompt)
       -h, --help               Show this help message
@@ -101,6 +106,7 @@ let
         --force-passphrase) FORCE_PASSPHRASE=1; shift ;;
         --no-tpm2) ENROLL_TPM2=0; FORCE_PASSPHRASE=1; shift ;;
         --no-secure-boot) ENROLL_SB=0; shift ;;
+        --tpm-without-secure-boot) TPM_WITHOUT_SB=1; shift ;;
         --reboot) AUTO_REBOOT=1; shift ;;
         --yes|-y) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -269,9 +275,9 @@ let
 
     BUNDLED_GEN="$(jq -r '.latest_generation // 1' "$REPO_DIR/channels/${system}/stable.json" 2>/dev/null || echo 1)"
     if [ "$HAS_TPM2" -eq 1 ]; then
-      SEC_SUMMARY="TPM 2.0 Auto-Seal + 256-bit UXP Vault Recovery Key"
+      SEC_SUMMARY="TPM 2.0 (needs Secure Boot) + 256-bit Recovery Key"
     else
-      SEC_SUMMARY="LUKS2 Passphrase Mode (no TPM 2.0 detected)"
+      SEC_SUMMARY="LUKS2 Passphrase Mode (keyboard needed at each boot)"
     fi
     if [ "$SETUP_MODE" -eq 1 ] && [ "$ENROLL_SB" -eq 1 ]; then
       SB_SUMMARY="On-Device Keygen + Auto UEFI Setup Mode Enroll"
@@ -291,17 +297,28 @@ let
     box_bot "$C_INDIGO"
     echo ""
 
-    if [ "$ASSUME_YES" -ne 1 ]; then
-      printf "%s!%s Deploy MinOS to %s%s%s? %sALL EXISTING DATA ON THIS DISK WILL BE ERASED%s [y/N]: " \
-        "$C_AMBER" "$C_RESET" "$C_BOLD" "$DISK" "$C_RESET" "$C_AMBER" "$C_RESET"
-      read -r confirm
-      case "$confirm" in
-        y|Y|yes|YES) ;;
-        *)
-          echo "Installation cancelled. You can re-run 'minos-tik' or inspect from this shell."
-          exit 0
-          ;;
-      esac
+    # Without Secure Boot the TPM is not used (unless opted in). Say so before touching the disk.
+    if [ "$HAS_TPM2" -eq 1 ] && [ "$TPM_WITHOUT_SB" -eq 0 ] && { [ "$SETUP_MODE" -eq 0 ] || [ "$ENROLL_SB" -eq 0 ]; }; then
+      echo "Secure Boot cannot be set up now (firmware is not in Setup Mode, or --no-secure-boot)."
+      echo "The disk will NOT unlock by itself: a physical keyboard is needed at EVERY boot."
+      echo "A tablet without one will not get past the unlock prompt."
+      if [ "$ASSUME_YES" -ne 1 ]; then
+        echo ""
+        echo "  [1] Stop. Put the firmware in Secure Boot Setup Mode and run minos-tik again (recommended)"
+        echo "  [2] Continue: type the 71-character recovery key at each boot"
+        echo "  [3] Continue: type a passphrase of your own at each boot"
+        echo "  [4] Continue: auto-unlock with the TPM anyway. Another OS booted on this"
+        echo "      machine can then unlock the disk, so theft of the device is NOT covered."
+        printf "Choice [1-4, default 1]: "
+        read -r sb_choice
+        case "$sb_choice" in
+          2) ;;
+          3) HAS_TPM2=0 ;;
+          4) TPM_WITHOUT_SB=1 ;;
+          *) echo "Nothing was changed."; exit 0 ;;
+        esac
+      fi
+      echo ""
     fi
 
     INSTALL_LOG="/run/minos-install.log"
@@ -346,6 +363,33 @@ let
         fi
         printf "%sPassphrases did not match or were empty; please try again.%s\n" "$C_RED" "$C_RESET"
       done
+    fi
+
+    # The recovery key is the only way in if the TPM cannot unlock; make sure it is written down.
+    if [ -n "$RECOVERY_KEY_GENERATED" ] && [ "$ASSUME_YES" -ne 1 ]; then
+      echo ""
+      echo "Recovery key. Write it down or photograph it now; without Secure Boot it is"
+      echo "asked at every boot:"
+      printf "\n    %s%s%s\n\n" "$C_AMBER" "$RECOVERY_KEY_GENERATED" "$C_RESET"
+      while true; do
+        printf "Type its last 8 characters to confirm you saved it: "
+        read -r typed
+        [ "$typed" = "''${RECOVERY_KEY_GENERATED##*-}" ] && break
+        echo "That does not match."
+      done
+    fi
+
+    if [ "$ASSUME_YES" -ne 1 ]; then
+      printf "%s!%s Deploy MinOS to %s%s%s? %sALL EXISTING DATA ON THIS DISK WILL BE ERASED%s [y/N]: " \
+        "$C_AMBER" "$C_RESET" "$C_BOLD" "$DISK" "$C_RESET" "$C_AMBER" "$C_RESET"
+      read -r confirm
+      case "$confirm" in
+        y|Y|yes|YES) ;;
+        *)
+          echo "Installation cancelled. You can re-run 'minos-tik' or inspect from this shell."
+          exit 0
+          ;;
+      esac
     fi
 
     # 1. Partition target disk: p1 = 1 GiB FAT32 ESP (MINOS-ESP), p2 = remaining LUKS2/XFS (MINOS-STATE)
@@ -424,7 +468,7 @@ let
 
     SB_ARGS=(--state /mnt/minos-install/state --esp /mnt/minos-install/esp --hostname minos)
     if [ "$HAS_TPM2" -eq 1 ]; then
-      SB_ARGS+=(--tpm2-sealed --recovery-key-file "$TMP_PASS")
+      SB_ARGS+=(--recovery-key-file "$TMP_PASS")
     fi
     SB_OUT="$(uxp-boot init-device-sb "''${SB_ARGS[@]}" 2>&1 | tee -a "$INSTALL_LOG")"
     SB_POSTURE="$(printf '%s\n' "$SB_OUT" | sed -n 's/^secure_boot_posture=\([^ ]*\).*/\1/p' | tail -n1 || true)"
@@ -440,13 +484,18 @@ let
 
     if [ "$HAS_TPM2" -eq 1 ]; then
       install -m 0600 "$TMP_FIRSTBOOT" /mnt/minos-install/esp/EFI/Linux/.firstboot-tpm2.key
+      if [ "$TPM_WITHOUT_SB" -eq 1 ]; then
+        mkdir -p /mnt/minos-install/state/persist/current/etc/minos
+        touch /mnt/minos-install/state/persist/current/etc/minos/tpm-without-secure-boot
+      fi
     fi
     step_done "Generation $BUNDLED_GEN verified, signed & blessed"
 
     # 5. Stage public Secure Boot keys onto ESP & auto-enroll into UEFI NVRAM if BIOS is in Setup Mode
     step_start 5 "Finalizing Secure Boot enrollment & first-boot onboarding..."
     if [ "$ENROLL_SB" -eq 1 ]; then
-      uxp-boot init-device-sb "''${SB_ARGS[@]}" --enroll-nvram >> "$INSTALL_LOG" 2>&1
+      SB_OUT="$(uxp-boot init-device-sb "''${SB_ARGS[@]}" --enroll-nvram 2>&1 | tee -a "$INSTALL_LOG")"
+      SB_POSTURE="$(printf '%s\n' "$SB_OUT" | sed -n 's/^secure_boot_posture=\([^ ]*\).*/\1/p' | tail -n1 || true)"
     fi
 
     sync
@@ -464,6 +513,15 @@ let
       box_plain "$C_CYAN" "$C_AMBER" "$RECOVERY_KEY_GENERATED"
       box_plain "$C_CYAN" "$C_DIM" "Automatically escrowed to your UXP Fabric on first-boot pairing."
       box_bot "$C_CYAN"
+    fi
+    if [ "$HAS_TPM2" -eq 1 ] && [ "$TPM_WITHOUT_SB" -eq 0 ]; then
+      echo ""
+      if [ "$SB_POSTURE" = "EnrolledCustom" ]; then
+        echo "Secure Boot keys enrolled. Make sure Secure Boot is turned on in the firmware."
+      else
+        echo "Secure Boot keys are NOT enrolled. After the first boot, the recovery key and a"
+        echo "keyboard are needed at every boot until you run: sudo minos-reseal-tpm2"
+      fi
     fi
     echo ""
     printf "  %sOn first boot, MinOS will open COSMIC onboarding to create your%s\n" "$C_DIM" "$C_RESET"

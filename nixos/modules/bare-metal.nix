@@ -1,7 +1,7 @@
 # MinOS bare-metal NixOS module:
 # - Two-partition GPT layout (1 GiB FAT32 ESP + LUKS2 XFS reflink=1 state)
 # - Verified initrd store mounting via uxp-boot + @uxp-casd (OverlayFS over EROFS::FUSE)
-# - Aeon-style seamless first-boot TPM2 PCR 7 sealing across USB -> NVMe Secure Boot transitions
+# - First-boot TPM2 PCR 7 sealing, only when Secure Boot is enforcing with this machine's keys
 # - systemd-boot with editor disabled, boot counting, and minos-bless-boot
 # - systemd-homed per-user LUKS2 encrypted home profiles + graphical COSMIC first-boot account setup
 { self }:
@@ -84,33 +84,21 @@ let
     ${pkgs.dbus}/bin/dbus-run-session ${pkgs.cosmic-comp}/bin/cosmic-comp ${minosFirstbootGui}/bin/minos-firstboot-gui
   '';
 
+  # Sealing policy and first-boot key cleanup live in `uxp-boot tpm2-seal` (unit-tested there).
+  tpm2SealArgs = lib.concatStringsSep " " (
+    [ "tpm2-seal" "--state" "/mnt/state" "--esp" "/boot" ]
+    ++ lib.optional (!cfg.tpm2AutoUnlock) "--no-auto-unlock"
+    ++ lib.optional cfg.tpmWithoutSecureBoot "--allow-without-secure-boot"
+  );
+
   resealTpm2Bin = pkgs.writeShellScriptBin "minos-reseal-tpm2" ''
     set -euo pipefail
     if [ "$(id -u)" -ne 0 ]; then
       echo "Run as root: sudo minos-reseal-tpm2" >&2
       exit 1
     fi
-    STATE_DEV="/dev/disk/by-partlabel/MINOS-STATE"
-    VAULT="/mnt/state/persist/current/var/lib/uxp/hardware-vault.json"
-    if [ -r "$VAULT" ] && [ "$(${pkgs.jq}/bin/jq -r '.luks_recovery_key // empty' "$VAULT")" != "" ]; then
-      TMP_KEY="$(mktemp /run/minos-reseal-XXXXXX)"
-      chmod 0600 "$TMP_KEY"
-      trap 'rm -f "$TMP_KEY"' EXIT
-      ${pkgs.jq}/bin/jq -j '.luks_recovery_key' "$VAULT" > "$TMP_KEY"
-      ${pkgs.systemd}/bin/systemd-cryptenroll \
-        --unlock-key-file="$TMP_KEY" \
-        --wipe-slot=tpm2 \
-        --tpm2-device=auto \
-        --tpm2-pcrs=7 \
-        "$STATE_DEV"
-    else
-      ${pkgs.systemd}/bin/systemd-cryptenroll \
-        --wipe-slot=tpm2 \
-        --tpm2-device=auto \
-        --tpm2-pcrs=7 \
-        "$STATE_DEV"
-    fi
-    echo "TPM 2.0 PCR 7 policy re-sealed to current UEFI Secure Boot state."
+    export PATH="${lib.makeBinPath [ pkgs.systemd pkgs.cryptsetup ]}:$PATH"
+    exec ${bootBin} ${tpm2SealArgs} "$@"
   '';
 
   tomlFormat = pkgs.formats.toml { };
@@ -160,6 +148,17 @@ in
       type = lib.types.bool;
       default = true;
       description = "Auto-unlock the main encrypted state partition at boot via TPM2 PCR 7 Secure Boot policy.";
+    };
+
+    tpmWithoutSecureBoot = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Seal the state volume to the TPM even when Secure Boot is not enforcing with this
+        machine's keys. PCR 7 then does not stop another OS booted on the same machine from
+        unsealing the disk, so a stolen whole device is not protected; only a drive moved to a
+        different machine is. Leave off unless typing a key at each boot is not possible.
+      '';
     };
 
     enableRescueUki = lib.mkOption {
@@ -450,10 +449,11 @@ in
     };
     boot.loader.efi.canTouchEfiVariables = true;
 
-    # On Boot #1 (before greetd or user onboarding begins), bind TPM 2.0 PCR 7 to the live
-    # post-reboot UEFI Secure Boot state and destroy the temporary transition keyslot + file.
+    # On Boot #1 (before greetd or user onboarding begins), seal TPM 2.0 PCR 7 if Secure Boot is
+    # enforcing, and wipe the temporary transition keyslot + file either way. Runs again on each
+    # boot until the file is gone.
     systemd.services.minos-tpm2-firstboot-seal = {
-      description = "Seal LUKS2 state volume to live UEFI Secure Boot TPM 2.0 PCR 7 and shred transition key";
+      description = "Seal LUKS2 state volume to TPM 2.0 PCR 7 (Secure Boot required) and wipe transition key";
       wantedBy = [ "multi-user.target" ];
       before = [
         "greetd.service"
@@ -463,6 +463,7 @@ in
       after = [
         "boot.mount"
         "mnt-state.mount"
+        "systemd-tmpfiles-setup.service"
       ];
       requires = [
         "boot.mount"
@@ -475,32 +476,13 @@ in
       path = [
         pkgs.systemd
         pkgs.cryptsetup
-        pkgs.coreutils
       ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        StandardOutput = "journal+console";
+        ExecStart = "${bootBin} ${tpm2SealArgs} --first-boot";
       };
-      script = ''
-        FB_KEY="/boot/EFI/Linux/.firstboot-tpm2.key"
-        STATE_DEV="/dev/disk/by-partlabel/MINOS-STATE"
-        VAULT="/mnt/state/persist/current/var/lib/uxp/hardware-vault.json"
-
-        if [ -e /dev/tpmrm0 ] || [ -e /dev/tpm0 ]; then
-          systemd-cryptenroll \
-            --unlock-key-file="$FB_KEY" \
-            --wipe-slot=tpm2 \
-            --tpm2-device=auto \
-            --tpm2-pcrs=7 \
-            "$STATE_DEV" || echo "Warning: TPM2 PCR 7 enrollment failed; use LUKS2 Recovery Key."
-        fi
-
-        if [ -r "$VAULT" ]; then
-          cryptsetup luksRemoveKey --batch-mode "$STATE_DEV" "$FB_KEY" || true
-          shred -u "$FB_KEY" 2>/dev/null || rm -f "$FB_KEY"
-        fi
-        sync
-      '';
     };
 
     # Mark booted generation permanent once boot-complete.target succeeds, and prune N-2.
