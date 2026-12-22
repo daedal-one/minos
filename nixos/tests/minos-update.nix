@@ -22,7 +22,8 @@ let
   selfStub = self // {
     packages = self.packages // {
       ${system} = self.packages.${system} // {
-        minos-launcher = pkgs.writeShellScriptBin "minos-launcher" "exit 0";
+        minos-launcher = pkgs.writeShellScriptBin "minos-launcher" "sleep infinity";
+        uxp-agent = null;
       };
     };
     nixosModules = self.nixosModules // {
@@ -32,6 +33,26 @@ let
       };
     };
   };
+
+  # A compositor as far as the health check can tell: it listens on a Wayland socket.
+  compositor = "${pkgs.systemd}/bin/systemd-socket-activate -l \"$XDG_RUNTIME_DIR/wayland-0\" ${pkgs.coreutils}/bin/sleep infinity";
+  # From generation 3 on the greeter's compositor dies a few seconds after it came up.
+  greeter =
+    generation:
+    pkgs.writeShellScript "minos-test-greeter" (
+      if generation >= 3 then
+        ''
+          ${compositor} &
+          sleep 8
+          kill $!
+          exit 1
+        ''
+      else
+        ''
+          [ ! -e /run/minos-test-break-greeter ] || exit 1
+          exec ${compositor}
+        ''
+    );
 
   installedSystem =
     generation:
@@ -55,6 +76,9 @@ let
           services.pipewire.enable = false;
           services.upower.enable = false;
           services.power-profiles-daemon.enable = false;
+          # greetd brings these; they would only make every release bigger.
+          services.graphical-desktop.enable = lib.mkForce false;
+          services.speechd.enable = lib.mkForce false;
 
           # QEMU's disks and console.
           boot.initrd.availableKernelModules = [
@@ -68,27 +92,71 @@ let
 
           environment.systemPackages = [ pkgs.jq ];
           environment.etc."minos-test-generation".text = "${toString generation}\n";
+
+          # Stand-ins for the greeter and for the first-boot GUI's compositor (no COSMIC here).
+          services.greetd.enable = true;
+          services.greetd.settings.default_session.command = "${greeter generation}";
+          nixpkgs.overlays = [
+            (_: _: {
+              cosmic-comp = pkgs.writeShellScriptBin "cosmic-comp" "exec ${compositor}";
+            })
+          ];
+          minos.bareMetal.bootHealthTimeoutSec = 90;
         }
-        # Generation 3 is a bad update: it boots, but never reaches boot-complete.target.
-        (lib.mkIf (generation == 3) {
-          systemd.services.minos-test-broken = {
-            requiredBy = [ "boot-complete.target" ];
-            before = [ "boot-complete.target" ];
-            serviceConfig.Type = "oneshot";
-            script = "exit 1";
+        # Generations 3 and 4 are bad updates: the greeter crash-loops.
+        (lib.mkIf (generation >= 3) {
+          systemd.services.greetd = {
+            startLimitIntervalSec = 0;
+            serviceConfig = {
+              Restart = lib.mkForce "always";
+              RestartSec = 1;
+            };
           };
+        })
+        # Generation 3 writes state, and its second boot never reaches a verdict.
+        (lib.mkIf (generation == 3) {
+          systemd.services.minos-test-attempts = {
+            requiredBy = [ "boot-complete.target" ];
+            before = [
+              "minos-boot-check.service"
+              "boot-complete.target"
+            ];
+            serviceConfig.Type = "oneshot";
+            script = ''
+              cd /var/lib/uxp
+              echo from-gen3 > state-file
+              echo attempt >> gen3-only
+              sync
+              [ "$(wc -l < gen3-only)" != 2 ] || exec sleep infinity
+            '';
+          };
+        })
+        # Generation 4 additionally fails in the initrd the first time.
+        (lib.mkIf (generation == 4) {
+          boot.initrd.systemd.services.uxp-boot.serviceConfig.ExecStartPre =
+            "/bin/sh -c 'test -e /sysroot/mnt/state/initrd-failed-once || { touch /sysroot/mnt/state/initrd-failed-once; sync; exit 1; }'";
         })
       ];
     };
 
   release =
     generation:
+    let
+      inherit (installedSystem generation) config;
+    in
     import ../lib/release-builder.nix {
       inherit pkgs lib uxpBoot generation;
-      bareMetalConfig = (installedSystem generation).config;
+      # Test instrumentation makes the kernel panic on an initrd failure; boot as shipped instead.
+      bareMetalConfig = config // {
+        boot = config.boot // {
+          kernelParams = lib.filter (
+            p: p != "panic=1" && p != "boot.panic_on_fail"
+          ) config.boot.kernelParams;
+        };
+      };
       keepBlobs = false;
     };
-  releases = lib.genAttrs [ "1" "2" "3" ] (n: release (lib.toInt n));
+  releases = lib.genAttrs [ "1" "2" "3" "4" ] (n: release (lib.toInt n));
 
   # One disk holding the repository as it looked after each publish, plus tampered copies of the
   # second. The publisher seed is generated here and never leaves the build directory.
@@ -108,7 +176,8 @@ let
           uxp-boot publish --repo "$TMPDIR/repo" --store-root /nix/store \
             --paths-file "$1" --uki "$2" --rescue-uki "$3" --gen "$4" \
             --channel stable --arch ${system} --seed "$TMPDIR/keys/publisher.seed"
-          cp -a "$TMPDIR/repo" "$TMPDIR/image/g$4"
+          # Hard links: publishing replaces files by renaming, and tampering below copies first.
+          cp -al "$TMPDIR/repo" "$TMPDIR/image/g$4"
         }
         ${lib.concatMapStrings (
           n:
@@ -118,16 +187,18 @@ let
           ''
             publish ${r.closure}/store-paths ${r.uki} ${r.rescueUki} ${n}
           ''
-        ) [ "1" "2" "3" ]}
+        ) [ "1" "2" "3" "4" ]}
         cp ${releases."1".systemdBootEfi} "$TMPDIR/image/g1/ukis/systemd-boot${releases."1".efiArch}.efi"
 
-        cp -a "$TMPDIR/image/g2" "$TMPDIR/image/bad-uki"
+        cp -al "$TMPDIR/image/g2" "$TMPDIR/image/bad-uki"
+        cp --remove-destination "$TMPDIR/image/g2/ukis/minos-gen2.efi" "$TMPDIR/image/bad-uki/ukis/"
         chmod u+w "$TMPDIR/image/bad-uki/ukis/minos-gen2.efi"
         echo tampered >> "$TMPDIR/image/bad-uki/ukis/minos-gen2.efi"
 
-        cp -a "$TMPDIR/image/g2" "$TMPDIR/image/bad-signature"
+        cp -al "$TMPDIR/image/g2" "$TMPDIR/image/bad-signature"
         head="$TMPDIR/image/bad-signature/channels/${system}/stable.json"
         jq '.latest_generation = 4 | .release.statement.generation = 4' "$head" > head.json
+        rm "$head"
         cp head.json "$head"
 
         mkdir -p "$out"
@@ -201,6 +272,7 @@ pkgs.testers.nixosTest {
     import json
     import os
     import re
+    import select
 
     SECURE_BOOT = ${if secureBoot then "True" else "False"}
     STATE = "/var/lib/uxp"
@@ -212,18 +284,45 @@ pkgs.testers.nixosTest {
         return json.loads(target.succeed("cat /mnt/state/cache/uxp/db/watermark.json"))
 
 
+    def unlock():
+        if not SECURE_BOOT:
+            target.wait_for_console_text("Please enter passphrase for disk", timeout=600)
+            target.send_chars(recovery_key + "\n")
+
+
     def boot(generation, first=False):
         # On the first Secure Boot start systemd-boot enrols the keys and resets the machine.
         target.start(allow_reboot=first and SECURE_BOOT)
-        if not first and not SECURE_BOOT:
-            target.wait_for_console_text("Please enter passphrase for disk", timeout=600)
-            target.send_chars(recovery_key + "\n")
+        if not first:
+            unlock()
+        check_booted(generation)
+
+
+    def check_booted(generation):
         target.wait_for_unit("multi-user.target")
         # Returns once no boot job is pending, so blessing has had its chance to run.
         target.execute("systemctl is-system-running --wait")
         target.succeed(f"grep -qw minos.gen={generation} /proc/cmdline")
         target.succeed(f"grep -qx {generation} /etc/minos-test-generation")
         target.succeed("mkdir -p /run/repo && mount -o ro /dev/disk/by-id/virtio-repo /run/repo")
+
+
+    def reconnect():
+        # The guest rebooted by itself: drop what earlier boots sent on the root shell's socket.
+        shell = target.shell
+        assert shell
+        while select.select([shell], [], [], 0)[0]:
+            shell.recv(4096)
+        target.connected = False
+        target.connect()
+
+
+    def wait_for_reboot(message):
+        target.wait_for_console_text(f"minos-boot: {message}.*; rebooting", timeout=900)
+
+
+    def verdict(generation):
+        return target.succeed(f"cat /mnt/state/boot-failures/generation-{generation}.log")
 
 
     def assert_blessed(generation):
@@ -257,6 +356,14 @@ pkgs.testers.nixosTest {
         target.succeed("pgrep -f '^@uxp-casd'")
         assert_blessed(1)
 
+    with subtest("the health check passes on the first-boot GUI"):
+        target.succeed("grep -qx 0 /proc/sys/kernel/panic")
+        target.succeed("systemctl start minos-boot-check.service", timeout=300)
+        target.succeed("pgrep -u minos-setup -f wayland-0")
+        # From here on this device has been set up: the normal greeter.
+        target.succeed("mkdir -p /mnt/state/persist/current/var/lib/minos")
+        target.succeed("touch /mnt/state/persist/current/var/lib/minos/setup-complete")
+
     with subtest("the first-boot key is retired and the recovery key opens the disk"):
         target.succeed("test -e /dev/tpmrm0")
         target.succeed(f"test ! -e {ESP}/.firstboot-tpm2.key")
@@ -288,6 +395,19 @@ pkgs.testers.nixosTest {
         boot(2)
         assert_blessed(2)
         target.succeed(f"grep -qx from-gen1 {STATE}/state-file")
+        target.succeed("journalctl -b -u minos-boot-check | grep -q 'login screen stable'")
+        # Counted boot: panics still reboot.
+        target.succeed("grep -qx 60 /proc/sys/kernel/panic")
+
+    with subtest("a blessed generation whose check later fails is not rebooted"):
+        boot_id = target.succeed("cat /proc/sys/kernel/random/boot_id")
+        target.succeed("touch /run/minos-test-break-greeter && systemctl stop boot-complete.target")
+        target.succeed("systemctl restart greetd.service || true")
+        target.fail("systemctl restart minos-boot-check.service")
+        target.succeed("systemctl restart minos-boot-guard.service")
+        target.wait_until_succeeds("journalctl -b | grep -q 'not rebooting: generation 2 is already blessed'")
+        assert target.succeed("cat /proc/sys/kernel/random/boot_id") == boot_id
+        target.succeed("rm /run/minos-test-break-greeter && systemctl restart greetd.service")
 
     with subtest("older generations are refused"):
         out = target.succeed("minos-updater pull --source /run/repo/g1")
@@ -299,30 +419,28 @@ pkgs.testers.nixosTest {
         )
         assert watermark()["watermark"] == 2, watermark()
 
-    with subtest("a failing generation 3 is never blessed"):
+    with subtest("a crash-looping or hanging generation 3 falls back to 2 by itself"):
         target.succeed("minos-updater pull --source /run/repo/g3")
         target.succeed(f"echo after-staging > {STATE}/after-staging")
         target.shutdown()
-        for attempt in [1, 2, 3]:
-            boot(3)
-            target.succeed("systemctl is-failed minos-test-broken.service")
-            assert watermark()["blessed_generation"] == 2, watermark()
-            target.succeed(f"ls {ESP} | grep -qx 'minos-gen3+{3 - attempt}-{attempt}.efi'")
-            if attempt == 1:
-                target.succeed(f"echo from-gen3 > {STATE}/state-file")
-                target.succeed(f"echo from-gen3 > {STATE}/gen3-only")
-            else:
-                # The failed generation keeps its own state between its attempts.
-                target.succeed(f"grep -qx from-gen3 {STATE}/gen3-only")
-            target.shutdown()
-
-    with subtest("boot counting falls back to generation 2 and restores its state"):
-        boot(2)
+        target.start(allow_reboot=True)
+        for failure in ["boot-complete.target failed", "no verdict", "boot-complete.target failed"]:
+            unlock()
+            wait_for_reboot(f"generation 3 failed .{failure}")
+        unlock()
+        reconnect()
+        check_booted(2)
         assert_blessed(2)
         target.succeed(f"grep -qx from-gen1 {STATE}/state-file")
         target.succeed(f"grep -qx after-staging {STATE}/after-staging")
         target.succeed(f"test ! -e {STATE}/gen3-only")
-        target.succeed("grep -qx from-gen3 /mnt/state/persist/failed-3/var/lib/uxp/gen3-only")
+        failed = "/mnt/state/persist/failed-3/var/lib/uxp"
+        target.succeed(f"grep -qx from-gen3 {failed}/state-file")
+        target.succeed(f"test $(wc -l < {failed}/gen3-only) = 3")
+        log = verdict(3)
+        for attempt in [1, 2, 3]:
+            assert f"boot attempt {attempt}:" in log, log
+        assert "did not stay up" in log, log
 
     with subtest("state written after the rollback survives two reboots"):
         target.succeed(f"echo after-rollback > {STATE}/after-rollback")
@@ -334,5 +452,42 @@ pkgs.testers.nixosTest {
         # The failed release stays refused; it must not be staged again.
         out = target.succeed("minos-updater pull --source /run/repo/g3")
         assert "up-to-date" in out, out
+
+    with subtest("a blessed boot with a failing check stays up"):
+        target.succeed("grep -qx 0 /proc/sys/kernel/panic")
+        target.succeed("touch /run/minos-test-break-greeter && systemctl restart greetd.service || true")
+        target.fail("systemctl start boot-complete.target")
+        target.succeed("systemctl restart minos-boot-guard.service && sleep 20")
+        target.fail("journalctl -b | grep -q 'minos-boot: generation'")
+        target.succeed("rm /run/minos-test-break-greeter")
+
+    with subtest("generation 4: initrd failure reboots; a logged-in user is not rebooted"):
+        target.succeed("minos-updater pull --source /run/repo/g4")
+        target.shutdown()
+        target.start(allow_reboot=True)
+        unlock()
+        wait_for_reboot("generation 4 failed in the initrd")
+        unlock()
+        reconnect()
+        target.wait_for_unit("multi-user.target")
+        target.succeed("grep -qw minos.gen=4 /proc/cmdline")
+        target.succeed("systemd-run -p PAMName=login -p User=root -E XDG_SESSION_CLASS=user sleep infinity")
+        target.wait_until_succeeds("loginctl list-sessions --no-legend | grep -w root", timeout=60)
+        boot_id = target.succeed("cat /proc/sys/kernel/random/boot_id")
+        target.wait_until_succeeds(
+            "journalctl -b | grep -q 'generation 4 failed .*a user is logged in'", timeout=600
+        )
+        assert target.succeed("cat /proc/sys/kernel/random/boot_id") == boot_id
+        assert watermark()["blessed_generation"] == 2, watermark()
+        # The user reboots; the third attempt fails unattended and generation 2 returns.
+        target.shutdown()
+        target.start(allow_reboot=True)
+        unlock()
+        wait_for_reboot("generation 4 failed .boot-complete.target failed")
+        unlock()
+        reconnect()
+        check_booted(2)
+        assert_blessed(2)
+        assert "a user is logged in" in verdict(4)
   '';
 }
