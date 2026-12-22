@@ -172,6 +172,9 @@ let
     must cat /run/minos/uxp-pairing-peers
     must busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
       org.freedesktop.Notifications GetServerInformation
+    refused mv .local/share/minos-apps .local/share/minos-apps.moved
+    refused touch .local/share/minos-apps/org.mozilla.firefox/probe
+    must mkdir -p .local/share/minos-apps/ai.storyteller.probe
     must bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev true
     must python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).bind(("0.0.0.0", 0))'
     must python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("'"$XDG_RUNTIME_DIR"'/uxp-agent.sock")'

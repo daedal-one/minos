@@ -17,6 +17,7 @@ let
     "%h/.config/mozilla"
     "%h/.config/chromium"
     "%h/.var/app"
+    "%h/.local/share/minos-apps/org.mozilla.firefox"
     "%h/.local/share/keyrings"
     "%h/.config/minos"
     # The session bus and the user manager would run commands outside the sandbox.
@@ -51,7 +52,7 @@ let
     cd "$HOME"
     mkdir -p .config/autostart .config/systemd .config/environment.d .config/fish .config/cosmic \
       .config/mozilla .config/chromium .config/minos .local/bin .local/share/applications \
-      .local/share/dbus-1 .local/share/systemd
+      .local/share/dbus-1 .local/share/systemd .local/share/minos-apps/org.mozilla.firefox
     mkdir -p -m 0700 .ssh .gnupg
     # bash reads only the first of these three, so a new one must not hide ~/.profile.
     if [ ! -e .bash_profile ] && [ ! -L .bash_profile ] && [ ! -e .bash_login ]; then
@@ -373,7 +374,12 @@ in
           # %t holds its control socket. The mounted directories below $HOME cannot be renamed,
           # which would otherwise move the protected paths out of the way.
           ReadWritePaths = [ "%h" "%t" ];
-          BindPaths = [ "%h/.config" "%h/.local" "%h/.local/share" ];
+          BindPaths = [
+            "%h/.config"
+            "%h/.local"
+            "%h/.local/share"
+            "%h/.local/share/minos-apps"
+          ];
           InaccessiblePaths = map (p: "-${p}") agentHidden;
           ReadOnlyPaths = map (p: "-${p}") agentReadOnly;
           Environment = [
