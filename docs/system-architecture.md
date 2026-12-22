@@ -224,3 +224,36 @@ Updates are distributed directly over your personal UXP fabric (`~/UXP-Shared/os
    ./scripts/publish-update.sh --gen 2 --remote carlo@dsh-dev
    ```
    Paired MinOS machines discover the new generation automatically over `uxp-agent.sock` / `/uxp` (`minos-updater.timer` or **Check & Update** in `cosmic-applet-uxp`), verify the OS Release Publisher's `ML-DSA-65` signature, delta-fetch only changed CAS blobs, reflink-checkpoint `/persist/gen-<N>`, locally PE-sign the UKI with their own `db.key`, and stage `/boot/EFI/Linux/minos-gen<N+1>+3.efi` for atomic activation on next reboot.
+
+---
+
+## 8. Browser Policies and Applications
+
+### 8.1 Firefox policies
+
+Firefox reads exactly one policy file on Linux: if `/etc/firefox/policies/policies.json` exists, it
+is used **instead of** `distribution/policies.json` inside the package (no merging). The store is
+read-only, so MinOS provides two layers:
+
+1. **Image build time:** `minos.browser.policies` (or `programs.firefox.policies`), merged over the
+   MinOS defaults (telemetry and studies off, no default-browser prompt, no sponsored content).
+2. **Running system:** root-owned `*.json` files, each `{"policies": {…}}`, in
+   `/mnt/state/persist/current/etc/minos/firefox-policies.d/` (bare metal) or
+   `/etc/minos/firefox-policies.d/` (VMs, lost at reboot). `minos-firefox-policies.service` merges
+   them in name order into `/run/minos-firefox/policies.json`, which the `/etc` path links to. Apply
+   with `sudo systemctl restart minos-firefox-policies` and restart Firefox. Objects merge key by
+   key, arrays and values are replaced, and invalid files are skipped with a journal message.
+   `about:policies` shows the result.
+
+This is a local mechanism, not device management: nothing distributes or attests these files. On
+bare metal they are part of `persist/current`, so update checkpoints and rollback include them.
+
+No extension is installed by default. To add uBlock Origin, an administrator can supply an
+`ExtensionSettings` policy (it downloads from addons.mozilla.org).
+
+### 8.2 Flatpak
+
+`minos-flathub.service` adds the Flathub remote once the network is reachable and retries until it
+succeeds. On bare metal `/var/lib/flatpak` and `/var/lib/flatpak-cache` are bind mounts from
+`/mnt/state/flatpak{,-cache}`, outside `persist/current`: apps are neither copied into update
+checkpoints nor reverted by rollback.

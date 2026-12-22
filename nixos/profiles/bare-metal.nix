@@ -70,7 +70,17 @@ in
     };
     voice.enable = lib.mkDefault true;
   };
-  minos.craftApps.enable = lib.mkDefault false;
+  # The adapted COSMIC forks pinned in flake.nix (compiled at image build time).
+  minos.craftApps = {
+    enable = lib.mkDefault true;
+    source = lib.mkDefault "flake-pinned";
+    apps = lib.mkDefault [ "pdfcraft" "vectorcraft" "photocraft" "wordcraft" ];
+  };
+  minos.agentShell.enable = lib.mkDefault true;
+  minos.appStore.enable = lib.mkDefault true;
+  minos.browser.enable = lib.mkDefault true;
+  # VA-API on Intel (AMD's driver ships with Mesa).
+  hardware.graphics.extraPackages = lib.optionals isx86 [ pkgs.intel-media-driver ];
 
   environment.sessionVariables = {
     COSMIC_DATA_CONTROL_ENABLED = "1";
