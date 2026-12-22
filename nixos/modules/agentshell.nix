@@ -91,7 +91,8 @@ in
       pkgs.cosmic-comp
       pkgs.udisks2
       pkgs.mpv
-      cfg.browserPackage
+      # Not the browser: it only hosts the shell UI (the launcher uses its store path), so it
+      # stays out of the application menus.
       cfg.sessionPackage
       sessionLauncher
       pkgs.wl-clipboard
