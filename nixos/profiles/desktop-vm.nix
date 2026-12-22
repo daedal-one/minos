@@ -23,6 +23,9 @@ in
   # Toggle to true when building with Craft apps included (adds Rust build time on first build)
   minos.craftApps.enable = lib.mkDefault false;
 
+  minos.appStore.enable = lib.mkDefault true;
+  minos.browser.enable = lib.mkDefault true;
+
   # Software/virtio-gpu Wayland compatibility inside QEMU VMs (HVF & TCG)
   environment.sessionVariables = {
     WLR_NO_HARDWARE_CURSORS = "1";

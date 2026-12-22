@@ -560,6 +560,35 @@ in
       "d /run/minos-setup/home 0700 minos-setup minos-setup -"
     ];
 
+    # The greeter keeps the last user and session in its home, which the tmpfs root would lose.
+    # nofail: without the mount the greeter just starts with an empty home.
+    systemd.services.minos-greeter-state = {
+      description = "Prepare the persistent cosmic-greeter state directory";
+      unitConfig = {
+        DefaultDependencies = false;
+        RequiresMountsFor = "/mnt/state";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      # System UIDs are reassigned on each boot of a tmpfs root and may move between releases.
+      script = ''
+        install -d -m 0750 /mnt/state/cosmic-greeter
+        chown -R cosmic-greeter:cosmic-greeter /mnt/state/cosmic-greeter
+      '';
+    };
+    fileSystems."/var/lib/cosmic-greeter" = {
+      device = "/mnt/state/cosmic-greeter";
+      fsType = "none";
+      options = [
+        "bind"
+        "nofail"
+        "x-systemd.before=local-fs.target"
+        "x-systemd.requires=minos-greeter-state.service"
+      ];
+    };
+
     # One-time privileged systemd-homed user provisioning daemon gated on `!setup-complete`.
     systemd.services.minos-setupd = {
       description = "MinOS First-Boot Graphical Account Provisioning Socket Daemon";

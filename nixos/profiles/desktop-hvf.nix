@@ -67,6 +67,12 @@ in
     "wordcraft"
   ];
 
+  # AgentShell as a second session next to COSMIC, app store and browser. No persistence here:
+  # Flatpak installs last until the VM shuts down.
+  minos.agentShell.enable = lib.mkDefault true;
+  minos.appStore.enable = lib.mkDefault true;
+  minos.browser.enable = lib.mkDefault true;
+
   # Hardware-independent Wayland/Mesa flags for virtio-gpu inside QEMU (HVF & KVM).
   environment.sessionVariables = {
     WLR_NO_HARDWARE_CURSORS = "1";
