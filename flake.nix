@@ -448,6 +448,13 @@
         minos-boot = import ./nixos/tests/minos-boot.nix {
           inherit pkgs self;
         };
+        minos-update = import ./nixos/tests/minos-update.nix {
+          inherit pkgs self;
+        };
+        minos-update-secureboot = import ./nixos/tests/minos-update.nix {
+          inherit pkgs self;
+          secureBoot = true;
+        };
       });
 
       devShells = forAllSystems (pkgs: {
