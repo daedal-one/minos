@@ -56,6 +56,66 @@ fn write_agent_mcp_config(
         .map(|_| ())
 }
 
+/// The `minosd` socket as an agent's processes see it.
+fn agent_socket_as_seen(socket: &Path) -> PathBuf {
+    if minos_sandbox::unsandboxed() {
+        socket.to_path_buf()
+    } else {
+        PathBuf::from(minos_sandbox::MINOSD_SOCKET)
+    }
+}
+
+/// What may be handed to a desktop app, which runs with the user's rights: a web address for the
+/// browser, else a file that really lies in the bubble's workspace or on removable media. The
+/// target may come from an agent, so it can be neither an option nor a link elsewhere.
+fn native_app_argument(app_id: &str, target: &str, workspace: &Path) -> Result<String, RpcError> {
+    let refused = |why: &str| RpcError::new(INVALID_PARAMS, format!("target '{target}' {why}"));
+    if app_id == "chromium" {
+        return if target.starts_with("http://") || target.starts_with("https://") {
+            Ok(format!("--app={target}"))
+        } else {
+            Err(refused("is not a web address"))
+        };
+    }
+    // A terminal would run what it is given.
+    if app_id == "cosmic-term" {
+        return Err(refused("cannot be given to a terminal"));
+    }
+    let path = workspace.join(target);
+    if target.starts_with('-')
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(refused("is not a plain path"));
+    }
+    // The file may not exist yet; its directory must.
+    let real = fs::canonicalize(&path)
+        .or_else(|e| match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) if fs::symlink_metadata(&path).is_err() => {
+                fs::canonicalize(dir).map(|dir| dir.join(name))
+            }
+            _ => Err(e),
+        })
+        .map_err(|_| refused("does not exist"))?;
+    let allowed = [workspace, Path::new("/run/media"), Path::new("/media")]
+        .iter()
+        .any(|root| fs::canonicalize(root).is_ok_and(|root| real.starts_with(root)));
+    if !allowed {
+        return Err(refused("is outside the workspace"));
+    }
+    Ok(real.to_string_lossy().into_owned())
+}
+
+/// The private `$HOME` of one of a bubble's sandboxes, never shared with another bubble.
+fn agent_state_dir(bubble_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let homes = bubble_dir.join("agent-home");
+    ensure_dir_0700(&homes)?;
+    let home = homes.join(name);
+    ensure_dir_0700(&home)?;
+    Ok(home)
+}
+
 /// Persisted JSON schema stored at `<data_dir>/state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
@@ -238,7 +298,7 @@ impl MinosStateStore {
                 &authority,
                 &sdir,
                 &bubble.bubble_id,
-                &minosd_socket_hint,
+                &agent_socket_as_seen(&minosd_socket_hint),
                 bubble.lease_ids.first().map(String::as_str),
             );
 
@@ -642,7 +702,7 @@ impl MinosStateStore {
             &self.authority,
             &sdir,
             &bubble_id,
-            &self.minosd_socket_hint,
+            &agent_socket_as_seen(&self.minosd_socket_hint),
             lease_ids.first().map(String::as_str),
         );
         if let Ok(ts) = TraceStore::open(&bubble_id, &bdir) {
@@ -2114,6 +2174,8 @@ impl MinosStateStore {
             self.check_bubble_scope(role, bid)?;
         }
 
+        // An agent's shell is confined to the bubble it belongs to.
+        let mut sandbox = None;
         let (pty_id, resolved_room, resolved_cwd, resolved_title) = {
             let guard = self.inner.lock().expect("store mutex poisoned");
             let pty_id = mint_prefixed_id("pty");
@@ -2127,6 +2189,11 @@ impl MinosStateStore {
                 let dir = cwd
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(&b.workspace_dir));
+                if !role.is_trusted_ui() && !minos_sandbox::unsandboxed() {
+                    let bdir = bubble_base_dir(&self.data_dir, &b.room_id, &b.bubble_id);
+                    let home = agent_state_dir(&bdir, "shell").map_err(io_to_rpc)?;
+                    sandbox = Some(minos_sandbox::Sandbox::new(&b.workspace_dir, home));
+                }
                 (
                     pty_id,
                     b.room_id.clone(),
@@ -2153,6 +2220,7 @@ impl MinosStateStore {
             .pty_manager
             .spawn(PtySpawnSpec {
                 agent_owned: !role.is_trusted_ui(),
+                sandbox,
                 pty_id: pty_id.clone(),
                 room_id: resolved_room,
                 bubble_id: bubble_id.map(ToString::to_string),
@@ -2428,6 +2496,9 @@ impl MinosStateStore {
                 "MINOS_AGENT_TOKEN".to_string(),
                 self.authority.agent_token(&b.bubble_id),
             );
+            hreq.state_dir = Some(agent_state_dir(&bdir, b.harness.as_str()).map_err(io_to_rpc)?);
+            hreq.agent_socket = Some(crate::server::agent_socket_path(&self.minosd_socket_hint))
+                .filter(|path| path.exists());
             hreq.extra_env.insert(
                 "MINOSD_SOCKET".to_string(),
                 self.minosd_socket_hint.to_string_lossy().into_owned(),
@@ -2748,19 +2819,12 @@ impl MinosStateStore {
         spawn_os_process: bool,
     ) -> Result<NativeAppSession, RpcError> {
         let catalog = self.list_native_apps();
+        // These run outside any sandbox, so only the catalog's programs ever start.
         let desc = catalog
             .iter()
             .find(|a| a.app_id == app_id)
             .cloned()
-            .unwrap_or(NativeAppDescriptor {
-                app_id: app_id.to_string(),
-                name: app_id.to_string(),
-                summary: "Applicazione desktop Wayland".to_string(),
-                category: "system".to_string(),
-                exec_program: app_id.to_string(),
-                supports_mcp: false,
-                default_slot: NativeStageSlot::SplitDetail,
-            });
+            .ok_or_else(|| RpcError::new(ERR_NOT_FOUND, format!("unknown app '{app_id}'")))?;
 
         let mut guard = self.inner.lock().expect("store mutex poisoned");
         let resolved_bubble_id = if let Some(bid) = bubble_id {
@@ -2799,11 +2863,11 @@ impl MinosStateStore {
         if let Some(ref t) = target
             && !t.trim().is_empty()
         {
-            if desc.app_id == "chromium" && (t.starts_with("http://") || t.starts_with("https://")) {
-                exec_args.push(format!("--app={t}"));
-            } else {
-                exec_args.push(t.clone());
-            }
+            exec_args.push(native_app_argument(
+                &desc.app_id,
+                t,
+                Path::new(&bubble.workspace_dir),
+            )?);
         }
 
         let wayland_active = std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -2995,6 +3059,17 @@ impl MinosStateStore {
         source_path: &Path,
         volume_id: Option<&str>,
     ) -> Result<Value, RpcError> {
+        // A link an agent left in a workspace must not pick which of the user's files is copied.
+        let rooms = self.data_dir.join("rooms");
+        if let Ok(rest) = source_path.strip_prefix(&rooms)
+            && fs::canonicalize(source_path).ok()
+                != fs::canonicalize(&rooms).ok().map(|r| r.join(rest))
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "source path goes through a link inside a workspace",
+            ));
+        }
         if !source_path.is_file() {
             return Err(RpcError::new(
                 ERR_NOT_FOUND,

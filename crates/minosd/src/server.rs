@@ -187,8 +187,14 @@ impl Drop for MinosdServerHandle {
         }
         if let Some(ref sock) = self.unix_socket_path {
             let _ = std::fs::remove_file(sock);
+            let _ = std::fs::remove_file(agent_socket_path(sock));
         }
     }
+}
+
+/// The socket sandboxes get, beside `socket`: it knows agent tokens only.
+pub fn agent_socket_path(socket: &std::path::Path) -> PathBuf {
+    socket.with_file_name("minosd-agent.sock")
 }
 
 /// Start both the secure Unix-domain-socket listener and the loopback HTTP/1.1 + WebSocket
@@ -220,10 +226,14 @@ pub async fn spawn_server(
         std_listener.set_nonblocking(true)?;
         store.authority().install_ui_secret(sock_path)?;
         let uds_listener = UnixListener::from_std(std_listener)?;
+        let agent_listener = bind_secure_unix_listener(&agent_socket_path(sock_path))?;
+        agent_listener.set_nonblocking(true)?;
+        let agent_listener = UnixListener::from_std(agent_listener)?;
 
-        let uds_store = Arc::clone(&store);
-        let mut uds_shutdown = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
+        for (uds_listener, agents_only) in [(uds_listener, false), (agent_listener, true)] {
+            let uds_store = Arc::clone(&store);
+            let mut uds_shutdown = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = uds_shutdown.changed() => {
@@ -236,7 +246,8 @@ pub async fn spawn_server(
                             Ok((stream, _)) => {
                                 let conn_store = Arc::clone(&uds_store);
                                 tokio::spawn(async move {
-                                    let _ = handle_unix_connection(stream, conn_store).await;
+                                    let _ =
+                                        handle_unix_connection(stream, conn_store, agents_only).await;
                                 });
                             }
                             Err(_) => break,
@@ -245,6 +256,7 @@ pub async fn spawn_server(
                 }
             }
         }));
+        }
     }
 
     // 3. Background mtime watcher syncing external `cosmic-settings` RON edits into `minosd` + `AgentShell`
@@ -318,6 +330,7 @@ pub async fn spawn_server(
 async fn handle_unix_connection(
     stream: UnixStream,
     store: Arc<MinosStateStore>,
+    agents_only: bool,
 ) -> io::Result<()> {
     // Verify peer effective UID matches daemon UID (`SO_PEERCRED` / `LOCAL_PEERCRED`).
     #[cfg(unix)]
@@ -337,7 +350,8 @@ async fn handle_unix_connection(
     let mut line = String::new();
 
     let mut role = PeerRole::Anonymous;
-    let mut role_locked_to_agent = false;
+    // On the agent socket the UI role is refused from the start.
+    let mut role_locked_to_agent = agents_only;
     let mut subscription: Option<(String, Vec<String>, tokio::sync::broadcast::Receiver<DaemonEvent>)> =
         None;
 
@@ -545,7 +559,7 @@ fn authenticate_session(
             let next = PeerRole::AgentMcp {
                 bubble_id: bubble_id.clone(),
             };
-            if *role_locked_to_agent && *role != next {
+            if matches!(role, PeerRole::AgentMcp { .. }) && *role != next {
                 return Err(refused("agent connection cannot switch bubble_id once locked"));
             }
             *role = next;
