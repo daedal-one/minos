@@ -547,6 +547,9 @@ in
     (modulesPath + "/installer/cd-dvd/installation-cd-minimal.nix")
   ];
 
+  # The update VM test (nixos/tests/minos-update.nix) runs this same installer.
+  system.build.minosInstall = minosInstallBin;
+
   networking.hostName = "minos-installer";
   networking.networkmanager.enable = true;
   networking.wireless.enable = lib.mkForce false;

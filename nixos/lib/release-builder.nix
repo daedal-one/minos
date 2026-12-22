@@ -7,6 +7,9 @@
   uxpBoot,
   generation ? 1,
   publisherSeedFile ? null,
+  # The blobs are a full copy of the closure; publishing rebuilds them, so callers that only
+  # need the root CID (the update VM test) can leave them out of the store.
+  keepBlobs ? true,
 }:
 let
   system = pkgs.stdenv.hostPlatform.system;
@@ -35,12 +38,13 @@ let
         nativeBuildInputs = [ uxpBoot ];
       }
       ''
-        mkdir -p "$out/blobs"
+        BLOBS="${if keepBlobs then "$out/blobs" else "$TMPDIR/blobs"}"
+        mkdir -p "$out" "$BLOBS"
         cp "${closure}/store-paths" "$out/store-paths"
         uxp-boot build-erofs \
           --store-root /nix/store \
           --paths-file "${closure}/store-paths" \
-          --blobs "$out/blobs" \
+          --blobs "$BLOBS" \
           --out "$out/os.erofs" > "$out/root-cid"
         tr -d '\n' < "$out/root-cid" > "$out/root-cid.clean"
         mv "$out/root-cid.clean" "$out/root-cid"
