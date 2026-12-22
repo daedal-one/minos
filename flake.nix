@@ -455,6 +455,9 @@
           inherit pkgs self;
           secureBoot = true;
         };
+        service-sandbox = import ./nixos/tests/service-sandbox.nix {
+          inherit pkgs self;
+        };
       });
 
       devShells = forAllSystems (pkgs: {
