@@ -112,10 +112,10 @@ let
       };
     }
   );
+  setupPending = "[ ! -e /mnt/state/persist/current/var/lib/minos/setup-complete ] && ! ls /var/lib/systemd/home/*.identity >/dev/null 2>&1";
   selectGreetdConfig = pkgs.writeShellScript "minos-select-greetd-config" ''
     set -euo pipefail
-    if [ ! -e /mnt/state/persist/current/var/lib/minos/setup-complete ] && \
-       ! ls /var/lib/systemd/home/*.identity >/dev/null 2>&1; then
+    if ${setupPending}; then
       ln -sfn ${firstbootGreetdToml} /run/minos-greetd.toml
     else
       ln -sfn ${normalGreetdToml} /run/minos-greetd.toml
@@ -123,6 +123,8 @@ let
   '';
 in
 {
+  imports = [ (import ./boot-health.nix { inherit setupPending; }) ];
+
   options.minos.bareMetal = {
     enable = lib.mkEnableOption "MinOS bare-metal verified boot, two-partition storage, and encrypted home profiles";
 
