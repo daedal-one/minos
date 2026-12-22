@@ -486,16 +486,20 @@ in
     };
 
     # Mark booted generation permanent once boot-complete.target succeeds, and prune N-2.
+    # Pulled in by systemd-bless-boot.service, which systemd generates for boot-counted entries, and
+    # ordered after the target: merely being part of it would bless a boot whose checks fail.
     systemd.services.minos-bless-boot = {
       description = "Bless current MinOS boot generation and prune retired snapshots";
-      wantedBy = [ "boot-complete.target" ];
-      before = [ "boot-complete.target" ];
+      wantedBy = [ "systemd-bless-boot.service" ];
+      before = [ "systemd-bless-boot.service" ];
       after = [
+        "boot-complete.target"
         "local-fs.target"
         "boot.mount"
         "mnt-state.mount"
       ];
       requires = [
+        "boot-complete.target"
         "boot.mount"
         "mnt-state.mount"
       ];
