@@ -63,6 +63,15 @@ pkgs.testers.nixosTest {
     # Chromium only hosts AgentShell and has no menu entry.
     machine.fail("test -e ${apps}/chromium-browser.desktop")
 
+    # AgentShell's session target brings graphical-session.target up and down again.
+    machine.succeed("loginctl enable-linger alice")
+    machine.wait_for_unit("user@1000.service")
+    machine.succeed("systemctl --user -M alice@ start minos-agentshell-session.target")
+    machine.succeed("systemctl --user -M alice@ is-active graphical-session.target")
+    machine.succeed("systemctl --user -M alice@ stop minos-agentshell-session.target")
+    machine.wait_until_fails("systemctl --user -M alice@ is-active graphical-session.target")
+    machine.fail("grep -aq yt-dlp $(command -v mpv)")
+
     machine.wait_for_unit("minos-firefox-policies.service")
     machine.succeed("jq -e .policies.DisableTelemetry /etc/firefox/policies/policies.json")
   '';
