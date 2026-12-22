@@ -365,6 +365,8 @@ pub struct PtySpawnSpec {
     pub cwd: PathBuf,
     pub command: Vec<String>,
     pub size: PtySize,
+    /// Opened on behalf of an agent role.
+    pub agent_owned: bool,
 }
 
 /// Multiplexed manager for all live PTY sessions inside `minosd`.
@@ -490,6 +492,10 @@ impl PtyManager {
             env_map.push(("MINOS_ROOM_ID".to_string(), spec.room_id.clone()));
             if let Some(bid) = &spec.bubble_id {
                 env_map.push(("MINOS_BUBBLE_ID".to_string(), bid.clone()));
+            }
+            if spec.agent_owned {
+                // Keeps `minosctl` in an agent's shell from picking up the UI secret.
+                env_map.push(("MINOS_AGENT_PTY".to_string(), "1".to_string()));
             }
 
             let mut env_cstrs = Vec::with_capacity(env_map.len());
@@ -721,6 +727,7 @@ mod tests {
 
         let session = mgr
             .spawn(PtySpawnSpec {
+                agent_owned: false,
                 pty_id: "pty_test_1".to_string(),
                 room_id: "laif".to_string(),
                 bubble_id: Some("email-davide".to_string()),

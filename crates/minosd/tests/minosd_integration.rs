@@ -3,7 +3,7 @@
 //! - RFC 6455 WebSocket handshake, framing, Ping/Pong, fragmentation, JSON-RPC & live DaemonEvents
 //! - Secure 0700/0600 Unix domain socket RPC, `minosd.subscribe`, and `AgentMcp` vs `TrustedUi`
 //! - SEP-1865 MCP Apps `*.views.localhost` strict CSP, `window.McpExtApps`, and Guest Origin Lockout
-//! - Out-of-band 128-bit `confirm_token` redaction across MCP, UDS agent peers, and `trace.jsonl`
+//! - Out-of-band 256-bit `confirm_token` redaction across MCP, UDS agent peers, and `trace.jsonl`
 //! - Organic Focus >5 bubble Sediment overflow, Hold-to-Pop rebalancing, exact Undo, & TTL expiry
 //! - Real POSIX PTY spawn, workspace CWD, environment variables, `pty.input`/`pty.output`, & reaping
 //! - `minosctl` CLI subcommands (`status`, `rooms`, `bubbles`, `send`, `pop`, `restore`, `harness`,
@@ -15,6 +15,7 @@ use minosd::protocol::{
     ERR_PROTECTED_CHROME, ERR_SANITIZATION_FAILED,
 };
 use minosd::server::WsMessage;
+use minosd::{read_ui_secret, ui_token_path};
 use minosd::{
     ApprovalDecision, CspValidator, MinosStateStore, MinosdClient, PeerRole, ServerConfig,
     compute_websocket_accept, encode_client_ws_frame, encode_client_ws_text_frame, read_ws_message,
@@ -165,8 +166,10 @@ async fn rfc6455_websocket_handshake_framing_events_and_live_pty_io() {
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {client_key}\r\n\
+         Authorization: Bearer {}\r\n\
          Sec-WebSocket-Version: 13\r\n\r\n",
-        addr.port()
+        addr.port(),
+        read_ui_secret(&ui_token_path(&tmp.path().join("rt/minosd.sock"))).unwrap()
     );
     ws.write_all(upgrade_req.as_bytes()).await.unwrap();
 
@@ -338,8 +341,13 @@ async fn sep1865_mcp_apps_views_localhost_csp_sdk_and_guest_origin_lockout() {
         ),
     )
     .await;
-    assert!(direct_resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(direct_resp.contains("window.McpExtApps"));
+    // Guest HTML is never served from the trusted origin.
+    assert!(direct_resp.starts_with("HTTP/1.1 307 Temporary Redirect"));
+    assert!(direct_resp.contains(&format!(
+        "Location: http://{view_uuid}.views.localhost:{}/frame",
+        addr.port()
+    )));
+    assert!(!direct_resp.contains("window.McpExtApps"));
 
     // 2. Guest Origin Lockout: `Host: <view_uuid>.views.localhost` CANNOT access `/api/state`, `/api/rpc`, or `/ws`!
     let blocked_state = send_raw_http(
@@ -423,7 +431,11 @@ async fn wcag_guardrails_approval_redaction_and_pop_expiry_over_unix_rpc() {
     .unwrap();
 
     let trusted = MinosdClient::new(&sock_path);
-    let agent = MinosdClient::for_agent(&sock_path, "email-davide");
+    let agent = MinosdClient::for_agent(
+        &sock_path,
+        "email-davide",
+        store.authority().agent_token("email-davide"),
+    );
 
     // Subscribe both TrustedUi and AgentMcp streams to verify event redaction!
     let mut ui_sub = trusted
@@ -484,7 +496,7 @@ async fn wcag_guardrails_approval_redaction_and_pop_expiry_over_unix_rpc() {
     assert_eq!(ok_adapt["actor"], "agent:email-davide");
     assert_eq!(ok_adapt["profile"]["styles"]["theme_mode"], "light");
 
-    // 2. Trigger consent-gated outbound action -> mints private 128-bit `confirm_token`
+    // 2. Trigger consent-gated outbound action -> mints private 256-bit `confirm_token`
     trusted
         .send_prompt("email-davide", "Send email to davide@laif.ai with Q1 report")
         .await
@@ -506,7 +518,7 @@ async fn wcag_guardrails_approval_redaction_and_pop_expiry_over_unix_rpc() {
         }
     }
     let token = ui_event_token.expect("TrustedUi subscriber must receive confirm_token");
-    assert_eq!(token.len(), 32);
+    assert_eq!(token.len(), 64);
 
     for _ in 0..6 {
         let ev = tokio::time::timeout(std::time::Duration::from_secs(2), agent_sub.next_event())
@@ -647,7 +659,7 @@ async fn minosctl_cli_subcommands_and_stdio_mcp_servers_work_end_to_end() {
     let _ = run_cli(&["ui", "rollback"]).await;
     let _ = run_cli(&["ui", "reset"]).await;
 
-    // Approval resolution via `minosctl approve <gate_id> <token>`
+    // Approval resolution via `minosctl approve <gate_id>` (the token never goes through argv)
     let _ = run_cli(&["send", "email-davide", "Place a call to Davide"]).await;
     let snap = MinosdClient::new(&sock_path)
         .get_state(Some("laif"))
@@ -658,13 +670,16 @@ async fn minosctl_cli_subcommands_and_stdio_mcp_servers_work_end_to_end() {
         .iter()
         .find(|a| a.status == minosd::ApprovalStatus::Pending)
         .unwrap();
-    let tok = pending.confirm_token.as_ref().unwrap();
-    let approve_out = run_cli(&["approve", &pending.approval_id, tok]).await;
+    let approve_out = run_cli(&["approve", &pending.approval_id]).await;
     assert!(approve_out.contains("approved"));
 
     // Spawn `minosctl mcp-genui --socket <sock> --bubble email-davide` over stdio (exact argv synthesized by minos-harness!)
     let mut child = Command::new(minosctl_bin)
         .args(["mcp-genui", "--socket", sock_str, "--bubble", "email-davide"])
+        .env(
+            "MINOS_AGENT_TOKEN",
+            store.authority().agent_token("email-davide"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

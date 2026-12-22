@@ -11,14 +11,20 @@
 //!      `GET /frame` (plus `/frame/<view_uuid>` and `/mcp-app/<view_uuid>`) with strict CSP
 //!      and an embedded `@modelcontextprotocol/ext-apps`-compatible `window.McpExtApps` SDK.
 //!    - Optional static asset serving (`--static-dir <path>`) for `AgentShell`.
+//!
+//! Every connection starts as [`PeerRole::Anonymous`] and needs a token (see [`crate::auth`]):
+//! `minosd.auth {token}` on a socket or WebSocket, `Authorization: Bearer` on HTTP.
 
+use crate::auth::TokenClaim;
 use crate::protocol::{
     ApprovalDecision, ApprovalSeverity, CatalogLensKind, DaemonEvent, ERR_NOT_FOUND,
-    ERR_PRIVILEGED_UI_ONLY, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES, METHOD_NOT_FOUND,
+    ERR_PRIVILEGED_UI_ONLY, ERR_UNAUTHENTICATED,
+    ERR_CROSS_BUBBLE_FORBIDDEN, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES, METHOD_NOT_FOUND,
     NativeStageSlot, PARSE_ERROR, PROTOCOL_VERSION, PeerRole, RpcError, RpcRequest, RpcResponse,
     TaskPriority, TaskStatus,
 };
 use crate::store::MinosStateStore;
+use crate::protocol::LensSpec;
 use crate::ui_guardrails::{CspValidator, UiCspMeta};
 use base64::Engine;
 use minos_harness::{HarnessKind, unix_now_ms};
@@ -210,12 +216,9 @@ pub async fn spawn_server(
 
     // 1. Optional secure `0700`/`0600` Unix Domain Socket listener
     if let Some(ref sock_path) = config.unix_socket_path {
-        if sock_path.starts_with("/tmp") || sock_path.starts_with("/private/tmp") {
-            // Note: allow explicit test tempdir paths ONLY when caller explicitly passed a custom
-            // tempfile directory, while `default_minosd_socket_path()` refuses `/tmp` fallback.
-        }
         let std_listener = bind_secure_unix_listener(sock_path)?;
         std_listener.set_nonblocking(true)?;
+        store.authority().install_ui_secret(sock_path)?;
         let uds_listener = UnixListener::from_std(std_listener)?;
 
         let uds_store = Arc::clone(&store);
@@ -333,7 +336,7 @@ async fn handle_unix_connection(
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
 
-    let mut role = PeerRole::TrustedUi;
+    let mut role = PeerRole::Anonymous;
     let mut role_locked_to_agent = false;
     let mut subscription: Option<(String, Vec<String>, tokio::sync::broadcast::Receiver<DaemonEvent>)> =
         None;
@@ -360,6 +363,7 @@ async fn handle_unix_connection(
                 }
                 ev_res = ev_rx.recv() => {
                     if let Ok(ev) = ev_res
+                        && ev.visible_to(&role)
                         && (topics.is_empty() || topics.iter().any(|t| t == "*" || t == &ev.topic))
                     {
                         let wire = ev.to_wire_json(Some(sub_id), &role);
@@ -467,57 +471,21 @@ async fn handle_session_rpc(
     // Handle connection-scoped `minosd.auth` and `minosd.subscribe` before general dispatch
     if req.method == "minosd.auth" {
         let id = req.id?;
-        let requested_role = req
-            .params
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("trusted_ui");
-        if requested_role == "agent_mcp" || requested_role == "agent" {
-            let Some(bid) = req
-                .params
-                .get("bubble_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return Some(RpcResponse::err(
-                    id,
-                    INVALID_PARAMS,
-                    "minosd.auth for agent_mcp requires 'bubble_id'",
-                ));
-            };
-            if *role_locked_to_agent && *role != (PeerRole::AgentMcp { bubble_id: bid.to_string() })
-            {
-                return Some(RpcResponse::err(
-                    id,
-                    ERR_PRIVILEGED_UI_ONLY,
-                    "agent connection cannot switch bubble_id once locked",
-                ));
-            }
-            *role = PeerRole::AgentMcp {
-                bubble_id: bid.to_string(),
-            };
-            *role_locked_to_agent = true;
-            return Some(RpcResponse::ok(
-                id,
-                json!({ "ok": true, "role": "agent_mcp", "bubble_id": bid }),
-            ));
-        }
-        if *role_locked_to_agent {
-            return Some(RpcResponse::err(
-                id,
-                ERR_PRIVILEGED_UI_ONLY,
-                "agent connection cannot upgrade to TrustedUi",
-            ));
-        }
-        *role = PeerRole::TrustedUi;
-        return Some(RpcResponse::ok(
-            id,
-            json!({ "ok": true, "role": "trusted_ui" }),
-        ));
+        return Some(match authenticate_session(&req.params, store, role, role_locked_to_agent) {
+            Ok(res) => RpcResponse::ok(id, res),
+            Err(err) => RpcResponse::from_rpc_error(id, err),
+        });
     }
 
     if req.method == "minosd.subscribe" {
         let id = req.id?;
+        if *role == PeerRole::Anonymous {
+            return Some(RpcResponse::err(
+                id,
+                ERR_UNAUTHENTICATED,
+                "authentication required",
+            ));
+        }
         let topics: Vec<String> = req
             .params
             .get("topics")
@@ -547,13 +515,141 @@ async fn handle_session_rpc(
     }
 }
 
+/// `minosd.auth`: the token alone decides the role. `role` / `bubble_id` params, if given,
+/// must agree with it. An agent connection stays bound to its bubble for good.
+fn authenticate_session(
+    params: &Value,
+    store: &Arc<MinosStateStore>,
+    role: &mut PeerRole,
+    role_locked_to_agent: &mut bool,
+) -> Result<Value, RpcError> {
+    let claim = params
+        .get("token")
+        .and_then(Value::as_str)
+        .and_then(|t| store.authority().authenticate(t))
+        .ok_or_else(|| RpcError::new(ERR_UNAUTHENTICATED, "missing or invalid token"))?;
+    let requested_role = params.get("role").and_then(Value::as_str);
+    let requested_bubble = params.get("bubble_id").and_then(Value::as_str);
+    let refused = |why: &str| RpcError::new(ERR_PRIVILEGED_UI_ONLY, why.to_string());
+
+    match claim {
+        TokenClaim::Agent { bubble_id } => {
+            if matches!(requested_role, Some(r) if r != "agent_mcp" && r != "agent")
+                || matches!(requested_bubble, Some(b) if b != bubble_id)
+            {
+                return Err(refused("token does not grant the requested role or bubble"));
+            }
+            if !store.has_bubble(&bubble_id) {
+                return Err(RpcError::new(ERR_UNAUTHENTICATED, "missing or invalid token"));
+            }
+            let next = PeerRole::AgentMcp {
+                bubble_id: bubble_id.clone(),
+            };
+            if *role_locked_to_agent && *role != next {
+                return Err(refused("agent connection cannot switch bubble_id once locked"));
+            }
+            *role = next;
+            *role_locked_to_agent = true;
+            Ok(json!({ "ok": true, "role": "agent_mcp", "bubble_id": bubble_id }))
+        }
+        TokenClaim::Ui => {
+            if *role_locked_to_agent {
+                return Err(refused("agent connection cannot upgrade to TrustedUi"));
+            }
+            if matches!(requested_role, Some(r) if r != "trusted_ui") {
+                return Err(refused("token does not grant the requested role"));
+            }
+            *role = PeerRole::TrustedUi;
+            Ok(json!({ "ok": true, "role": "trusted_ui" }))
+        }
+    }
+}
+
+/// Deny-by-default method gate. The trusted UI may call anything; agents only the list
+/// below, confined to their own bubble; anonymous peers only the liveness probe.
+fn authorize(
+    method: &str,
+    params: &Value,
+    store: &Arc<MinosStateStore>,
+    role: &PeerRole,
+) -> Result<(), RpcError> {
+    let own = match role {
+        PeerRole::TrustedUi => return Ok(()),
+        PeerRole::Anonymous => {
+            return Err(RpcError::new(ERR_UNAUTHENTICATED, "authentication required"));
+        }
+        PeerRole::AgentMcp { bubble_id } => bubble_id.as_str(),
+    };
+    let cross_bubble = || {
+        RpcError::new(
+            ERR_CROSS_BUBBLE_FORBIDDEN,
+            format!("agent '{own}' is confined to its own bubble"),
+        )
+    };
+    let param_bubble = params.get("bubble_id").and_then(Value::as_str);
+    match method {
+        "minosd.ping" | "minosd.health" | "minosd.status" | "minosd.state.get"
+        | "minosd.room.list" | "minosd.bubble.list" | "minosd.bubble.archive"
+        | "bubble.archive" | "minosd.bubble.send" | "minosd.task.upsert"
+        | "minosd.task.toggle" | "minosd.lens.close" | "minosd.lens.list_resources"
+        | "minosd.lens.update_context" | "minosd.approval.request" | "minosd.pty.open"
+        | "minosd.pty.input" | "minosd.pty.resize" | "minosd.pty.history"
+        | "minosd.pty.close" | "minosd.trace.list" | "minosd.ui.get" | "minosd.ui.adapt"
+        | "minosd.ui.rollback" | "minosd.cosmic.get" => Ok(()),
+        "minosd.lens.open" => {
+            if param_bubble != Some(own) {
+                return Err(cross_bubble());
+            }
+            match params.get("room_id").and_then(Value::as_str) {
+                Some(room)
+                    if !store
+                        .snapshot(role, None)
+                        .rooms
+                        .iter()
+                        .any(|r| r.room_id == room) =>
+                {
+                    Err(cross_bubble())
+                }
+                _ => Ok(()),
+            }
+        }
+        "minosd.lens.read_resource" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let mine = store.snapshot(role, None).lenses.iter().any(|l| {
+                matches!(&l.spec, LensSpec::McpApp { resource_uri, .. } if resource_uri == uri)
+            });
+            if mine { Ok(()) } else { Err(cross_bubble()) }
+        }
+        _ => Err(RpcError::new(
+            ERR_PRIVILEGED_UI_ONLY,
+            format!("'{method}' requires the trusted UI"),
+        )),
+    }
+}
+
 pub async fn dispatch_rpc(
     method: &str,
     params: &Value,
     store: &Arc<MinosStateStore>,
     role: &PeerRole,
 ) -> Result<Value, RpcError> {
+    if *role == PeerRole::Anonymous
+        && matches!(method, "minosd.ping" | "minosd.health" | "minosd.status")
+    {
+        return Ok(json!({ "ok": true, "protocol": PROTOCOL_VERSION }));
+    }
+    authorize(method, params, store, role)?;
+
     match method {
+        // Trusted UI only: a single-use code the browser UI exchanges at `POST /api/session`.
+        "minosd.ui.bootstrap" => {
+            let authority = store.authority();
+            Ok(json!({
+                "code": authority.mint_bootstrap_code(),
+                "expires_in_ms": authority.bootstrap_ttl().as_millis() as u64,
+            }))
+        }
+
         "minosd.ping" | "minosd.health" | "minosd.status" => {
             let snap = store.snapshot(role, None);
             Ok(json!({
@@ -577,7 +673,10 @@ pub async fn dispatch_rpc(
             Ok(json!(store.snapshot(role, room_filter)))
         }
 
-        "minosd.room.list" => Ok(json!({ "rooms": store.list_rooms() })),
+        "minosd.room.list" => Ok(match role {
+            PeerRole::TrustedUi => json!({ "rooms": store.list_rooms() }),
+            _ => json!({ "rooms": store.snapshot(role, None).rooms }),
+        }),
 
         "minosd.room.switch" => {
             let room_id = req_str(params, "room_id")?;
@@ -599,7 +698,10 @@ pub async fn dispatch_rpc(
 
         "minosd.bubble.list" => {
             let room_id = params.get("room_id").and_then(Value::as_str);
-            Ok(json!({ "bubbles": store.list_bubbles(room_id) }))
+            Ok(match role {
+                PeerRole::TrustedUi => json!({ "bubbles": store.list_bubbles(room_id) }),
+                _ => json!({ "bubbles": store.snapshot(role, room_id).bubbles }),
+            })
         }
 
         "minosd.bubble.create" => {
@@ -890,7 +992,9 @@ pub async fn dispatch_rpc(
 
         "minosd.lens.list_resources" => {
             let bubble_filter = match role {
-                PeerRole::TrustedUi => params.get("bubble_id").and_then(Value::as_str),
+                PeerRole::TrustedUi | PeerRole::Anonymous => {
+                    params.get("bubble_id").and_then(Value::as_str)
+                }
                 PeerRole::AgentMcp { bubble_id } => Some(bubble_id.as_str()),
             };
             Ok(json!({
@@ -916,7 +1020,7 @@ pub async fn dispatch_rpc(
         "minosd.approval.request" => {
             let bid = match role {
                 PeerRole::AgentMcp { bubble_id } => bubble_id.as_str(),
-                PeerRole::TrustedUi => req_str(params, "bubble_id")?,
+                PeerRole::TrustedUi | PeerRole::Anonymous => req_str(params, "bubble_id")?,
             };
             let title = params
                 .get("title")
@@ -1060,7 +1164,7 @@ pub async fn dispatch_rpc(
                 .get("pixel_height")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u16;
-            store.resize_pty(pty_id, cols, rows, pw, ph)?;
+            store.resize_pty(role, pty_id, cols, rows, pw, ph)?;
             Ok(json!({ "ok": true }))
         }
 
@@ -1071,12 +1175,12 @@ pub async fn dispatch_rpc(
                 .get("max_bytes")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            Ok(json!(store.pty_history(pty_id, since, max_b)?))
+            Ok(json!(store.pty_history(role, pty_id, since, max_b)?))
         }
 
         "minosd.pty.close" => {
             let pty_id = req_str(params, "pty_id")?;
-            let closed = store.pty_manager().close(pty_id);
+            let closed = store.close_pty(role, pty_id)?;
             Ok(json!({ "closed": closed }))
         }
 
@@ -1241,7 +1345,6 @@ fn opt_string(params: &Value, key: &str) -> Option<String> {
 struct ParsedHttpRequest {
     method: String,
     path: String,
-    query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -1255,7 +1358,7 @@ enum HostZone {
 
 fn classify_host_header(host_header: Option<&str>) -> HostZone {
     let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
-        return HostZone::TrustedHost;
+        return HostZone::Rejected;
     };
 
     // Strip optional `:port` (handling IPv6 `[::1]:4319` cleanly)
@@ -1291,24 +1394,50 @@ fn classify_host_header(host_header: Option<&str>) -> HostZone {
     HostZone::Rejected
 }
 
-fn is_origin_allowed_on_trusted_zone(origin: Option<&str>) -> bool {
-    let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+/// Whether `Host` names exactly the port this server listens on (DNS-rebinding defence in
+/// depth alongside [`classify_host_header`]).
+fn host_port_matches(host: &str, bound_port: u16) -> bool {
+    let port = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:").map(|(_, p)| p),
+        None => host.split_once(':').map(|(_, p)| p),
+    };
+    port.map_or(bound_port == 80, |p| p.parse() == Ok(bound_port))
+}
+
+/// A browser `Origin` must be the very origin being addressed: another port on loopback, or
+/// a guest `*.views.localhost` origin, is cross-origin. Non-browser clients send none.
+fn is_origin_allowed_on_trusted_zone(origin: Option<&str>, host: &str) -> bool {
+    let Some(orig) = origin.map(str::trim) else {
         return true;
     };
     let lower = orig.to_ascii_lowercase();
-    if lower == "minos-shell://host" {
-        return true;
-    }
-    let Some(rest) = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-    else {
-        return false;
+    lower == "minos-shell://host" || lower == format!("http://{}", host.to_ascii_lowercase())
+}
+
+/// Role granted by the request's `Authorization` header: `None` if it carries an invalid
+/// credential.
+fn http_bearer_role(req: &ParsedHttpRequest, store: &Arc<MinosStateStore>) -> Option<PeerRole> {
+    let Some(header) = req.headers.get("authorization") else {
+        return Some(PeerRole::Anonymous);
     };
-    matches!(
-        classify_host_header(Some(rest)),
-        HostZone::TrustedHost
+    let token = header.strip_prefix("Bearer ")?.trim();
+    match store.authority().authenticate(token)? {
+        TokenClaim::Ui => Some(PeerRole::TrustedUi),
+        TokenClaim::Agent { bubble_id } => store
+            .has_bubble(&bubble_id)
+            .then_some(PeerRole::AgentMcp { bubble_id }),
+    }
+}
+
+async fn write_unauthorized(stream: &mut TcpStream) -> io::Result<()> {
+    write_http_response(
+        stream,
+        "401 Unauthorized",
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store"), ("WWW-Authenticate", "Bearer")],
+        br#"{"ok":false,"error":"authentication required"}"#,
     )
+    .await
 }
 
 async fn handle_http_connection(
@@ -1322,7 +1451,12 @@ async fn handle_http_connection(
         return Ok(());
     };
 
-    let zone = classify_host_header(req.headers.get("host").map(String::as_str));
+    let host = req.headers.get("host").map(String::as_str).unwrap_or("").trim();
+    let zone = if host_port_matches(host, bound_port) {
+        classify_host_header(Some(host))
+    } else {
+        HostZone::Rejected
+    };
 
     match zone {
         HostZone::Rejected => {
@@ -1354,7 +1488,8 @@ async fn handle_http_connection(
         }
 
         HostZone::TrustedHost => {
-            if !is_origin_allowed_on_trusted_zone(req.headers.get("origin").map(String::as_str)) {
+            let origin = req.headers.get("origin").map(String::as_str);
+            if !is_origin_allowed_on_trusted_zone(origin, host) {
                 return write_http_response(
                     &mut stream,
                     "403 Forbidden",
@@ -1392,6 +1527,10 @@ async fn handle_http_connection(
                     .await;
                 }
 
+                // Browsers cannot set headers here; they send `minosd.auth` as a first frame.
+                let Some(role) = http_bearer_role(&req, &store) else {
+                    return write_unauthorized(&mut stream).await;
+                };
                 let accept_val = compute_websocket_accept(&ws_key);
                 let handshake = format!(
                     "HTTP/1.1 101 Switching Protocols\r\n\
@@ -1401,7 +1540,7 @@ async fn handle_http_connection(
                 );
                 stream.write_all(handshake.as_bytes()).await?;
                 stream.flush().await?;
-                return handle_websocket_session(stream, store).await;
+                return handle_websocket_session(stream, store, role).await;
             }
 
             // 2. Health endpoint (`GET /api/health`)
@@ -1425,9 +1564,41 @@ async fn handle_http_connection(
                 .await;
             }
 
+            // Bootstrap exchange (`POST /api/session`): single-use code -> UI session token
+            if req.method == "POST" && req.path == "/api/session" {
+                let is_json = req
+                    .headers
+                    .get("content-type")
+                    .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"));
+                let token = serde_json::from_slice::<Value>(&req.body)
+                    .ok()
+                    .filter(|_| is_json)
+                    .and_then(|body| {
+                        let code = body.get("code")?.as_str()?;
+                        store.authority().redeem_bootstrap_code(code)
+                    });
+                let Some(token) = token else {
+                    return write_unauthorized(&mut stream).await;
+                };
+                let body = serde_json::to_vec(&json!({ "token": token })).unwrap_or_default();
+                return write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &[("Cache-Control", "no-store")],
+                    &body,
+                )
+                .await;
+            }
+
             // 3. State snapshot (`GET /api/state`)
             if req.method == "GET" && req.path == "/api/state" {
-                let snap = store.snapshot(&PeerRole::TrustedUi, None);
+                let Some(role) =
+                    http_bearer_role(&req, &store).filter(|r| *r != PeerRole::Anonymous)
+                else {
+                    return write_unauthorized(&mut stream).await;
+                };
+                let snap = store.snapshot(&role, None);
                 let body = serde_json::to_vec(&snap).unwrap_or_default();
                 return write_http_response(
                     &mut stream,
@@ -1457,8 +1628,10 @@ async fn handle_http_connection(
                         .await;
                     }
                 };
-                let mut role = PeerRole::TrustedUi;
-                let mut locked = false;
+                let Some(mut role) = http_bearer_role(&req, &store) else {
+                    return write_unauthorized(&mut stream).await;
+                };
+                let mut locked = matches!(role, PeerRole::AgentMcp { .. });
                 let mut sub = None;
                 let resp = handle_session_rpc(
                     parsed,
@@ -1487,24 +1660,19 @@ async fn handle_http_connection(
                     .strip_prefix("/frame/")
                     .or_else(|| req.path.strip_prefix("/mcp-app/"))
                 && !view_uuid.is_empty()
-                && !view_uuid.contains('/')
+                && view_uuid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             {
-                if req.query.contains("redirect=1") {
-                    let loc = format!("http://{view_uuid}.views.localhost:{bound_port}/frame");
-                    return write_http_response(
-                        &mut stream,
-                        "307 Temporary Redirect",
-                        "text/plain; charset=utf-8",
-                        &[("Location", &loc), ("Cache-Control", "no-store")],
-                        b"",
-                    )
-                    .await;
-                }
-                return serve_mcp_app_frame(
+                // Guest HTML must never run on the trusted origin, where it could read the
+                // UI token: always redirect to the isolated per-view origin.
+                let loc = format!("http://{view_uuid}.views.localhost:{bound_port}/frame");
+                return write_http_response(
                     &mut stream,
-                    &store,
-                    view_uuid,
-                    req.method == "HEAD",
+                    "307 Temporary Redirect",
+                    "text/plain; charset=utf-8",
+                    &[("Location", &loc), ("Cache-Control", "no-store")],
+                    b"",
                 )
                 .await;
             }
@@ -1682,7 +1850,18 @@ async fn serve_static_asset(
 
     let bytes = tokio::fs::read(&canon_target).await?;
     let body = if head_only { &[][..] } else { &bytes };
-    write_http_response(stream, "200 OK", mime, &[], body).await
+    write_http_response(
+        stream,
+        "200 OK",
+        mime,
+        &[
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "no-referrer"),
+        ],
+        body,
+    )
+    .await
 }
 
 // ============================================================================
@@ -1963,10 +2142,8 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (raw_target.to_string(), String::new()),
-    };
+    // Query strings are ignored: no route takes parameters, and none may carry a credential.
+    let path = raw_target.split('?').next().unwrap_or("/").to_string();
 
     let mut headers = HashMap::new();
     for line in lines {
@@ -2009,7 +2186,6 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedHt
     Ok(Some(ParsedHttpRequest {
         method,
         path,
-        query,
         headers,
         body,
     }))
@@ -2222,10 +2398,10 @@ fn finalize_data_message(opcode: u8, bytes: Vec<u8>) -> io::Result<WsMessage> {
 async fn handle_websocket_session(
     stream: TcpStream,
     store: Arc<MinosStateStore>,
+    mut role: PeerRole,
 ) -> io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
-    let mut role = PeerRole::TrustedUi;
-    let mut role_locked_to_agent = false;
+    let mut role_locked_to_agent = matches!(role, PeerRole::AgentMcp { .. });
     let mut custom_sub: Option<(String, Vec<String>, tokio::sync::broadcast::Receiver<DaemonEvent>)> =
         None;
     let mut live_rx = store.subscribe_events();
@@ -2274,7 +2450,7 @@ async fn handle_websocket_session(
                         }
                         _ => true,
                     };
-                    if allow {
+                    if allow && ev.visible_to(&role) {
                         let sub_id = custom_sub.as_ref().map(|(id, _, _)| id.as_str());
                         let wire = ev.to_wire_json(sub_id, &role);
                         let encoded = serde_json::to_vec(&wire).map_err(io::Error::other)?;
@@ -2333,7 +2509,7 @@ async fn handle_ws_text_frame(
                     raw.get("cols").and_then(Value::as_u64),
                     raw.get("rows").and_then(Value::as_u64),
                 ) {
-                    let _ = store.resize_pty(pty_id, cols as u16, rows as u16, 0, 0);
+                    let _ = store.resize_pty(role, pty_id, cols as u16, rows as u16, 0, 0);
                 }
                 return None;
             }
@@ -2404,14 +2580,22 @@ mod tests {
             classify_host_header(Some("evil-rebind.attacker.com:4319")),
             HostZone::Rejected
         );
-        assert!(!is_origin_allowed_on_trusted_zone(Some(
-            "http://9f8c2b4a.views.localhost:4319"
-        )));
-        assert!(is_origin_allowed_on_trusted_zone(Some(
-            "http://127.0.0.1:4319"
-        )));
-        assert!(is_origin_allowed_on_trusted_zone(Some(
-            "http://minos.localhost:4319"
-        )));
+        assert_eq!(classify_host_header(None), HostZone::Rejected);
+        assert!(host_port_matches("127.0.0.1:4319", 4319));
+        assert!(host_port_matches("[::1]:4319", 4319));
+        assert!(!host_port_matches("127.0.0.1:80", 4319));
+        assert!(!host_port_matches("127.0.0.1", 4319));
+        let host = "127.0.0.1:4319";
+        assert!(is_origin_allowed_on_trusted_zone(None, host));
+        assert!(is_origin_allowed_on_trusted_zone(Some("http://127.0.0.1:4319"), host));
+        for bad in [
+            "http://9f8c2b4a.views.localhost:4319",
+            "http://127.0.0.1:9999",
+            "http://localhost:4319",
+            "null",
+            "",
+        ] {
+            assert!(!is_origin_allowed_on_trusted_zone(Some(bad), host), "{bad}");
+        }
     }
 }
