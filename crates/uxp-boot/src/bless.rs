@@ -2,7 +2,7 @@
 //!
 //! Marks the currently booted generation as blessed, renames its `+tries` UKI
 //! to `minos-gen<N>.efi`, unpins `N-2` (retaining `N` and `N-1`), and prunes old
-//! ESP UKIs and `<state>/persist/gen-<old>` checkpoints.
+//! ESP UKIs, `<state>/persist/gen-<old>` checkpoints, and surplus `persist/failed-<N>` states.
 
 use crate::release::RollbackWatermark;
 use crate::{BootError, sync_dir};
@@ -38,6 +38,19 @@ pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
     let efi_linux_dir = opts.esp_dir.join("EFI/Linux");
     let blessed_uki = bless_esp_uki(&efi_linux_dir, opts.generation)?;
 
+    // A deliberate boot of an older generation than the blessed one must not unpin the newer
+    // one (still the default boot entry) or forget that it succeeded.
+    if wm.blessed_generation.is_some_and(|b| b > opts.generation) {
+        update_status_snapshot(&opts.state_dir, opts.generation);
+        return Ok(BlessResult {
+            blessed_generation: opts.generation,
+            blessed_uki,
+            unpinned_generations: Vec::new(),
+            pruned_ukis: Vec::new(),
+            pruned_checkpoints: Vec::new(),
+        });
+    }
+
     wm.blessed_generation = Some(opts.generation);
     for p in &mut wm.pinned {
         p.blessed = p.generation == opts.generation;
@@ -71,19 +84,11 @@ pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
     let pruned_ukis = prune_old_ukis(&efi_linux_dir, opts.generation, &retained)?;
     let pruned_checkpoints =
         prune_old_checkpoints(&opts.state_dir.join("persist"), opts.generation, &retained)?;
+    crate::persist::prune_failed_states(&opts.state_dir.join("persist"))?;
 
     // Reclaim unreferenced CAS blobs/EROFS images once manifests exist, and update status snapshot.
     let _ = crate::repo::gc_unpinned_store_objects(&opts.state_dir);
-    let status_path = crate::repo::update_status_path(&opts.state_dir);
-    if let Ok(raw) = fs::read(&status_path)
-        && let Ok(mut snap) = serde_json::from_slice::<crate::repo::UpdateStatusSnapshot>(&raw)
-    {
-        snap.current_generation = Some(opts.generation);
-        if snap.staged_generation == Some(opts.generation) {
-            snap.staged_generation = None;
-        }
-        let _ = crate::repo::write_update_status(&opts.state_dir, &snap);
-    }
+    update_status_snapshot(&opts.state_dir, opts.generation);
 
     Ok(BlessResult {
         blessed_generation: opts.generation,
@@ -92,6 +97,19 @@ pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
         pruned_ukis,
         pruned_checkpoints,
     })
+}
+
+fn update_status_snapshot(state_dir: &Path, generation: u64) {
+    let status_path = crate::repo::update_status_path(state_dir);
+    if let Ok(raw) = fs::read(&status_path)
+        && let Ok(mut snap) = serde_json::from_slice::<crate::repo::UpdateStatusSnapshot>(&raw)
+    {
+        snap.current_generation = Some(generation);
+        if snap.staged_generation == Some(generation) {
+            snap.staged_generation = None;
+        }
+        let _ = crate::repo::write_update_status(state_dir, &snap);
+    }
 }
 
 fn bless_esp_uki(efi_linux_dir: &Path, generation: u64) -> Result<PathBuf, BootError> {
