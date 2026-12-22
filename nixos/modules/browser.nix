@@ -2,6 +2,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.browser;
+  sandbox = import ../lib/sandbox.nix;
 
   # Each leaf is a default, so `minos.browser.policies` can override any of them.
   defaultPolicies = lib.mapAttrsRecursive (_: lib.mkDefault) {
@@ -98,9 +99,11 @@ in
       before = [ "greetd.service" "display-manager.service" ];
       unitConfig.RequiresMountsFor = cfg.policyDropInDir;
       path = [ pkgs.jq ];
-      serviceConfig = {
+      serviceConfig = sandbox.strict // {
         Type = "oneshot";
         RemainAfterExit = true;
+        RuntimeDirectory = "minos-firefox";
+        RuntimeDirectoryPreserve = true;
       };
       script = ''
         install -d -m 0755 /run/minos-firefox
