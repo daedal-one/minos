@@ -146,9 +146,18 @@ fn enter_with_hook(
 
     let staging = persist.join(RESTORE_STAGING);
     let ready = persist.join(RESTORE_READY);
-    checkpoint_persist_dir(&source, &staging)?;
-    hook(Step::Copied)?;
     let rollback_to = marker.rollback_to.filter(|&r| r < booting);
+    if let Err(error) = checkpoint_persist_dir(&source, &staging) {
+        // `booting` is the generation known to work: running it on the failed generation's
+        // state beats not booting at all (e.g. when the disk is full).
+        tracing::error!(%error, "cannot roll persistent state back; keeping current state");
+        let _ = fs::remove_dir_all(&staging);
+        if let Err(error) = atomic_write_json(&marker_path(state_dir), &record(rollback_to)) {
+            tracing::error!(%error, "cannot record the state generation");
+        }
+        return Ok(None);
+    }
+    hook(Step::Copied)?;
     atomic_write_json(&staging.join(MARKER_FILE), &record(rollback_to))?;
     sync_filesystem(&persist)?;
     fs::rename(&staging, &ready).map_err(|e| BootError::io(&ready, e))?;
@@ -572,5 +581,30 @@ mod tests {
         assert!(tmp.path().join("failed-2-2").exists());
         assert!(tmp.path().join("failed-10").exists());
         assert!(tmp.path().join("gen-1").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_restore_copy_keeps_current_state_and_still_boots() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = tmp.path();
+        let current = state.join("persist/current");
+        enter_generation(state, 1, Some(1)).unwrap();
+        enter_generation(state, 2, Some(1)).unwrap();
+        fs::write(current.join("wifi"), "saved").unwrap();
+
+        // An unreadable file in the snapshot makes the copy fail (unless run as root).
+        let secret = state.join("persist/gen-1/unreadable");
+        fs::write(&secret, "x").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&secret).is_ok() {
+            return;
+        }
+
+        assert_eq!(enter_generation(state, 1, Some(1)).unwrap(), None);
+        assert_eq!(fs::read(current.join("wifi")).unwrap(), b"saved");
+        assert_eq!(read_marker(state).unwrap().generation, 1);
+        assert!(!state.join("persist").join(RESTORE_STAGING).exists());
     }
 }
