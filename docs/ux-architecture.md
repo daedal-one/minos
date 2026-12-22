@@ -64,6 +64,11 @@ Lives permanently in `cosmic-panel` (out-of-tree `libcosmic` applet, zero patche
   2. **Fabric Devices:** Online Profile-F / Profile-L peers (`builder`, `laptop`, `phone`, `watch`), quick jump to `/uxp/dev/<peer>`, and default compute/AI node selector.
   3. **Quick Guest Share (Profile-U):** 1-click Drop-box or time-boxed read-only share → QR / OOB capability token + active guest revocation.
   4. **System & Store:** Lazy `/nix/store` & `/uxp` cache status + current OS generation / pending atomic update.
+- **Device consent** (at the top of the popup; the panel icon changes and a notification is sent while something waits):
+  - A paired device asking for a sensitive service is shown with its name and short id, the service in plain words, and its reason attributed to it, with **Deny** and **Allow**. Allow answers only a pointer or finger press, and not just after the list moved. Requests lapse after about 120 s.
+  - What each device may use here, with **Revoke**; at pairing approval, a checkbox for each thing that would be shared.
+  - **Request access** to a paired device; its owner answers there.
+- Neither `minosd` nor `uxp-mcp-bridge` approves or requests consent for an agent: a refusal reaches the caller as a message for the user. This is not a boundary against agents that run a shell as the same user, which can use `uxp-agent.sock` directly (see [`agentshell-architecture.md`](agentshell-architecture.md)).
 
 ---
 
