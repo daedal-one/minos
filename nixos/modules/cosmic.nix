@@ -208,7 +208,7 @@ in
         Keep Qt, GTK and Python out of the COSMIC desktop. Web browsers are the exception:
         `minos.browser` (Firefox) and `minos.agentShell` (Chromium) bring GTK 3 with them, and
         Flatpak apps bring their own runtimes. `minos.agentShell` also brings Python (mpv's
-        yt-dlp, udisks' xfsprogs). Turns off the upstream COSMIC
+        umpv script, udisks' xfsprogs). Turns off the upstream COSMIC
         defaults that pull those toolkits in: Qt theming (qt5ct/qt6ct), the GTK portal and
         nm-applet, gvfs (GNOME Online Accounts, samba), udisks (xfsprogs; kept when
         `minos.agentShell` is on, which needs it for removable media), Orca and
