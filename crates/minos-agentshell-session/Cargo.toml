@@ -1,0 +1,26 @@
+[package]
+name = "minos-agentshell-session"
+description = "Wayland compositor session supervisor and hardware status bridge for MinOS AgentShell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "minos-agentshell-session"
+path = "src/main.rs"
+
+[dependencies]
+minosd = { path = "../minosd" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

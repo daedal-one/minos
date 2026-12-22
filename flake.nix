@@ -243,6 +243,27 @@
           uxp-clipd = mkCrate pkgs "uxp-clipd";
           minos-harness = mkCrate pkgs "minos-harness";
           minosd = mkCrate pkgs "minosd";
+          minos-agentshell-session = mkCrate pkgs "minos-agentshell-session";
+          minos-agentshell-web =
+            let
+              webPath = ./. + "/apps/agentshell";
+            in
+            if builtins.pathExists webPath then
+              let
+                webSrc = builtins.path {
+                  path = webPath;
+                  name = "minos-agentshell-web-src";
+                };
+              in
+              pkgs.runCommand "minos-agentshell-web" { } ''
+                mkdir -p "$out"
+                cp -a ${webSrc}/. "$out/"
+              ''
+            else
+              pkgs.runCommand "minos-agentshell-web-placeholder" { } ''
+                mkdir -p "$out"
+                printf '%s\n' '<!doctype html><html><head><meta charset="utf-8"><title>MinOS AgentShell</title></head><body>MinOS AgentShell placeholder</body></html>' > "$out/index.html"
+              '';
           # ArtCraft apps built from the storytold revisions pinned in flake.lock (the HVF
           # profile defaults to nixpkgs' prebuilt ones; see minos.craftApps.source).
           inherit (hvf.minos.craftApps.flakePinnedPackages) pdfcraft vectorcraft photocraft wordcraft;
