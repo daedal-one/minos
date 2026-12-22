@@ -25,6 +25,9 @@ use uxp_boot::secure_boot::{
     provision_esp_secure_boot, save_hardware_vault,
 };
 use uxp_boot::stage::{StageUpdateOptions, stage_update};
+use uxp_boot::tpm_seal::{
+    EfiVars, SealFailure, SealOptions, SystemLuks, TransitionKey, run_tpm2_seal,
+};
 use uxp_boot::{BootError, atomic_write_bytes, atomic_write_private_bytes, encode_hex};
 
 const HELP_TEXT: &str = "\
@@ -42,6 +45,7 @@ BOOT & LIFECYCLE COMMANDS:
   gen-recovery-key  Generate a high-entropy 8x8-char LUKS2 recovery key for TPM2 zero-setup install
   escrow-secrets    Escrow local hardware-vault.json (LUKS2 recovery + SB keys) to personal UXP fabric
   firstboot-setupd  Run one-time graphical first-boot systemd-homed account provisioning socket
+  tpm2-seal         Seal the state volume to TPM2 PCR 7 and retire the first-boot key
   cap-tpm2-pcr      Extend a TPM2 PCR with a rescue-mode cap digest (blocks PCR-sealed unlock)
   gc                Garbage-collect unpinned CAS blobs and EROFS images
 
@@ -125,6 +129,7 @@ fn run_cli(args: &[String]) -> Result<(), BootError> {
         "escrow-secrets" => cmd_escrow_secrets(&args[1..]),
         "firstboot-setupd" => cmd_firstboot_setupd(&args[1..]),
         "cap-tpm2-pcr" => cmd_cap_tpm2_pcr(&args[1..]),
+        "tpm2-seal" => cmd_tpm2_seal(&args[1..]),
         "gc" => cmd_gc(&args[1..]),
         other => Err(BootError::Cmdline(format!(
             "unknown command {other:?} (run `uxp-boot --help`)"
@@ -1015,6 +1020,96 @@ fn cmd_firstboot_setupd(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
     run_firstboot_setupd(&socket_path, &state_dir)
+}
+
+fn cmd_tpm2_seal(args: &[String]) -> Result<(), BootError> {
+    let mut opts = SealOptions {
+        state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+        esp_dir: PathBuf::from("/boot"),
+        tmp_dir: PathBuf::from("/run"),
+        tpm_present: ["/dev/tpmrm0", "/dev/tpm0"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists()),
+        auto_unlock: true,
+        rescue: fs::read_to_string(PROC_CMDLINE_PATH)
+            .is_ok_and(|c| c.split_whitespace().any(|a| a == "minos.rescue=1")),
+        allow_without_secure_boot: false,
+        interactive: true,
+    };
+    let mut device = PathBuf::from("/dev/disk/by-partlabel/MINOS-STATE");
+    let mut first_boot = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => opts.state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--esp" => opts.esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
+            "--device" => device = PathBuf::from(next_arg(args, &mut i, "--device")?),
+            "--first-boot" => {
+                first_boot = true;
+                opts.interactive = false;
+            }
+            "--no-auto-unlock" => opts.auto_unlock = false,
+            "--allow-without-secure-boot" => opts.allow_without_secure_boot = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: uxp-boot tpm2-seal [--state DIR] [--esp DIR] [--device DEV] [--first-boot] [--no-auto-unlock] [--allow-without-secure-boot]\n\n\
+                     Seals to PCR 7 only when Secure Boot is enforcing with this machine's keys.\n\
+                     --allow-without-secure-boot seals anyway: another OS booted on this machine\n\
+                     can then unseal the disk; it only protects a drive moved to another machine."
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown tpm2-seal flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let vars = EfiVars::read(std::path::Path::new("/sys/firmware/efi/efivars"));
+    let report = run_tpm2_seal(&opts, &vars, &mut SystemLuks { device })?;
+
+    let mut problem = None;
+    match &report.sealed {
+        Ok(()) => println!("TPM 2.0 PCR 7 sealed ({}).", report.secure_boot.describe()),
+        Err(failure) => {
+            let why = match failure {
+                SealFailure::Skipped(reason) => reason.describe(),
+                SealFailure::Failed(e) => e.as_str(),
+            };
+            println!("TPM auto-unlock NOT set up: {why}.");
+            println!(
+                "The disk opens with your recovery key or passphrase at each boot (keyboard needed)."
+            );
+            println!(
+                "To enable auto-unlock: enrol this machine's Secure Boot keys (firmware Setup Mode), \
+                 turn Secure Boot on, then run: sudo minos-reseal-tpm2"
+            );
+            if !first_boot {
+                problem = Some("TPM2 slot was not enrolled");
+            }
+        }
+    }
+    match report.transition_key {
+        TransitionKey::Absent => {}
+        TransitionKey::Removed => println!("First-boot transition key wiped."),
+        TransitionKey::KeptNoVerifiedRecovery => {
+            problem = Some(
+                "kept the first-boot key on the ESP: no recovery key could be verified, \
+                 and removing it could lock you out",
+            )
+        }
+        TransitionKey::KeptAfterError => {
+            problem = Some("could not wipe the first-boot key; it will be retried next boot")
+        }
+    }
+    match problem {
+        Some(p) => Err(BootError::Command(p.into())),
+        None => Ok(()),
+    }
 }
 
 fn cmd_cap_tpm2_pcr(args: &[String]) -> Result<(), BootError> {
