@@ -308,6 +308,10 @@ impl ToolProvider for PimCommsProvider {
                     .spawn(move || {
                         let _guard = guard;
                         std::thread::sleep(Duration::from_secs(seconds));
+                        // Tests must not alert the developer's own desktop and devices.
+                        if cfg!(test) {
+                            return;
+                        }
                         let body = format!("{timer_label} ({seconds}s) finished.");
                         let _ = Command::new("notify-send")
                             .args(["MinOS Timer", &body])
@@ -469,13 +473,18 @@ mod tests {
         );
 
         // Wait for the 1-second timer threads to exit and verify RAII guard decremented count
-        std::thread::sleep(Duration::from_millis(1250));
-        assert_eq!(provider.active_timers.load(Ordering::Acquire), 0);
+        let wait_until_idle = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while provider.active_timers.load(Ordering::Acquire) != 0 {
+                assert!(std::time::Instant::now() < deadline, "timer slots were not released");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_until_idle();
 
         let after = provider.call("pim.timer.set", "local", &json!({ "seconds": 1 }));
         assert!(after.is_ok());
-        std::thread::sleep(Duration::from_millis(1100));
-        assert_eq!(provider.active_timers.load(Ordering::Acquire), 0);
+        wait_until_idle();
 
         let _ = fs::remove_dir_all(&tmp);
     }
