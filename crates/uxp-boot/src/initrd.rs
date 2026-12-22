@@ -5,7 +5,6 @@ use crate::cas_fuse::CasResolver;
 use crate::cmdline::{BootCmdline, PROC_CMDLINE_PATH, parse_cmdline_file};
 use crate::erofs::validate_erofs_superblock;
 use crate::release::{BootAuthorization, PUBKEY_LEN, RollbackWatermark, SignedRelease};
-use crate::stage::checkpoint_persist_dir;
 use crate::{BootError, atomic_write_bytes, decode_hex_32, encode_hex, ensure_state_layout};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,6 +75,7 @@ pub struct MountPlan {
     pub bind_mounts: Vec<BindMountSpec>,
     pub upstreams: Vec<String>,
     pub restored_persist_from: Option<PathBuf>,
+    pub blessed_generation: Option<u64>,
 }
 
 /// Content-addressed blob store with strict BLAKE3 integrity verification on read.
@@ -199,20 +199,10 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         wm.save(&state_dir)?;
     }
 
-    // Automatic /persist rollback on failed candidate fallback:
-    // If a newer candidate generation advanced the watermark (> booted generation) and failed to
-    // reach boot-complete.target, restore /mnt/state/persist/current from /mnt/state/persist/gen-<N>.
-    let mut restored_persist_from = None;
-    if wm.watermark > cmdline.generation {
-        let fallback_ckpt = state_dir.join(format!("persist/gen-{}", cmdline.generation));
-        let persist_cur = state_dir.join("persist/current");
-        if fallback_ckpt.exists() && !opts.dry_run {
-            checkpoint_persist_dir(&fallback_ckpt, &persist_cur)?;
-            restored_persist_from = Some(fallback_ckpt);
-        } else if fallback_ckpt.exists() {
-            restored_persist_from = Some(fallback_ckpt);
-        }
-    }
+    // Preview only: the rollback itself runs just before the state is bind-mounted, so a
+    // generation that fails earlier never counts as having touched it.
+    let restored_persist_from =
+        crate::persist::pending_restore(&state_dir, cmdline.generation, wm.blessed_generation);
 
     let os_erofs_path = opts.run_dir.join("os.erofs");
     let os_erofs_mount_dir = opts.run_dir.join("os.erofs.mnt");
@@ -282,6 +272,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         bind_mounts,
         upstreams: opts.upstreams.clone(),
         restored_persist_from,
+        blessed_generation: wm.blessed_generation,
     })
 }
 
@@ -688,6 +679,12 @@ mod linux_exec {
             Some(&plan.overlay_options),
         )?;
         guard.push_mount(plan.sysroot_nix_store.clone());
+
+        crate::persist::enter_generation(
+            &plan.state_dir,
+            plan.generation,
+            plan.blessed_generation,
+        )?;
 
         for bm in &plan.bind_mounts {
             if bm.is_file {
