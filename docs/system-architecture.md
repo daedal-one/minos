@@ -288,3 +288,45 @@ No extension is installed by default. To add uBlock Origin, an administrator can
 succeeds. On bare metal `/var/lib/flatpak` and `/var/lib/flatpak-cache` are bind mounts from
 `/mnt/state/flatpak{,-cache}`, outside `persist/current`: apps are neither copied into update
 checkpoints nor reverted by rollback.
+
+## 9. Service sandboxing
+
+The units MinOS defines start from one of the sets in `nixos/lib/sandbox.nix` and state their
+exceptions beside their definition. `nixos/tests/service-sandbox.nix` holds each unit under an
+exposure limit (`systemd-analyze security`) and checks that they still work.
+
+Deliberately weaker:
+
+- `minos-boot-check`, `minos-boot-guard`: seccomp and privilege restrictions at most. A sandbox
+  that fails to set up here would roll back or strand a good generation.
+- `minos-updater`, `minos-bless-boot`: keep the capabilities and the setgid bits that faithful
+  `persist/` checkpoints need.
+- `uxp-fsd`: none. It mounts `/uxp` for the session with the setuid `fusermount3`.
+- Initrd units, `uxp-casd` (started there) among them: none.
+
+### 9.1 uxp-agent
+
+`uxp-agent` listens on the network as the user. Commands a paired device runs after consent are its
+children, so the unit's sandbox is theirs too.
+
+| It needs | It gets |
+|---|---|
+| `~/.config/uxp`, `~/UXP-Shared`, the files exec'd commands work on | `$HOME` writable, except as below |
+| Control socket, Wayland socket (`wl-copy`, `wl-paste`), PipeWire (`pw-cat`, `pactl`) | `$XDG_RUNTIME_DIR` |
+| QUIC on UDP 7443-7465, pairing multicast, interface discovery | IPv4, IPv6, netlink |
+| Desktop notifications | a session bus proxy (`uxp-agent-bus`) that only passes `org.freedesktop.Notifications` |
+| Battery status, `/run/minos/uxp-pairing-peers` | the file system, read-only |
+
+Hidden from it: `~/.ssh`, `~/.gnupg`, browser profiles (Firefox, Chromium, Flatpak apps),
+keyrings, `~/.config/minos`, the session bus and the user manager. Read-only: shell startup files,
+autostart, systemd user units, `~/.config/{cosmic,fish,environment.d}`, desktop entries, D-Bus
+services and `~/.local/bin`.
+
+For exec'd commands this means: no `sudo` or other setuid programs, no `systemctl --user` or
+`systemd-run`, a private `/tmp`, no device nodes (GPU, camera, USB), and none of the paths above.
+Builds, scripts, JITs and nested sandboxes work.
+
+This limits damage; it does not confine a hostile agent or command. It can still read the agent's
+own keys and the rest of `$HOME`, drive the desktop over Wayland, use the other sockets in
+`$XDG_RUNTIME_DIR` (PipeWire, `minosd`, `uxp-mcp-bridge`), and replace a startup file that did not
+exist, or was saved again, since the agent started.
