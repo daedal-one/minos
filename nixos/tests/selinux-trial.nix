@@ -1,19 +1,20 @@
-# What the VM tests share when they run with SELinux: `mode` is null, "permissive" or "enforcing".
+# What the VM tests share: `mode` is "permissive" (log-only, as the bare-metal image ships),
+# "enforcing" or null (off).
 { lib, pkgs, mode }:
 let
   on = mode != null;
 in
 {
-  suffix = lib.optionalString on "-selinux-${mode}";
+  suffix = lib.optionalString (mode != "permissive") "-selinux-${if on then mode else "off"}";
 
   module = {
     imports = [ ../modules/selinux ];
-    minos.selinux = lib.mkIf on {
-      enable = true;
+    minos.selinux = {
+      enable = on;
       enforcing = mode == "enforcing";
     };
     environment.systemPackages = lib.optionals on [ pkgs.libselinux ];
-    services.journald.settings.Journal = lib.mkIf on { Audit = "yes"; RateLimitBurst = 0; };
+    services.journald.settings.Journal = lib.mkIf on { RateLimitBurst = 0; };
   };
   # The VM's store comes from the host without labels.
   store = lib.optionalAttrs on {
