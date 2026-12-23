@@ -5,8 +5,8 @@
 //! through `PolicyEngine` using either per-call `_minos` metadata or a default
 //! session `lease_id` (e.g. from `MINOS_LEASE_ID`).
 
-use crate::policy::{AuthRequest, PolicyEngine, ScopeDecision};
-use crate::providers::ProviderRegistry;
+use crate::policy::{AuthRequest, ConsentTier, PolicyEngine, ScopeDecision};
+use crate::providers::{ProviderRegistry, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -224,7 +224,7 @@ impl McpServer {
             tool_name: spec.name.clone(),
             peer: peer.clone(),
             rids,
-            consent_tier: spec.consent_tier,
+            consent_tier: consent_tier(spec, &args),
             confirmed,
         };
 
@@ -303,6 +303,17 @@ impl McpServer {
             }
         }
         Ok(())
+    }
+}
+
+/// `engine.execute` drives a running app with the caller's own parameters, file paths included.
+fn consent_tier(spec: &ToolSpec, args: &Value) -> ConsentTier {
+    if spec.name.ends_with(".live_invoke")
+        && args.get("method").and_then(Value::as_str) == Some("engine.execute")
+    {
+        ConsentTier::RequireConfirm
+    } else {
+        spec.consent_tier
     }
 }
 

@@ -9,6 +9,7 @@
 let
   cfg = config.minos.bareMetal;
   system = pkgs.stdenv.hostPlatform.system;
+  sandbox = import ../lib/sandbox.nix;
   bootBin =
     if cfg.bootPackage != null then
       "${cfg.bootPackage}/bin/uxp-boot"
@@ -479,7 +480,18 @@ in
         pkgs.systemd
         pkgs.cryptsetup
       ];
-      serviceConfig = {
+      # Needs the disk, the TPM and the kernel's crypto API, so no PrivateDevices, ProtectClock
+      # (which closes the device policy) or capability limit.
+      serviceConfig = sandbox.restrict // {
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectControlGroups = true;
+        ProtectKernelTunables = true;
+        IPAddressDeny = "any";
+        RestrictAddressFamilies = "AF_UNIX AF_NETLINK AF_ALG";
+        SystemCallFilter = "@system-service @keyring";
+        # The ESP's transition key, the vault record, and the cryptsetup locks under /run.
+        ReadWritePaths = [ "/boot" "/mnt/state" "/run" ];
         Type = "oneshot";
         RemainAfterExit = true;
         StandardOutput = "journal+console";
@@ -506,7 +518,8 @@ in
         "mnt-state.mount"
       ];
       unitConfig.ConditionPathExists = "/mnt/state/cache/uxp/db/watermark.json";
-      serviceConfig = {
+      serviceConfig = sandbox.updateState // {
+        ReadWritePaths = [ "-/mnt/state" "-/boot" "-/run/minos" ];
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${bootBin} bless --state /mnt/state --esp /boot";
@@ -556,9 +569,11 @@ in
         DefaultDependencies = false;
         RequiresMountsFor = "/mnt/state";
       };
-      serviceConfig = {
+      serviceConfig = sandbox.early // {
         Type = "oneshot";
         RemainAfterExit = true;
+        ReadWritePaths = "/mnt/state";
+        CapabilityBoundingSet = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER";
       };
       # System UIDs are reassigned on each boot of a tmpfs root and may move between releases.
       script = ''
@@ -600,7 +615,17 @@ in
         pkgs.coreutils
         pkgs.openssl
       ];
-      serviceConfig = {
+      serviceConfig = sandbox.strict // {
+        # homectl may cache the password in the kernel keyring.
+        SystemCallFilter = "@system-service @keyring";
+        # Creates the account over D-Bus and hands the first-boot UXP identity to its owner.
+        CapabilityBoundingSet = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID";
+        ReadWritePaths = [
+          "/mnt/state"
+          "/run/minos-setup"
+          "-/run/minos"
+          "-/uxp"
+        ];
         Type = "simple";
         Group = "minos-setup";
         ExecStart = "${bootBin} firstboot-setupd --socket /run/minos-setup/setup.sock --state /mnt/state";

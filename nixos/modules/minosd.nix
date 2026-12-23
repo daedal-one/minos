@@ -72,6 +72,7 @@ in
         minosdPkg
         pkgs.bash
         pkgs.coreutils
+        "/run/current-system/sw" # the harnesses, and what they and terminals run
       ] ++ lib.optional config.minos.uxp.enable self.packages.${system}.uxp-mcp-bridge;
       serviceConfig = {
         Environment = [

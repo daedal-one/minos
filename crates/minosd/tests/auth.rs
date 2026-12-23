@@ -197,10 +197,11 @@ struct UdsPeer {
 
 impl UdsPeer {
     async fn connect(daemon: &Daemon) -> Self {
-        let (read, writer) = UnixStream::connect(&daemon.sock)
-            .await
-            .unwrap()
-            .into_split();
+        Self::connect_to(&daemon.sock).await
+    }
+
+    async fn connect_to(sock: &std::path::Path) -> Self {
+        let (read, writer) = UnixStream::connect(sock).await.unwrap().into_split();
         Self {
             reader: BufReader::new(read),
             writer,
@@ -490,15 +491,37 @@ async fn agent_cannot_self_approve_upgrade_or_leave_its_bubble() {
         );
     }
 
-    // Its own PTY works.
+    // Its own PTY works, boxed. Linux without the sandbox tools refuses it instead; other
+    // systems have no bubblewrap and opt out for the test.
+    #[cfg(not(target_os = "linux"))]
+    minos_sandbox::allow_unsandboxed_for_dev();
     let opened = agent
         .rpc("minosd.pty.open", json!({ "bubble_id": BUBBLE }))
         .await;
-    let own = opened["result"]["pty_id"].as_str().unwrap().to_string();
-    let history = agent
-        .rpc("minosd.pty.history", json!({ "pty_id": own }))
+    if cfg!(target_os = "linux") && minos_sandbox::Tools::system().is_err() {
+        assert!(!opened["error"].is_null(), "{opened}");
+    } else {
+        let own = opened["result"]["pty_id"].as_str().unwrap().to_string();
+        let history = agent
+            .rpc("minosd.pty.history", json!({ "pty_id": own }))
+            .await;
+        assert!(history["error"].is_null(), "{history}");
+    }
+
+    // The agent socket knows no UI: not even the UI secret opens it.
+    let mut peer = UdsPeer::connect_to(&minosd::server::agent_socket_path(&daemon.sock)).await;
+    let reply = peer
+        .rpc("minosd.auth", json!({ "token": daemon.ui_secret() }))
         .await;
-    assert!(history["error"].is_null(), "{history}");
+    assert_eq!(
+        reply["error"]["code"],
+        json!(ERR_PRIVILEGED_UI_ONLY),
+        "{reply}"
+    );
+    let reply = peer
+        .rpc("minosd.auth", json!({ "token": daemon.agent_token() }))
+        .await;
+    assert!(reply["error"].is_null(), "{reply}");
 
     // The typed client is equally confined.
     let client = MinosdClient::for_agent(&daemon.sock, BUBBLE, daemon.agent_token());

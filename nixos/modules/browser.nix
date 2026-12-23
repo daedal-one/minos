@@ -1,7 +1,34 @@
-# Firefox with enterprise policies. See docs/system-architecture.md, "Browser policies".
+# Firefox with enterprise policies, sandboxed. See docs/system-architecture.md, "Browser policies"
+# and "App sandbox".
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.browser;
+  sandbox = import ../lib/sandbox.nix;
+  sandboxApp = import ../lib/sandbox-app { inherit pkgs; };
+
+  # The NixOS module calls `.override` on the package, so the sandbox has to be overridable too.
+  firefox = lib.makeOverridable (
+    args:
+    sandboxApp {
+      package = pkgs.firefox.override args;
+      appId = "org.mozilla.firefox";
+      gui = [ "firefox" ];
+      network = true;
+      audio = true;
+      hidraw = true;
+      homeDirs = [ "Downloads" ];
+      readOnlyPaths = [ "/run/minos-firefox" ];
+      etc = [ "firefox" ];
+      passEnv = [
+        "MOZ_ENABLE_WAYLAND"
+        "MOZ_LOG"
+        "MOZ_SANDBOX_LOGGING"
+        "NIXOS_OZONE_WL"
+      ];
+      # Firefox finds its running instance, and media keys find Firefox, by these names.
+      dbus = [ "--own=org.mpris.MediaPlayer2.firefox.*" ];
+    }
+  ) { };
 
   # Each leaf is a default, so `minos.browser.policies` can override any of them.
   defaultPolicies = lib.mapAttrsRecursive (_: lib.mkDefault) {
@@ -34,6 +61,11 @@ let
       };
       # VA-API decoding; Firefox's driver blocklist still applies (nothing is force-enabled).
       "media.ffmpeg.vaapi.enabled" = {
+        Value = true;
+        Status = "default";
+      };
+      # Cameras through the portal: the sandbox has no /dev/video*.
+      "media.webrtc.camera.allow-pipewire" = {
         Value = true;
         Status = "default";
       };
@@ -74,6 +106,7 @@ in
   config = lib.mkIf cfg.enable {
     programs.firefox = {
       enable = true;
+      package = firefox;
       policies = lib.mkMerge [ defaultPolicies cfg.policies ];
     };
 
@@ -98,9 +131,11 @@ in
       before = [ "greetd.service" "display-manager.service" ];
       unitConfig.RequiresMountsFor = cfg.policyDropInDir;
       path = [ pkgs.jq ];
-      serviceConfig = {
+      serviceConfig = sandbox.strict // {
         Type = "oneshot";
         RemainAfterExit = true;
+        RuntimeDirectory = "minos-firefox";
+        RuntimeDirectoryPreserve = true;
       };
       script = ''
         install -d -m 0755 /run/minos-firefox

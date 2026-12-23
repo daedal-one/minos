@@ -8,6 +8,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.bareMetal;
+  sandbox = import ../lib/sandbox.nix;
   timeout = cfg.bootHealthTimeoutSec;
   # A boot with no verdict at all is given up after this long (initrd and booted system each).
   deadline = 3 * timeout;
@@ -114,7 +115,10 @@ in
         "greetd.service"
       ];
       path = tools;
-      serviceConfig = {
+      # A failure here rolls the generation back, so seccomp only: no mount namespace, and no
+      # PrivateNetwork, which would hide the compositor's socket in /proc/net/unix.
+      serviceConfig = sandbox.restrict // {
+        RestrictAddressFamilies = "AF_UNIX AF_NETLINK";
         Type = "oneshot";
         RemainAfterExit = true;
         TimeoutStartSec = timeout + 180;
@@ -188,6 +192,14 @@ in
         ConditionKernelCommandLine = "!minos.rescue=1";
       };
       path = tools;
+      # The last line of defence against a generation that does not work: it mounts the ESP and
+      # reboots, so only restrictions that cannot get in the way of either.
+      serviceConfig = {
+        NoNewPrivileges = true;
+        LockPersonality = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+      };
       script = ''
         ${trialLib}
         ${sessionLib}
