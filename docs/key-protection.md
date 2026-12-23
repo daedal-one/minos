@@ -1,6 +1,7 @@
 # MinOS Key Protection, Vault and Recovery
 
-**Status:** design, 2026-12-23. **Nothing in this document is implemented yet** unless it
+**Status:** design, 2026-12-23. The approval screen and the core of the key service are built;
+[section 11](#11-order-of-work) says how far. **Nothing else here is implemented yet** unless it
 says so. It applies the UXP chapters *Key Protection* and *The Vault*
 (`uxp-spec/spec/16-key-protection.md` and `17-vault.md` in the UXP repository) to MinOS.
 Where the two differ, the UXP chapters win.
@@ -16,24 +17,65 @@ Where the two differ, the UXP chapters win.
 | OS release signature | ML-DSA-65, key in a file on the publishing Mac | ML-DSA-65 and SLH-DSA, key offline |
 | AI provider API keys | plaintext in `~/.config/minos/agent.json` (launcher) and `agent-credentials/<harness>.env` (harnesses, read only in `crates/minos-harness/src/credentials.rs`) | a `service` item, used through a broker |
 
+**What a computer needs.** MinOS needs a **TPM 2.0** and **Secure Boot** with the machine's own
+keys. There is no option to do without. Without Secure Boot nothing vouches for the system that
+starts, and a modified one could record passwords and PINs as they are typed.
+
+| When | Without a TPM 2.0 or Secure Boot |
+|---|---|
+| Installing | `minos-install` stops before it touches the disk. The firmware has to be in Setup Mode, so that the machine's own keys can be enrolled |
+| First start | the disk must be sealed to the TPM before anyone can set up the machine; if that fails, it says why and tries again at the next start |
+| Every start | the initrd stops before unlocking the disk, says what is wrong, and opens the firmware settings |
+| Key service | does not start |
+
+The check at every start is a help for the user, not the protection: a modified system could leave
+it out. What stops that one is the TPM, which releases nothing to it. The rescue image is exempt,
+because it exists to repair such a machine, and it always asks for the recovery key. A virtual
+machine needs a virtual TPM and Secure Boot firmware, and trusts its host.
+
 ## 2. Key service
 
-`uxp-keyd@<user>.service` is a **system** service, not a user service.
+`uxp-keyd.service` is a **system** service, not a user service. It is `crates/keyd` in the UXP
+repository's `uxp-fabric-node`, and `nixos/modules/key-service.nix` here.
 
-- It runs as its own system user `uxp-key-<user>`, and `uxp-agent` as `uxp-agent-<user>`.
-  Programs of the user, including AI harnesses, are a different identity and cannot read
-  either one's memory, files or debugging interfaces.
+- It runs as its own system user `uxp-key`, for all users of the computer, and keeps their keys
+  apart. `uxp-agent` is to run as `uxp-agent-<user>`. Programs of the user, including AI harnesses,
+  are a different identity and cannot read either one's memory, files or debugging interfaces.
 - Its unit uses at least: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateNetwork=yes`,
   `PrivateTmp=yes`, `NoNewPrivileges=yes`, `MemorySwapMax=0`, `LimitCORE=0`,
   `RestrictAddressFamilies=AF_UNIX`, an empty `CapabilityBoundingSet=`, and `DeviceAllow=`
   for the TPM only. Its memory is locked with `mlockall`.
-- Its socket accepts only `uxp-agent-<user>` and registered system services, checked with
-  `SO_PEERCRED`. The user's own programs reach a second socket with `status` only.
-- State is in `/var/lib/uxp-key/<user>`, mode `0700`, and never in the user's home.
+- Everyone may connect to its socket. `SO_PEERCRED` tells it who is calling, and only the agent
+  gets signatures. The user's own programs can read the status and the record of what was signed,
+  and can open the approval screen to set or change the PIN.
+- State is in `/var/lib/uxp-key/<uid>`, mode `0700`, and never in the user's home. On an installed
+  system it is outside `persist/`, so that going back to an older system does not bring back an old
+  PIN.
+- It signs only what it builds or understands: the TLS 1.3 handshake, the proof for enrolling,
+  tokens of at most 30 days, and membership changes. For a change it checks the membership log
+  itself, takes the device's name from there, and shows both on the approval screen. It refuses
+  tokens for running programs or controlling the desktop until it can ask for that consent itself.
 
 **Moving the agent.** The agent needs the user's clipboard, notifications and files. It
 keeps a small helper in the user's session for these. The helper holds no keys, and the
 agent treats it as an ordinary program of the user.
+
+**Tested** on 2026-12-23 in a virtual machine with a software TPM and the real approval screen, by
+the flake check `key-service`:
+
+- The user's programs cannot read the service's files or memory, stop it, open the TPM, send
+  requests to the approval screen, or get a signature. Root is refused a signature as well.
+- Setting a PIN, and approving a change after a wrong and then the right PIN, work on the screen.
+- After ten wrong PINs the right one does not work either, and the TPM refuses to let root reset the
+  count. The device key, and unlocking at login, go on working.
+- Logging out locks the keys. With a different PCR 7 the TPM releases nothing.
+
+`minos-update` checks with Secure Boot really on that the service runs on an installed system, and
+that its keys survive an update.
+
+**Not done yet:** the agent keeps its own key file and does not use the service. The membership log
+does not know a separate admin key either, so other devices would not accept its signatures. This
+is why `minos.keyService.enable` is off by default.
 
 ## 3. Storing the keys
 
@@ -41,9 +83,8 @@ MinOS runs on hardware we do not choose. The key service looks at what is there 
 
 | Hardware | Level | Device and background vault keys | Admin and vault keys |
 |---|---|---|---|
-| TPM that offers ML-DSA-65 and ML-KEM-768 (version 1.85), Secure Boot on | 1 | made in the TPM | made in the TPM, used with a PIN |
-| any other TPM 2.0, Secure Boot on | 2 | TPM secret **and** login secret | TPM secret **and** PIN or security key |
-| no TPM, or Secure Boot off | 3 | login secret | passphrase or security key |
+| TPM that offers ML-DSA-65 and ML-KEM-768 (version 1.85) | 1 | made in the TPM | made in the TPM, used with a PIN |
+| any other TPM 2.0 | 2 | TPM secret **and** login secret | TPM secret **and** PIN or security key |
 
 We know of no shipping TPM in the first row, so expect the second.
 
@@ -52,13 +93,16 @@ We know of no shipping TPM in the first row, so expect the second.
 - **Login secret:** 32 random bytes inside the user's encrypted home, passed to the service at
   login. A stolen device that starts but is never logged in to gives up nothing.
 - **PIN:** a separate TPM object, released only for the right PIN **and** an approved system.
-  The TPM's limit on wrong guesses is on, and the owner cannot reset it without the disk
-  recovery key.
+  The TPM allows ten wrong PINs, and forgets one every two hours. The service sets this the first
+  time and locks it with a random password that it throws away, so not even root can reset the
+  count. If another system locked it before, the service accepts a limit of up to 32 tries with at
+  least half an hour each, and otherwise asks the user to clear the TPM.
 - **Security key:** any FIDO2 key with `hmac-secret`, which includes current YubiKeys.
 - At logout and suspend the service wipes keys as the UXP chapter requires.
 
-With Secure Boot off, a modified system could record a PIN as it is typed, which is why such a
-device is treated as if it had no TPM.
+The TPM is asked each time a user logs in, not once at the start, until the phases of section 5
+exist. All sealed objects depend on PCR 7, so a firmware update that changes the Secure Boot keys
+or their block list makes them unusable. The computer is then enrolled again as a new device.
 
 ## 4. Approving on MinOS
 
@@ -67,8 +111,7 @@ second device is needed.
 
 | The device has | What the user does |
 |---|---|
-| a TPM only | types a PIN of six or more digits |
-| no TPM | types a passphrase, six random words suggested |
+| nothing special | types a PIN of six or more digits |
 | a fingerprint reader | touches it; the PIN is needed after each restart and once a day |
 | a security key | plugs it in or holds it near, enters its PIN and touches it |
 
@@ -106,12 +149,12 @@ as the login screen does:
   `/run/uxp-approve/request.sock`, which only root and the group `uxp-key` can reach, and says what
   to show and what to ask for. It gets back what the user typed, and says whether it was right.
 - The broker never stores a PIN, not even a hash, which would be quickly guessed. Checking it is
-  the key service's work, so **setting a PIN waits for the key service**.
+  the key service's work.
 - The user's programs can only learn how many requests wait for that user, and whether there is a
   phrase. After three refused or expired requests in an hour, notifications stop until the user
   opens the screen.
-- The key service does not exist yet. Until then nothing sends requests, except root with
-  `uxp-approve ask`.
+- `uxp-keyd set-pin` and `uxp-keyd change-pin` open the way to a PIN. They only ask; the PIN is
+  typed on the approval screen.
 
 **Two protections it needs.** Without them, a program of the user can take the screen away:
 
@@ -159,7 +202,7 @@ has to fail.
 If it proves unreliable on some hardware, approvals there go to a second device, or to a security
 key with its own display.
 
-**Setting up** (planned, with the key service). First boot asks for a PIN right after the account is created, offers the
+**Setting up** (planned). First boot asks for a PIN right after the account is created, offers the
 fingerprint reader and a security key if it finds them, and recommends a second method. The
 user can skip this. The device then works as an ordinary member that cannot approve, and
 says so.
@@ -193,8 +236,6 @@ stays. A locally modified image has no valid signature and gets nothing from the
   no choice. RSA-3072 or larger is preferred where the TPM supports it. The signature
   protects against a modified system at boot. It does not protect recorded data.
 - **Rescue image.** It is never approved, and always asks for the recovery key.
-- **Without Secure Boot,** nothing is sealed, as today. The opt-in
-  `tpmWithoutSecureBoot` MUST NOT be available for the key service.
 
 ## 6. Disk recovery key
 
@@ -278,8 +319,9 @@ add their own key store and approver later.
 |---|---|---|
 | Stop writing `home/.vault`; exclusion list | – | a new pairing leaves no plaintext key in `home/` |
 | Approval screen with its two protections; built, and passes in a VM | – | the tests of section 4 also pass on the tablet |
-| Key service core with TPM and no-TPM storage; separate agent user | – | a user program cannot read the key or get a signature |
-| PIN and passphrase, then security key, then fingerprint | the two above | each works alone; removing one keeps the others |
+| Key service core with TPM storage and PIN; built, off by default, tested in a VM | – | a user program cannot read the key or get a signature |
+| The agent as its own user, using the key service instead of its own key file; separate admin key in the membership log | the above | no readable key in the user's home, and the key service is on by default |
+| Unlock code, then security key, then fingerprint | the key service | each works alone; removing one keeps the others |
 | Vault and recovery key replacement | key service on two devices | a locked tablet is opened with a key from another device |
 | Publisher-approved sealing | offline publisher key | an image re-signed with `db.key` unlocks neither the disk nor the keys |
 | AI key broker | vault | no API key in any harness's environment or files |
