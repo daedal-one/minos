@@ -1,0 +1,40 @@
+[package]
+name = "uxp-approve"
+description = "MinOS approval screen: shows requests of the key service where no program of the user can interfere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cosmic-ui = ["dep:cosmic"]
+
+[[bin]]
+name = "uxp-approve"
+path = "src/main.rs"
+
+[[bin]]
+name = "uxp-approve-screen"
+path = "src/bin/screen.rs"
+required-features = ["cosmic-ui"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus = { version = "6.6", default-features = false, features = ["proxy", "tokio"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[dependencies.cosmic]
+package = "libcosmic"
+git = "https://github.com/pop-os/libcosmic"
+default-features = false
+features = ["tokio", "wayland", "winit"]
+optional = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -80,8 +80,9 @@ not for the terminal, the file manager, the editor, or anything started from the
 **The approval screen.** MinOS uses a separate full-screen session on its own virtual terminal,
 as the login screen does:
 
-- `uxp-approve.service` runs as the system user `uxp-approve`, with a minimal compositor that
-  shows one program and accepts no other clients. It draws its own on-screen keyboard, for
+- `uxp-approve-screen.service` runs as the system user `uxp-approve`, with a minimal compositor
+  that shows one program. It is built without X11, because any program could otherwise make it
+  start an X server. The screen draws its own on-screen keyboard, for
   tablets.
 - The user's programs are clients of a different compositor on a different terminal. They
   cannot draw there, capture it, or send it input. This relies on the user having **no access
@@ -91,9 +92,26 @@ as the login screen does:
 - A program's request shows a notification: *Something is waiting for your approval*. The user
   presses **Ctrl+Alt+Shift+Esc**, and `uxp-approve` shows the request. systemd's `logind` handles
   this combination (since version 257) and announces it as `SecureAttentionKey`.
-- The screen shows the user's chosen phrase, set at first boot and readable only by
-  `uxp-approve`, so an imitation in the desktop can be recognised.
+- The screen shows the user's chosen phrase, readable only by `uxp-approve`, so an imitation in the
+  desktop can be recognised. The user chooses it on the screen itself, the first time it opens, so
+  no desktop program sees it. A notification at login asks for it until then. Once set, only root
+  can clear it, with `uxp-approve forget-phrase --uid N`: COSMIC does not report that it is locked,
+  so whoever finds the device could otherwise replace it.
 - After the answer, the system returns to the desktop.
+
+**How the key service uses it.** The code is `crates/uxp-approve` and
+`nixos/modules/approval-screen.nix`, enabled wherever COSMIC is.
+
+- `uxp-approve-broker.service` keeps the requests. The key service connects to
+  `/run/uxp-approve/request.sock`, which only root and the group `uxp-key` can reach, and says what
+  to show and what to ask for. It gets back what the user typed, and says whether it was right.
+- The broker never stores a PIN, not even a hash, which would be quickly guessed. Checking it is
+  the key service's work, so **setting a PIN waits for the key service**.
+- The user's programs can only learn how many requests wait for that user, and whether there is a
+  phrase. After three refused or expired requests in an hour, notifications stop until the user
+  opens the screen.
+- The key service does not exist yet. Until then nothing sends requests, except root with
+  `uxp-approve ask`.
 
 **Two protections it needs.** Without them, a program of the user can take the screen away:
 
@@ -108,8 +126,9 @@ as the login screen does:
    `logind`, and programs draw through `/dev/dri/renderD*`, which stays open to them. Any MinOS
    program that opens `card*` itself would stop working.
 
-**Tested** on 2026-12-23 in an x86_64 virtual machine, with nixpkgs' COSMIC and a prototype of the
-screen: `nixos/tests/approval-screen`. It is not yet one of the flake's checks.
+**Tested** on 2026-12-23 with the real screen, in an x86_64 virtual machine with nixpkgs' COSMIC:
+the flake check `approval-screen`. `approval-screen.unprotected` leaves the protections out, and
+has to fail.
 
 | A program of the user tries to | Without the two protections | With them |
 |---|---|---|
@@ -123,6 +142,9 @@ screen: `nixos/tests/approval-screen`. It is not yet one of the flake's checks.
   malicious.
 - Twenty switches there and back worked. The screen also opens from a locked desktop, which stays
   locked, and from the login screen.
+- Choosing the phrase, a wrong and then a right PIN, refusing, and the number pad with a pointer
+  all work. The user's programs can neither read the phrase, nor send a request, nor act as the
+  screen.
 - A bare `cosmic-comp`, started as at first boot, still works with the device rule.
 
 **Not tested yet:**
@@ -131,12 +153,13 @@ screen: `nixos/tests/approval-screen`. It is not yet one of the flake's checks.
 2. AgentShell's session, and confined apps drawing on a real graphics card, under the device rule;
 3. which button on tablets can take the place of the key combination. A long press of the power
    button is the first candidate;
-4. the real screen. The prototype has no request, phrase, PIN or on-screen keyboard.
+4. a real touch screen, the on-screen keyboard for text, and the phrase after a restart on an
+   installed system.
 
 If it proves unreliable on some hardware, approvals there go to a second device, or to a security
 key with its own display.
 
-**Setting up.** First boot asks for a PIN right after the account is created, offers the
+**Setting up** (planned, with the key service). First boot asks for a PIN right after the account is created, offers the
 fingerprint reader and a security key if it finds them, and recommends a second method. The
 user can skip this. The device then works as an ordinary member that cannot approve, and
 says so.
@@ -254,7 +277,7 @@ add their own key store and approver later.
 | Step | Depends on | Done when |
 |---|---|---|
 | Stop writing `home/.vault`; exclusion list | – | a new pairing leaves no plaintext key in `home/` |
-| Approval screen with its two protections; prototype passes in a VM | – | the tests of section 4 pass with the real screen, in a VM and on the tablet |
+| Approval screen with its two protections; built, and passes in a VM | – | the tests of section 4 also pass on the tablet |
 | Key service core with TPM and no-TPM storage; separate agent user | – | a user program cannot read the key or get a signature |
 | PIN and passphrase, then security key, then fingerprint | the two above | each works alone; removing one keeps the others |
 | Vault and recovery key replacement | key service on two devices | a locked tablet is opened with a key from another device |

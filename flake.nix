@@ -284,6 +284,11 @@
           inherit (hvf.minos.craftApps.flakePinnedPackages) pdfcraft vectorcraft photocraft wordcraft;
           minos-launcher = mkCosmicCrate pkgs "minos-launcher";
           cosmic-applet-uxp = mkCosmicCrate pkgs "cosmic-applet-uxp";
+          # Only the screen draws. The rest also runs as root, and needs none of these libraries.
+          uxp-approve = (mkCosmicCrate pkgs "uxp-approve").overrideAttrs (old: {
+            env = { };
+            postFixup = builtins.replaceStrings [ "/bin/uxp-approve\"" ] [ "/bin/uxp-approve-screen\"" ] old.postFixup;
+          });
           desktop-vm = desktop.system.build.vm;
           desktop-hvf-artifacts = pkgs.linkFarm "minos-desktop-hvf-artifacts" [
             {
@@ -475,6 +480,9 @@
         minos-update-secureboot = import ./nixos/tests/minos-update.nix {
           inherit pkgs self;
           secureBoot = true;
+        };
+        approval-screen = import ./nixos/tests/approval-screen {
+          inherit pkgs self;
         };
         service-sandbox = import ./nixos/tests/service-sandbox.nix {
           inherit pkgs self;
