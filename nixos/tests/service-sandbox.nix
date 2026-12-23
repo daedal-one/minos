@@ -312,9 +312,7 @@ pkgs.testers.nixosTest {
 
         seed = "/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed"
         machine.succeed(f"mkdir -p {seed}/alice && chmod 0711 {seed} && echo '{{}}' > {seed}/alice/agent.json && chown -R alice {seed}/alice")
-        # The import works but the unit ends "failed", as without the sandbox: the user cannot remove
-        # their directory from the root-owned parent uxp-boot creates.
-        machine.execute("su alice -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart minos-firstboot-seed-import.service'")
+        machine.succeed("su alice -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart minos-firstboot-seed-import.service'")
         user("test -f ~/.config/minos/agent.json")
         machine.fail(f"test -e {seed}/alice/agent.json")
 

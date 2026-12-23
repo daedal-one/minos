@@ -62,6 +62,12 @@ let
       [ -e "$f" ] || [ -L "$f" ] || : > "$f"
     done
   '';
+
+  # Handed-off links open through the portal, outside uxp-agent's sandbox.
+  openLink = pkgs.writeShellScriptBin "xdg-open" ''
+    exec ${pkgs.systemd}/bin/busctl --user call org.freedesktop.portal.Desktop \
+      /org/freedesktop/portal/desktop org.freedesktop.portal.OpenURI OpenURI 'ssa{sv}' "" "$1" 0
+  '';
 in
 {
   options.minos.uxp = {
@@ -331,18 +337,19 @@ in
                 install -m 0600 "$src_path" "$dst_path"
               fi
             done
-            rm -rf "$SEED_DIR"
+            # The directory itself stays: its parent belongs to root.
+            find "$SEED_DIR" -mindepth 1 -delete
           fi
         '';
       };
 
-      # notify-send reaches the session bus through a proxy that only allows notifications: the bus
-      # itself would let uxp-agent, or a command it runs, start units outside the sandbox.
+      # The session bus through a proxy that only allows notifications, media players and opening
+      # links: the bus itself would let uxp-agent, or a command it runs, start units outside the sandbox.
       systemd.user.services.uxp-agent-bus = lib.mkIf (cfg.fabric.agentPackage != null) {
-        description = "Notification-only session bus for uxp-agent";
+        description = "Filtered session bus for uxp-agent";
         unitConfig.ConditionUser = "!@system";
         serviceConfig = sandbox.restrict // {
-          ExecStart = "${pkgs.xdg-dbus-proxy}/bin/xdg-dbus-proxy unix:path=%t/bus %t/uxp-agent-bus --filter --talk=org.freedesktop.Notifications";
+          ExecStart = "${pkgs.xdg-dbus-proxy}/bin/xdg-dbus-proxy unix:path=%t/bus %t/uxp-agent-bus --filter --talk=org.freedesktop.Notifications --talk=org.mpris.MediaPlayer2.* --call=org.freedesktop.portal.Desktop=org.freedesktop.portal.OpenURI.OpenURI@/org/freedesktop/portal/desktop";
           Restart = "always";
           RestartSec = 2;
         };
@@ -358,7 +365,14 @@ in
           ConditionUser = "!@system";
           StartLimitIntervalSec = 0;
         };
-        path = [ pkgs.wl-clipboard pkgs.libnotify ];
+        path = [
+          pkgs.wl-clipboard
+          pkgs.libnotify
+          pkgs.pipewire # pw-cat, for shared audio
+          pkgs.wireplumber # wpctl
+          pkgs.playerctl
+          openLink
+        ];
         serviceConfig = sandbox.user // {
           # Exec'd commands must keep working: JITs, nested sandboxes and builds included.
           MemoryDenyWriteExecute = false;
