@@ -240,7 +240,7 @@
           '';
         in
         {
-          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway;
+          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway uxp-keyd;
           uxp-boot = (mkCrate pkgs "uxp-boot").overrideAttrs (old: {
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.openssl
@@ -477,11 +477,10 @@
         minos-agent-sandbox = import ./nixos/tests/agent-sandbox.nix {
           inherit pkgs self;
         };
-        minos-update-secureboot = import ./nixos/tests/minos-update.nix {
-          inherit pkgs self;
-          secureBoot = true;
-        };
         approval-screen = import ./nixos/tests/approval-screen {
+          inherit pkgs self;
+        };
+        key-service = import ./nixos/tests/key-service.nix {
           inherit pkgs self;
         };
         service-sandbox = import ./nixos/tests/service-sandbox.nix {

@@ -89,7 +89,6 @@ let
   tpm2SealArgs = lib.concatStringsSep " " (
     [ "tpm2-seal" "--state" "/mnt/state" "--esp" "/boot" ]
     ++ lib.optional (!cfg.tpm2AutoUnlock) "--no-auto-unlock"
-    ++ lib.optional cfg.tpmWithoutSecureBoot "--allow-without-secure-boot"
   );
 
   resealTpm2Bin = pkgs.writeShellScriptBin "minos-reseal-tpm2" ''
@@ -153,17 +152,6 @@ in
       description = "Auto-unlock the main encrypted state partition at boot via TPM2 PCR 7 Secure Boot policy.";
     };
 
-    tpmWithoutSecureBoot = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = ''
-        Seal the state volume to the TPM even when Secure Boot is not enforcing with this
-        machine's keys. PCR 7 then does not stop another OS booted on the same machine from
-        unsealing the disk, so a stolen whole device is not protected; only a drive moved to a
-        different machine is. Leave off unless typing a key at each boot is not possible.
-      '';
-    };
-
     enableRescueUki = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -213,6 +201,7 @@ in
       "zram"
       "tpm_tis"
       "tpm_crb"
+      "efivarfs"
     ];
     boot.initrd.kernelModules = [
       "vfat"
@@ -226,6 +215,7 @@ in
       "xfs"
       "tpm_tis"
       "tpm_crb"
+      "efivarfs"
     ];
     boot.kernelModules = [
       "loop"
@@ -286,6 +276,45 @@ in
         RemainAfterExit = true;
         ExecStart = "${bootBin} cap-tpm2-pcr --pcr 7";
       };
+    };
+
+    # MinOS does not run without a TPM 2.0 and Secure Boot: say so before anything unlocks the disk.
+    # A modified system can skip this. What stops that one is the TPM, which keeps the disk locked.
+    boot.initrd.systemd.services.minos-check-platform = {
+      description = "Check for a TPM 2.0 and Secure Boot";
+      wantedBy = [ "sysinit.target" ];
+      # However it fails, the disk stays locked.
+      requiredBy = [
+        "systemd-cryptsetup@state.service"
+        "minos-firstboot-luks.service"
+      ];
+      after = [ "systemd-modules-load.service" ];
+      wants = [ "systemd-modules-load.service" ];
+      before = [
+        "cryptsetup-pre.target"
+        "systemd-cryptsetup@state.service"
+        "minos-firstboot-luks.service"
+      ];
+      unitConfig = {
+        DefaultDependencies = false;
+        ConditionKernelCommandLine = "!minos.rescue=1";
+      };
+      path = [ pkgs.util-linux pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        TimeoutStartSec = "infinity";
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+      };
+      script = ''
+        mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || true
+        ${bootBin} check-platform && exit 0
+        echo "Your data is safe. The firmware settings open in two minutes."
+        sleep 120
+        /bin/systemctl --force reboot --firmware-setup || /bin/systemctl --force reboot
+        sleep infinity
+      '';
     };
 
     boot.initrd.luks.devices."state" = {
@@ -452,12 +481,15 @@ in
     };
     boot.loader.efi.canTouchEfiVariables = true;
 
-    # On Boot #1 (before greetd or user onboarding begins), seal TPM 2.0 PCR 7 if Secure Boot is
-    # enforcing, and wipe the temporary transition keyslot + file either way. Runs again on each
-    # boot until the file is gone.
+    # On Boot #1 (before greetd or user onboarding begins), seal TPM 2.0 PCR 7 and wipe the temporary
+    # transition keyslot + file. Until that works nobody can set up or log in, and each boot retries.
     systemd.services.minos-tpm2-firstboot-seal = {
       description = "Seal LUKS2 state volume to TPM 2.0 PCR 7 (Secure Boot required) and wipe transition key";
       wantedBy = [ "multi-user.target" ];
+      requiredBy = [
+        "greetd.service"
+        "minos-setupd.service"
+      ];
       before = [
         "greetd.service"
         "display-manager.service"

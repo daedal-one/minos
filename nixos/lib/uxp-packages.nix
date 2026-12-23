@@ -46,6 +46,41 @@ in
     '';
   };
 
+  uxp-keyd = pkgs.rustPlatform.buildRustPackage {
+    pname = "uxp-keyd";
+    version = "0.1.0";
+    src = cleanUxpSrc;
+    sourceRoot = "${cleanUxpSrc.name or "source"}/uxp-fabric-node";
+    cargoLock = {
+      lockFile = "${uxp}/uxp-fabric-node/Cargo.lock";
+      allowBuiltinFetchGit = true;
+    };
+    nativeBuildInputs = with pkgs; [
+      cmake
+      pkg-config
+      perl
+    ];
+    buildInputs = [ pkgs.tpm2-tss ];
+    cargoBuildFlags = [
+      "-p"
+      "uxp-keyd"
+      "--features"
+      "tpm"
+    ];
+    cargoTestFlags = [
+      "-p"
+      "uxp-keyd"
+      "--features"
+      "tpm"
+    ];
+    postPatch = ''
+      rm -rf target ../uxp-core/target
+    '';
+    preBuild = ''
+      unset AWS_LC_SYS_USE_SYSTEM
+    '';
+  };
+
   uxp-fsd = pkgs.rustPlatform.buildRustPackage {
     pname = "uxp-fsd";
     version = "0.1.0";
