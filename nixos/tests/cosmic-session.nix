@@ -1,6 +1,6 @@
 # A whole COSMIC login (greeter, compositor, panel, daemons, apps) with nixpkgs' COSMIC packages.
 # Run without SELinux for a baseline, then with it: failures that appear only there are its doing.
-{ pkgs, selinux ? null }:
+{ pkgs, selinux ? "permissive" }:
 let
   inherit (pkgs) lib;
   trial = import ./selinux-trial.nix { inherit lib pkgs; mode = selinux; };

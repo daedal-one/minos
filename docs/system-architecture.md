@@ -399,10 +399,12 @@ own keys and the rest of `$HOME`, drive the desktop over Wayland, use the other 
 `$XDG_RUNTIME_DIR` (PipeWire, `minosd`, `uxp-mcp-bridge`), and replace a startup file that did not
 exist, or was saved again, since the agent started.
 
-## 10. SELinux (trial, off by default)
+## 10. SELinux (log-only)
 
 `minos.selinux.enable` adds a second barrier around what bubblewrap already confines, for the day a
-sandbox has a hole. It only logs unless `minos.selinux.enforcing` is set as well. The policy is our
+sandbox has a hole. The bare-metal image turns it on. It only logs what it would refuse
+(`journalctl -b -g 'avc: +denied'`) until `minos.selinux.enforcing` is set as well; that waits for real
+hardware, real agent sessions and labels inside `systemd-homed` volumes. The policy is our
 own and small (`nixos/modules/selinux/policy.py`); no distribution policy is used.
 
 | Domain | Who | May |
@@ -427,6 +429,6 @@ Limits:
 - Flatpak apps run in `os_t`.
 - User accounts live in `systemd-homed` volumes. Labels inside them are untested.
 
-The `*-selinux-permissive` and `*-selinux-enforcing` flake checks run the existing VM tests with it, and
+The VM tests run with it in log-only mode, and as `*-selinux-enforcing` flake checks enforcing. They
 fail if anything in `os_t` is refused, or if a program asks for a class the policy does not declare. The enforcing agent test also runs the break-out attempts
 without the sandbox: SELinux alone stops all but the five that use the network.

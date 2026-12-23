@@ -1,4 +1,4 @@
-# SELinux with a small policy of our own (policy.py). Off by default: a trial.
+# SELinux with a small policy of our own (policy.py). The bare-metal image uses it log-only.
 {
   config,
   lib,

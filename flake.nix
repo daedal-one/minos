@@ -480,33 +480,17 @@
           inherit pkgs self;
         };
         cosmic-session = import ./nixos/tests/cosmic-session.nix { inherit pkgs; };
-        cosmic-session-selinux-permissive = import ./nixos/tests/cosmic-session.nix {
-          inherit pkgs;
-          selinux = "permissive";
-        };
         cosmic-session-selinux-enforcing = import ./nixos/tests/cosmic-session.nix {
           inherit pkgs;
           selinux = "enforcing";
-        };
-        minos-update-selinux-permissive = import ./nixos/tests/minos-update.nix {
-          inherit pkgs self;
-          selinux = "permissive";
         };
         minos-update-selinux-enforcing = import ./nixos/tests/minos-update.nix {
           inherit pkgs self;
           selinux = "enforcing";
         };
-        minos-agent-sandbox-selinux-permissive = import ./nixos/tests/agent-sandbox.nix {
-          inherit pkgs self;
-          selinux = "permissive";
-        };
         minos-agent-sandbox-selinux-enforcing = import ./nixos/tests/agent-sandbox.nix {
           inherit pkgs self;
           selinux = "enforcing";
-        };
-        app-sandbox-selinux-permissive = import ./nixos/tests/app-sandbox {
-          inherit pkgs self;
-          selinux = "permissive";
         };
         app-sandbox-selinux-enforcing = import ./nixos/tests/app-sandbox {
           inherit pkgs self;

@@ -1,6 +1,6 @@
 # The app sandbox with the real wrapper, portals and cosmic-comp. Every isolation check is run a
 # second time without the sandbox, where it has to come out the other way.
-{ pkgs, self, selinux ? null }:
+{ pkgs, self, selinux ? "permissive" }:
 let
   inherit (pkgs) lib;
   trial = import ../selinux-trial.nix { inherit lib pkgs; mode = selinux; };

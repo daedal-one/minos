@@ -12,7 +12,7 @@
   pkgs,
   self,
   secureBoot ? false,
-  selinux ? null,
+  selinux ? "permissive",
 }:
 let
   inherit (pkgs) lib;

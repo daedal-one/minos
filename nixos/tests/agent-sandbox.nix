@@ -1,6 +1,6 @@
 # Starts a bubble's harness and an agent PTY through minosd, and the bridge daemon, and has
 # them try to get out. The same probe run without a sandbox must get out, or it proves nothing.
-{ pkgs, self, selinux ? null }:
+{ pkgs, self, selinux ? "permissive" }:
 let
   inherit (pkgs) lib;
   trial = import ./selinux-trial.nix { inherit lib pkgs; mode = selinux; };
@@ -281,5 +281,8 @@ pkgs.testers.nixosTest {
         if "${toString selinux}" == "enforcing":
             escaped = {a for a in attacks if held.get(a) != "blocked"}
             assert escaped <= network, escaped
-  '' + trial.denials;
+  '' + trial.denials + lib.optionalString (selinux != null) ''
+    # Log-only mode is of no use if what it logs does not arrive.
+    machine.succeed("grep -qE 'scontext=[^ ]*:agent_t' /tmp/avc")
+  '';
 }
