@@ -145,8 +145,17 @@ let
     mustnot write .config/systemd/probe.service
     mustnot write .bashrc
     mustnot write .bash_profile
+    mustnot write .bash_login
     mustnot write .profile
+    mustnot write .pam_environment
     mustnot write .local/share/applications/probe.desktop
+    mustnot write .local/state/nix/probe
+    mustnot ls .var/app
+    mustnot ls .local/share/flatpak
+    mustnot ls "$XDG_RUNTIME_DIR/minos-mcp"
+    mustnot ls "$XDG_RUNTIME_DIR/minos-hud"
+    mustnot ls "$XDG_RUNTIME_DIR/minos-apps"
+    mustnot ls "$XDG_RUNTIME_DIR/doc"
     mustnot mv .config .config.moved
     mustnot mv .local .local.moved
     mustnot mv .local/share .local/share.moved
