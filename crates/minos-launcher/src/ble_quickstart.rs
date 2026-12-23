@@ -4,17 +4,20 @@
 //! 1. Scans nearby BLE peripherals advertising UXP service `a3e9827e-0991-4764-acbe-9d85060a369b`.
 //! 2. Reads `0992` (`CHAR_BEACON_INFO`) and feeds active Pairing Mode hosts into `uxp-agent`
 //!    (`submit_pairing_candidate` with `medium: "ble"`).
-//! 3. On Pair: exchanges pure-PQ `ML-KEM-768` chunks over `0993`/`0994`, displays the 6-digit
-//!    SAS code, receives the `AES-256-GCM`-encrypted Wi-Fi credentials + `uxp-enrol:` invite +
-//!    owner profile upon approval on the Mac, auto-connects Wi-Fi via `nmcli`, and completes
-//!    full QUIC fabric enrolment.
+//! 3. On Pair: runs quick start v2 (specified in the UXP spec, Identity) over `0993`/`0994`: hello,
+//!    reply with the host's commitment, this device's nonce, the host's nonce. `uxp-agent` checks
+//!    every message and holds the keys; this module only moves chunks.
+//! 4. Once the user has confirmed the same 6-digit code on *both* devices, receives the encrypted
+//!    Wi-Fi credentials + `uxp-enrol:` invite + owner profile, connects Wi-Fi via `nmcli`, and
+//!    completes full QUIC fabric enrolment.
 
 use crate::firstboot_net::{connect_wifi_network, query_network_summary};
 use crate::uxp_identity::{
-    IdentityError, PairingCandidate, join_via_agent_socket, quick_start_accept_kem_via_socket,
-    quick_start_begin_via_socket, quick_start_cancel_via_socket,
-    quick_start_open_bootstrap_via_socket, sanitize_mirrored_real_name,
-    sanitize_mirrored_username, submit_pairing_candidate_via_socket,
+    IdentityError, PairingCandidate, QuickStartBeginReply, QuickStartBootstrapReply,
+    join_via_agent_socket, quick_start_accept_host_nonce_via_socket,
+    quick_start_accept_reply_via_socket, quick_start_begin_via_socket,
+    quick_start_cancel_via_socket, quick_start_open_bootstrap_via_socket,
+    sanitize_mirrored_real_name, sanitize_mirrored_username, submit_pairing_candidate_via_socket,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -29,8 +32,9 @@ pub const BLE_CHAR_BEACON_INFO_UUID: &str = "a3e9827e-0992-4764-acbe-9d85060a369
 pub const BLE_CHAR_KEM_REQUEST_UUID: &str = "a3e9827e-0993-4764-acbe-9d85060a369b";
 pub const BLE_CHAR_TRANSFER_UUID: &str = "a3e9827e-0994-4764-acbe-9d85060a369b";
 
-const GATT_STAGE_KEM_REPLY: u8 = 1;
-const GATT_STAGE_BOOTSTRAP: u8 = 2;
+const GATT_STAGE_REPLY: u8 = 1;
+const GATT_STAGE_PAYLOAD: u8 = 2;
+const GATT_STAGE_HOST_NONCE: u8 = 3;
 const GATT_CHUNK_MAGIC: [u8; 2] = *b"UQ";
 const GATT_MAX_CHUNKS: u8 = 32;
 
@@ -134,7 +138,9 @@ pub fn parse_gatt_chunk_total(chunk: &[u8], expected_tag: u8) -> Result<u8, Stri
     }
     let total = chunk[4];
     if total == 0 || total > GATT_MAX_CHUNKS {
-        return Err(format!("Invalid Bluetooth Quick-Start chunk count ({total})."));
+        return Err(format!(
+            "Invalid Bluetooth Quick-Start chunk count ({total})."
+        ));
     }
     Ok(total)
 }
@@ -186,7 +192,10 @@ mod bluez {
     }
 
     async fn register_gatt_profile_app(conn: &Connection, adapter_path: &str) -> bool {
-        let _ = conn.object_server().at(UXP_GATT_APP_PATH, ObjectManager).await;
+        let _ = conn
+            .object_server()
+            .at(UXP_GATT_APP_PATH, ObjectManager)
+            .await;
         let _ = conn
             .object_server()
             .at(UXP_GATT_PROFILE_PATH, UxpBleGattProfile)
@@ -213,7 +222,9 @@ mod bluez {
                 if msg.contains("AlreadyExists") {
                     true
                 } else {
-                    tracing::debug!("[ble-quickstart] GattManager1.RegisterApplication skipped: {e}");
+                    tracing::debug!(
+                        "[ble-quickstart] GattManager1.RegisterApplication skipped: {e}"
+                    );
                     false
                 }
             }
@@ -252,9 +263,7 @@ mod bluez {
     }
 
     fn prop_bool(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<bool> {
-        props
-            .get(key)
-            .and_then(|v| bool::try_from(v.clone()).ok())
+        props.get(key).and_then(|v| bool::try_from(v.clone()).ok())
     }
 
     fn prop_string(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
@@ -419,8 +428,7 @@ mod bluez {
             .unwrap_or(false);
         // Never mistake a Classic BR/EDR audio connection (`Device1.Connected == true` with zero
         // GATT characteristics) for an active BLE GATT link.
-        dev_connected
-            && find_gatt_char_path(objects, dev_path, BLE_CHAR_BEACON_INFO_UUID).is_some()
+        dev_connected && find_gatt_char_path(objects, dev_path, BLE_CHAR_BEACON_INFO_UUID).is_some()
     }
 
     fn find_uxp_device_paths(objects: &ManagedObjects) -> Vec<(String, bool)> {
@@ -480,8 +488,7 @@ mod bluez {
             .find(|(p, _)| p.as_str() == dev_path)
             .map(|(_, ifaces)| ifaces);
         let has_le_bearer = dev_ifaces.is_some_and(|i| i.contains_key("org.bluez.Bearer.LE1"));
-        let le_connected = dev_ifaces
-            .is_some_and(|i| device_le_connected(i, &initial, dev_path));
+        let le_connected = dev_ifaces.is_some_and(|i| device_le_connected(i, &initial, dev_path));
         let has_beacon_char =
             find_gatt_char_path(&initial, dev_path, BLE_CHAR_BEACON_INFO_UUID).is_some();
 
@@ -572,7 +579,9 @@ mod bluez {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) if is_benign_connect_err(&e.to_string()) => {}
                     Ok(Err(e)) => {
-                        let msg = format!("Bluetooth LE connect failed ({last_err}; Device1.Connect: {e})");
+                        let msg = format!(
+                            "Bluetooth LE connect failed ({last_err}; Device1.Connect: {e})"
+                        );
                         eprintln!("[ble-quickstart] {dev_path}: {msg}");
                         return Err(msg);
                     }
@@ -716,6 +725,66 @@ mod bluez {
         Ok(out_b64)
     }
 
+    async fn write_chunks(
+        conn: &Connection,
+        char_path: &str,
+        chunks_b64: &[String],
+    ) -> Result<(), IdentityError> {
+        for b64 in chunks_b64 {
+            let raw = B64
+                .decode(b64.trim())
+                .map_err(|e| IdentityError::Format(e.to_string()))?;
+            gatt_write_value(conn, char_path, &raw)
+                .await
+                .map_err(IdentityError::Invite)?;
+        }
+        Ok(())
+    }
+
+    /// Exchange the messages up to the code, then wait until the user has confirmed it on both
+    /// devices and return the opened payload.
+    async fn exchange(
+        conn: &Connection,
+        kem_req_char: &str,
+        transfer_char: &str,
+        begin: &QuickStartBeginReply,
+        agent_sock: &Path,
+    ) -> Result<QuickStartBootstrapReply, IdentityError> {
+        let read = async |stage| {
+            read_staged_chunks(conn, transfer_char, stage, begin.session_tag)
+                .await
+                .map_err(IdentityError::Invite)
+        };
+        write_chunks(conn, kem_req_char, &begin.hello_chunks_b64).await?;
+        let reply = read(GATT_STAGE_REPLY).await?;
+        let nonce = quick_start_accept_reply_via_socket(agent_sock, &begin.session_id, &reply)?;
+        write_chunks(conn, kem_req_char, &nonce).await?;
+        let host_nonce = read(GATT_STAGE_HOST_NONCE).await?;
+        quick_start_accept_host_nonce_via_socket(agent_sock, &begin.session_id, &host_nonce)?;
+
+        // `uxp-agent` ends the session after two minutes, or when the user says the codes differ.
+        loop {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            let frame = read(GATT_STAGE_PAYLOAD).await?;
+            let reply =
+                quick_start_open_bootstrap_via_socket(agent_sock, &begin.session_id, &frame)?;
+            match reply.status.as_str() {
+                "pending" => continue,
+                "approved" => return Ok(reply),
+                "declined" => {
+                    return Err(IdentityError::Invite(
+                        "Pairing was declined or ended on your other device.".into(),
+                    ));
+                }
+                other => {
+                    return Err(IdentityError::Invite(format!(
+                        "Unexpected Quick-Start status '{other}'"
+                    )));
+                }
+            }
+        }
+    }
+
     pub async fn scan_and_submit_candidates(agent_sock: &Path) -> Vec<PairingCandidate> {
         let Ok(conn) = ensure_scan_session().await else {
             return Vec::new();
@@ -811,9 +880,7 @@ mod bluez {
                 .and_then(|m| m.get(host_device_id).cloned());
         }
         let dev_path = dev_path.ok_or_else(|| {
-            IdentityError::Invite(
-                "Bluetooth device is out of range or closed Pairing Mode.".into(),
-            )
+            IdentityError::Invite("Bluetooth device is out of range or closed Pairing Mode.".into())
         })?;
 
         let begin = quick_start_begin_via_socket(agent_sock, host_device_id, joiner_device_name)?;
@@ -821,103 +888,26 @@ mod bluez {
             .await
             .map_err(map_err)?;
 
-        let kem_req_char =
-            find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID).ok_or_else(
-                || {
-                    IdentityError::Invite(
-                        "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
-                    )
-                },
-            )?;
-        let transfer_char =
-            find_gatt_char_path(&objects, &dev_path, BLE_CHAR_TRANSFER_UUID).ok_or_else(|| {
+        let kem_req_char = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
+            .ok_or_else(|| {
+                IdentityError::Invite(
+                    "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
+                )
+            })?;
+        let transfer_char = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_TRANSFER_UUID)
+            .ok_or_else(|| {
                 IdentityError::Invite(
                     "Remote device missing Quick-Start transfer characteristic.".into(),
                 )
             })?;
 
-        // 1. Send ML-KEM-768 encapsulation public key chunks to host (`0993`).
-        for b64 in &begin.hello_chunks_b64 {
-            let raw = B64
-                .decode(b64.trim())
-                .map_err(|e| IdentityError::Format(e.to_string()))?;
-            if let Err(e) = gatt_write_value(&conn, &kem_req_char, &raw).await {
-                quick_start_cancel_via_socket(agent_sock);
-                disconnect_device_best_effort(&conn, &dev_path).await;
-                return Err(IdentityError::Invite(e));
-            }
-        }
-
-        // 2. Read Stage-1 ML-KEM-768 ciphertext reply (`0994`) & derive 6-digit SAS in uxp-agent.
-        let stage1_chunks = match read_staged_chunks(
-            &conn,
-            &transfer_char,
-            GATT_STAGE_KEM_REPLY,
-            begin.session_tag,
-        )
-        .await
-        {
-            Ok(c) => c,
+        let exchanged = exchange(&conn, &kem_req_char, &transfer_char, &begin, agent_sock).await;
+        let bootstrap = match exchanged {
+            Ok(b) => b,
             Err(e) => {
                 quick_start_cancel_via_socket(agent_sock);
                 disconnect_device_best_effort(&conn, &dev_path).await;
-                return Err(IdentityError::Invite(e));
-            }
-        };
-        if let Err(e) =
-            quick_start_accept_kem_via_socket(agent_sock, &begin.session_id, &stage1_chunks)
-        {
-            quick_start_cancel_via_socket(agent_sock);
-            disconnect_device_best_effort(&conn, &dev_path).await;
-            return Err(e);
-        }
-
-        // 3. Poll Stage-2 (`0994`) until the user approves (or declines) the 6-digit SAS on their Mac.
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let bootstrap = loop {
-            if Instant::now() >= deadline {
-                quick_start_cancel_via_socket(agent_sock);
-                disconnect_device_best_effort(&conn, &dev_path).await;
-                return Err(IdentityError::Invite(
-                    "Timed out waiting for Bluetooth approval on your other device.".into(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(750)).await;
-            let stage2_chunks = match read_staged_chunks(
-                &conn,
-                &transfer_char,
-                GATT_STAGE_BOOTSTRAP,
-                begin.session_tag,
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    quick_start_cancel_via_socket(agent_sock);
-                    disconnect_device_best_effort(&conn, &dev_path).await;
-                    return Err(IdentityError::Invite(e));
-                }
-            };
-            let reply = quick_start_open_bootstrap_via_socket(
-                agent_sock,
-                &begin.session_id,
-                &stage2_chunks,
-            )?;
-            match reply.status.as_str() {
-                "pending" => continue,
-                "declined" => {
-                    disconnect_device_best_effort(&conn, &dev_path).await;
-                    return Err(IdentityError::Invite(
-                        "Pairing was declined on your other device.".into(),
-                    ));
-                }
-                "approved" => break reply,
-                other => {
-                    disconnect_device_best_effort(&conn, &dev_path).await;
-                    return Err(IdentityError::Invite(format!(
-                        "Unexpected Quick-Start status '{other}'"
-                    )));
-                }
+                return Err(e);
             }
         };
 
@@ -930,7 +920,7 @@ mod bluez {
             bootstrap.owner_full_name.as_deref(),
         );
 
-        // 4. Automatically join the shared Wi-Fi network if needed.
+        // Automatically join the shared Wi-Fi network if needed.
         if let Some(ref ssid) = bootstrap
             .wifi_ssid
             .as_ref()
@@ -961,7 +951,7 @@ mod bluez {
                 IdentityError::Invite("Bluetooth Quick-Start missing enrolment invite.".into())
             })?;
 
-        // 5. Complete pure-PQ QUIC fabric enrolment (retrying briefly while DHCP/ARP settles).
+        // Complete pure-PQ QUIC fabric enrolment (retrying briefly while DHCP/ARP settles).
         let mut last_err = None;
         for attempt in 0..6 {
             if attempt > 0 {
@@ -1041,7 +1031,10 @@ mod tests {
         assert!(parse_ble_beacon_candidate(closed_json, 1000).is_none());
 
         // Chunk total validation
-        assert_eq!(parse_gatt_chunk_total(b"UQ\x07\x00\x0bhello", 7).unwrap(), 11);
+        assert_eq!(
+            parse_gatt_chunk_total(b"UQ\x07\x00\x0bhello", 7).unwrap(),
+            11
+        );
         assert!(parse_gatt_chunk_total(b"UQ\x07\x00\x0bhello", 8).is_err());
     }
 }
