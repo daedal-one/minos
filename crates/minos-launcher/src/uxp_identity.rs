@@ -714,6 +714,20 @@ pub fn join_via_agent_socket(socket_path: &Path, uri: &str) -> Result<serde_json
     )
 }
 
+/// Forward a Phase-2 `uxp-enrol:` join request immediately after a confirmed BLE Quick-Start
+/// exchange so `uxp-agent` does not flash a second, different 6-digit code over `active_join`.
+#[cfg(unix)]
+pub fn join_via_agent_socket_preconfirmed(
+    socket_path: &Path,
+    uri: &str,
+) -> Result<serde_json::Value, IdentityError> {
+    agent_socket_rpc(
+        socket_path,
+        &serde_json::json!({ "cmd": "join", "uri": uri, "ble_preconfirmed": true }),
+        "uxp-agent join failed",
+    )
+}
+
 /// Query the local `uxp-agent` status over its Unix socket.
 #[cfg(unix)]
 pub fn query_agent_status(socket_path: &Path) -> Result<serde_json::Value, IdentityError> {

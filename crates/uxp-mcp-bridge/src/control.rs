@@ -126,6 +126,14 @@ pub fn default_control_socket_path() -> std::io::Result<PathBuf> {
     )
 }
 
+/// Resolve the `uxp-mcp-bridge` MCP JSON-RPC socket path (`uxp-mcp-bridge.mcp.sock`).
+pub fn default_mcp_socket_path() -> std::io::Result<PathBuf> {
+    if let Some(path) = non_empty_env("MINOS_MCP_SOCK") {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(default_control_socket_path()?.with_extension("mcp.sock"))
+}
+
 /// Safely bind a Unix domain socket at `path`: creates parent dirs `0700`, refuses to unlink
 /// non-socket files/symlinks, binds, and restricts socket permissions to `0600`.
 pub fn bind_secure_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
@@ -255,7 +263,77 @@ pub fn spawn_control_server(
     Ok(ControlServerHandle { path })
 }
 
+#[cfg(target_os = "linux")]
+fn verify_same_uid_peer(stream: &UnixStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if cred.uid != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("control socket peer uid {} != effective uid {euid}", cred.uid),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_same_uid_peer(stream: &UnixStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            0,
+            libc::LOCAL_PEERCRED,
+            (&mut cred as *mut libc::xucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if cred.cr_uid != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "control socket peer uid {} != effective uid {euid}",
+                cred.cr_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn verify_same_uid_peer(_stream: &UnixStream) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "peer credential verification unsupported on this Unix target",
+    ))
+}
+
 fn serve_client(stream: UnixStream, policy: &PolicyEngine) -> std::io::Result<()> {
+    verify_same_uid_peer(&stream)?;
     stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
@@ -340,16 +418,25 @@ impl ControlTransport for InProcessControl {
     }
 }
 
-/// Typed Unix-socket client used by `cosmic-applet-uxp` and `minos-launcher`.
+/// Typed Unix-socket client used by `cosmic-applet-uxp`, `minos-launcher`, and `minosd`.
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     socket_path: PathBuf,
+    timeout: Duration,
 }
 
 impl ControlClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            timeout: SOCKET_IO_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(socket_path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            timeout,
         }
     }
 }
@@ -357,8 +444,8 @@ impl ControlClient {
 impl ControlTransport for ControlClient {
     fn send(&self, req: &ControlRequest) -> std::io::Result<ControlResponse> {
         let mut stream = UnixStream::connect(&self.socket_path)?;
-        stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
         let encoded = serde_json::to_string(req).map_err(std::io::Error::other)?;
         writeln!(stream, "{encoded}")?;
         stream.flush()?;

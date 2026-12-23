@@ -17,15 +17,21 @@ let
     "%h/.config/mozilla"
     "%h/.config/chromium"
     "%h/.var/app"
+    "%h/.local/share/flatpak"
     "%h/.local/share/minos-apps/org.mozilla.firefox"
     "%h/.local/share/keyrings"
     "%h/.config/minos"
-    # The session bus and the user manager would run commands outside the sandbox.
+    # The session bus, user manager, MCP bridge, HUD control tokens and portal FUSE mounts
+    # would run commands or reach files outside the sandbox.
     "%t/bus"
     "%t/systemd"
     "%t/gnupg"
     "%t/keyring"
     "%t/gcr"
+    "%t/minos-mcp"
+    "%t/minos-apps"
+    "%t/minos-hud"
+    "%t/doc"
   ];
   agentReadOnly = [
     "%h/.bashrc"
@@ -45,20 +51,35 @@ let
     "%h/.local/share/applications"
     "%h/.local/share/dbus-1"
     "%h/.local/share/systemd"
+    "%h/.local/state/nix"
   ];
-  # A path that does not exist cannot be protected, so make the ones a command could create.
+  # A path that does not exist cannot be protected by systemd's `-` prefix, so pre-create
+  # every hidden and read-only target a command could otherwise create after unit start.
   agentProtectPaths = pkgs.writeShellScript "uxp-agent-protect-paths" ''
     set -eu
     cd "$HOME"
-    mkdir -p .config/autostart .config/systemd .config/environment.d .config/fish .config/cosmic \
+    mkdir -p .mozilla .cache/mozilla .var/app \
+      .config/autostart .config/systemd .config/environment.d .config/fish .config/cosmic \
       .config/mozilla .config/chromium .config/minos .local/bin .local/share/applications \
-      .local/share/dbus-1 .local/share/systemd .local/share/minos-apps/org.mozilla.firefox
-    mkdir -p -m 0700 .ssh .gnupg
-    # bash reads only the first of these three, so a new one must not hide ~/.profile.
+      .local/share/dbus-1 .local/share/systemd .local/share/flatpak \
+      .local/share/minos-apps/org.mozilla.firefox .local/state/nix
+    mkdir -p -m 0700 .ssh .gnupg .local/share/keyrings
+    if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+      mkdir -p -m 0700 \
+        "$XDG_RUNTIME_DIR/gnupg" \
+        "$XDG_RUNTIME_DIR/keyring" \
+        "$XDG_RUNTIME_DIR/gcr" \
+        "$XDG_RUNTIME_DIR/minos-mcp" \
+        "$XDG_RUNTIME_DIR/minos-apps" \
+        "$XDG_RUNTIME_DIR/minos-hud" \
+        "$XDG_RUNTIME_DIR/doc"
+    fi
+    # bash reads only the first of `.bash_profile`, `.bash_login`, `.profile`, so ensure
+    # `.bash_profile` exists first before creating an empty `.bash_login` for read-only masking.
     if [ ! -e .bash_profile ] && [ ! -L .bash_profile ] && [ ! -e .bash_login ]; then
       echo '[ ! -r ~/.profile ] || . ~/.profile' > .bash_profile
     fi
-    for f in .bashrc .profile .zshrc .zshenv .zprofile; do
+    for f in .bashrc .bash_login .profile .zshrc .zshenv .zprofile .pam_environment; do
       [ -e "$f" ] || [ -L "$f" ] || : > "$f"
     done
   '';

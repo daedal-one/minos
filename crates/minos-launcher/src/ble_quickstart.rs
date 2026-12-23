@@ -14,7 +14,7 @@
 use crate::firstboot_net::{connect_wifi_network, query_network_summary};
 use crate::uxp_identity::{
     IdentityError, PairingCandidate, QuickStartBeginReply, QuickStartBootstrapReply,
-    join_via_agent_socket, quick_start_accept_host_nonce_via_socket,
+    join_via_agent_socket_preconfirmed, quick_start_accept_host_nonce_via_socket,
     quick_start_accept_reply_via_socket, quick_start_begin_via_socket,
     quick_start_cancel_via_socket, quick_start_open_bootstrap_via_socket,
     sanitize_mirrored_real_name, sanitize_mirrored_username, submit_pairing_candidate_via_socket,
@@ -883,23 +883,33 @@ mod bluez {
             IdentityError::Invite("Bluetooth device is out of range or closed Pairing Mode.".into())
         })?;
 
-        let begin = quick_start_begin_via_socket(agent_sock, host_device_id, joiner_device_name)?;
         let objects = connect_and_resolve_gatt(&conn, &dev_path)
             .await
             .map_err(map_err)?;
 
-        let kem_req_char = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
-            .ok_or_else(|| {
-                IdentityError::Invite(
-                    "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
-                )
-            })?;
-        let transfer_char = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_TRANSFER_UUID)
-            .ok_or_else(|| {
-                IdentityError::Invite(
-                    "Remote device missing Quick-Start transfer characteristic.".into(),
-                )
-            })?;
+        let Some(kem_req_char) = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
+        else {
+            disconnect_device_best_effort(&conn, &dev_path).await;
+            return Err(IdentityError::Invite(
+                "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
+            ));
+        };
+        let Some(transfer_char) = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_TRANSFER_UUID)
+        else {
+            disconnect_device_best_effort(&conn, &dev_path).await;
+            return Err(IdentityError::Invite(
+                "Remote device missing Quick-Start transfer characteristic.".into(),
+            ));
+        };
+
+        let begin = match quick_start_begin_via_socket(agent_sock, host_device_id, joiner_device_name)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                disconnect_device_best_effort(&conn, &dev_path).await;
+                return Err(e);
+            }
+        };
 
         let exchanged = exchange(&conn, &kem_req_char, &transfer_char, &begin, agent_sock).await;
         let bootstrap = match exchanged {
@@ -928,7 +938,8 @@ mod bluez {
             .filter(|s| !s.is_empty())
         {
             let net = query_network_summary();
-            let already_on_ssid = net.online && net.label.contains(ssid.as_str());
+            let already_on_ssid =
+                net.online && net.label.strip_prefix("Wi-Fi · ") == Some(ssid.as_str());
             if !already_on_ssid {
                 let pw = bootstrap.wifi_password.as_deref().unwrap_or("");
                 let ssid_clone = ssid.clone();
@@ -959,7 +970,11 @@ mod bluez {
             }
             let sock = agent_sock.to_path_buf();
             let uri = invite_uri.clone();
-            match tokio::task::spawn_blocking(move || join_via_agent_socket(&sock, &uri)).await {
+            match tokio::task::spawn_blocking(move || {
+                join_via_agent_socket_preconfirmed(&sock, &uri)
+            })
+            .await
+            {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => last_err = Some(e),
                 Err(e) => last_err = Some(IdentityError::Invite(e.to_string())),
