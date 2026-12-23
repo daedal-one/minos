@@ -101,6 +101,7 @@ let
     minos-updater = 35;
   };
   systemLimits = {
+    "uxp-agent@" = 22;
     uxp-clip-token = 14;
     uxp-pairing-peers = 12;
     minos-uxp-mountpoint = 17;
@@ -163,6 +164,8 @@ let
     mustnot rm -rf .ssh
     mustnot write /etc/probe
     mustnot write /var/probe
+    mustnot ls /var/lib/uxp-agent
+    mustnot ls /var/lib/uxp-agent/1000
 
     # Ways out to an unsandboxed process.
     mustnot systemd-run --user --wait true

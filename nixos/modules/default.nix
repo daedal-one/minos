@@ -3,6 +3,8 @@
   imports = [
     (import ./cosmic.nix { inherit self; })
     (import ./agentshell.nix { inherit self; })
+    (import ./approval-screen.nix { inherit self; })
+    (import ./key-service.nix { inherit self; })
     (import ./craft-apps.nix { inherit craftInputs; })
     (import ./uxp-desktop.nix { inherit self; })
     (import ./minosd.nix { inherit self; })

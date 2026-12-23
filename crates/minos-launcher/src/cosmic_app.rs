@@ -3907,7 +3907,7 @@ fn read_hardware_trust_summary() -> Option<String> {
             {
                 "TPM 2.0 Sealed"
             } else {
-                "Key needed at each boot (keyboard); auto-unlock: enable Secure Boot, then sudo minos-reseal-tpm2"
+                "Disk not sealed: run sudo minos-reseal-tpm2"
             };
             let vault = if v
                 .get("recovery_key_escrowed")

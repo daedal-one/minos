@@ -2,13 +2,13 @@
 //!
 //! The state volume is sealed to TPM2 PCR 7 only. PCR 7 records the Secure Boot policy, so with
 //! Secure Boot off (or with someone else's keys) it does not stop another OS from being booted on
-//! the same machine and unsealing the disk. Sealing therefore requires Secure Boot to be enforcing
-//! with this machine's own `PK` and `db`, unless the owner explicitly opts in.
+//! the same machine and unsealing the disk. MinOS therefore needs a TPM 2.0, and Secure Boot
+//! enforcing with this machine's own `PK` and `db`. Nothing overrides this.
 //!
-//! The installer may leave a one-boot plaintext LUKS key on the ESP ([`TRANSITION_KEY_REL`]). Its
-//! keyslot is wiped and the file removed whether or not sealing happens, but **never** before the
-//! recovery key has been shown to open a keyslot. Every failure keeps the file, so the next boot
-//! retries.
+//! The installer leaves a one-boot plaintext LUKS key on the ESP ([`TRANSITION_KEY_REL`]). Once the
+//! disk is sealed, its keyslot is wiped and the file removed, but **never** before the recovery key
+//! has been shown to open a keyslot. If sealing is not possible the file stays, the machine cannot
+//! be set up, and the next boot retries.
 
 use crate::secure_boot::{
     SecureBootPosture, load_hardware_vault, save_hardware_vault, secure_boot_dir,
@@ -21,10 +21,6 @@ use std::process::Command;
 
 /// Transition key location, relative to the ESP mount point.
 pub const TRANSITION_KEY_REL: &str = "EFI/Linux/.firstboot-tpm2.key";
-
-/// Written by the installer on the encrypted state partition when the owner opts in to TPM2
-/// sealing without Secure Boot. Relative to the state directory.
-pub const OPT_IN_MARKER_REL: &str = "persist/current/etc/minos/tpm-without-secure-boot";
 
 const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const EFI_IMAGE_SECURITY: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
@@ -158,7 +154,30 @@ pub struct SealInputs {
     pub tpm_present: bool,
     pub auto_unlock: bool,
     pub rescue: bool,
-    pub allow_without_secure_boot: bool,
+}
+
+/// What the firmware and the TPM offer, checked before the disk is written or unlocked.
+/// `setup_mode`: for the installer, which needs the firmware ready to take new keys.
+pub fn check_platform(vars: &EfiVars, tpm2: bool, setup_mode: bool) -> Result<(), &'static str> {
+    if !tpm2 {
+        return Err(
+            "This computer has no TPM 2.0, or it is turned off in the firmware settings \
+                    (often called TPM, PTT or fTPM).",
+        );
+    }
+    // Whose keys they are is checked when sealing: this machine's own are on the encrypted disk.
+    match (setup_mode, secure_boot_state(vars, None)) {
+        (true, SecureBootState::SetupMode) => Ok(()),
+        (true, SecureBootState::Unknown) => Err(
+            "The firmware does not offer Secure Boot, or the installer was not started with UEFI.",
+        ),
+        (true, _) => Err(
+            "The firmware is not in Secure Boot Setup Mode. Delete or reset the \
+                          Secure Boot keys in the firmware settings, then start the installer again.",
+        ),
+        (false, SecureBootState::ForeignKeys | SecureBootState::EnforcingOwnKeys) => Ok(()),
+        (false, _) => Err("Secure Boot is off. Turn it on in the firmware settings."),
+    }
 }
 
 /// `Ok(())` = seal to PCR 7.
@@ -169,7 +188,7 @@ pub fn seal_decision(i: SealInputs) -> Result<(), SkipReason> {
         Err(SkipReason::RescueBoot)
     } else if !i.tpm_present {
         Err(SkipReason::NoTpm)
-    } else if i.secure_boot != SecureBootState::EnforcingOwnKeys && !i.allow_without_secure_boot {
+    } else if i.secure_boot != SecureBootState::EnforcingOwnKeys {
         Err(SkipReason::SecureBoot(i.secure_boot))
     } else {
         Ok(())
@@ -253,6 +272,8 @@ impl Luks for SystemLuks {
 pub enum TransitionKey {
     /// There was no key file on the ESP.
     Absent,
+    /// Kept: the disk could not be sealed. Retried next boot.
+    KeptNotSealed,
     /// Its keyslot is gone and the file has been removed.
     Removed,
     /// Kept: no other unlock method could be verified. Retried next boot.
@@ -284,7 +305,6 @@ pub struct SealOptions {
     pub tpm_present: bool,
     pub auto_unlock: bool,
     pub rescue: bool,
-    pub allow_without_secure_boot: bool,
     /// Whether `systemd-cryptenroll` may prompt for a passphrase.
     pub interactive: bool,
 }
@@ -341,7 +361,7 @@ fn retire_transition_key(
     })
 }
 
-/// Seal (if the policy allows it), then retire the transition key (in every outcome).
+/// Seal, then retire the transition key.
 pub fn run_tpm2_seal(
     opts: &SealOptions,
     vars: &EfiVars,
@@ -357,8 +377,6 @@ pub fn run_tpm2_seal(
         tpm_present: opts.tpm_present,
         auto_unlock: opts.auto_unlock,
         rescue: opts.rescue,
-        allow_without_secure_boot: opts.allow_without_secure_boot
-            || opts.state_dir.join(OPT_IN_MARKER_REL).exists(),
     });
 
     // A damaged vault must not stop the run: it only means the transition key is kept.
@@ -399,10 +417,15 @@ pub fn run_tpm2_seal(
         }
     };
 
-    let transition_key = if has_key {
-        retire_transition_key(luks, &key_path, recovery)
-    } else {
+    let transition_key = if !has_key {
         TransitionKey::Absent
+    } else if !matches!(
+        sealed,
+        Ok(()) | Err(SealFailure::Skipped(SkipReason::AutoUnlockDisabled))
+    ) {
+        TransitionKey::KeptNotSealed
+    } else {
+        retire_transition_key(luks, &key_path, recovery)
     };
     let _ = fs::remove_file(&recovery_tmp);
 
@@ -528,13 +551,12 @@ mod tests {
     }
 
     #[test]
-    fn decision_requires_enforcing_secure_boot_unless_opted_in() {
+    fn decision_requires_enforcing_secure_boot() {
         let base = SealInputs {
             secure_boot: SecureBootState::EnforcingOwnKeys,
             tpm_present: true,
             auto_unlock: true,
             rescue: false,
-            allow_without_secure_boot: false,
         };
         assert_eq!(seal_decision(base), Ok(()));
         for s in [
@@ -548,34 +570,25 @@ mod tests {
                 ..base
             };
             assert_eq!(seal_decision(i), Err(SkipReason::SecureBoot(s)));
-            let opted = SealInputs {
-                allow_without_secure_boot: true,
-                ..i
-            };
-            assert_eq!(seal_decision(opted), Ok(()));
         }
-        let opted = SealInputs {
-            allow_without_secure_boot: true,
-            ..base
-        };
         assert_eq!(
             seal_decision(SealInputs {
                 tpm_present: false,
-                ..opted
+                ..base
             }),
             Err(SkipReason::NoTpm)
         );
         assert_eq!(
             seal_decision(SealInputs {
                 rescue: true,
-                ..opted
+                ..base
             }),
             Err(SkipReason::RescueBoot)
         );
         assert_eq!(
             seal_decision(SealInputs {
                 auto_unlock: false,
-                ..opted
+                ..base
             }),
             Err(SkipReason::AutoUnlockDisabled)
         );
@@ -631,7 +644,6 @@ mod tests {
                 tpm_present: true,
                 auto_unlock: true,
                 rescue: false,
-                allow_without_secure_boot: false,
                 interactive: false,
             };
             let sb = secure_boot_dir(&opts.state_dir);
@@ -704,34 +716,41 @@ mod tests {
     }
 
     #[test]
-    fn skipped_or_failed_sealing_still_retires_transition_key() {
+    fn without_sealing_the_transition_key_waits_for_the_next_boot() {
         let mut f = Fixture::new();
         let r = f.run(&EfiVars::default());
         assert!(matches!(r.sealed, Err(SealFailure::Skipped(_))));
-        assert!(!f.luks.tpm);
-        assert!(!f.vault().tpm2_sealed);
-        f.assert_retired();
+        assert_eq!(r.transition_key, TransitionKey::KeptNotSealed);
+        assert!(!f.luks.tpm && !f.vault().tpm2_sealed && f.key_exists());
 
-        let mut f = Fixture::new();
         f.luks.fail_enroll = true;
-        assert!(matches!(
-            f.run(&enforcing()).sealed,
-            Err(SealFailure::Failed(_))
-        ));
+        let r = f.run(&enforcing());
+        assert!(matches!(r.sealed, Err(SealFailure::Failed(_))));
+        assert_eq!(r.transition_key, TransitionKey::KeptNotSealed);
+        assert_eq!(f.luks.slots.len(), 2);
+
+        f.luks.fail_enroll = false;
+        assert_eq!(f.run(&enforcing()).sealed, Ok(()));
         f.assert_retired();
     }
 
     #[test]
-    fn opt_in_by_flag_or_install_marker_seals_without_secure_boot() {
-        let mut f = Fixture::new();
-        f.opts.allow_without_secure_boot = true;
-        assert_eq!(f.run(&EfiVars::default()).sealed, Ok(()));
-
-        let mut f = Fixture::new();
-        let marker = f.opts.state_dir.join(OPT_IN_MARKER_REL);
-        fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        fs::write(marker, "").unwrap();
-        assert_eq!(f.run(&EfiVars::default()).sealed, Ok(()));
+    fn platform_needs_a_tpm_and_secure_boot() {
+        let on = enforcing();
+        let mut off = enforcing();
+        off.secure_boot = flag(0);
+        let mut setup = enforcing();
+        setup.secure_boot = flag(0);
+        setup.setup_mode = flag(1);
+        let ok = |vars: &EfiVars, tpm, installing| check_platform(vars, tpm, installing).is_ok();
+        assert!(ok(&on, true, false) && ok(&setup, true, true));
+        assert!(!ok(&on, false, false) && !ok(&setup, false, true));
+        for vars in [&off, &setup, &EfiVars::default()] {
+            assert!(!ok(vars, true, false));
+        }
+        for vars in [&off, &on, &EfiVars::default()] {
+            assert!(!ok(vars, true, true));
+        }
     }
 
     #[test]
@@ -739,7 +758,7 @@ mod tests {
         // Recovery slot missing from the volume.
         let mut f = Fixture::new();
         f.luks.slots = vec![TRANSITION.to_vec()];
-        let r = f.run(&EfiVars::default());
+        let r = f.run(&enforcing());
         assert_eq!(r.transition_key, TransitionKey::KeptNoVerifiedRecovery);
         assert!(f.key_exists());
         assert_eq!(f.luks.slots, vec![TRANSITION.to_vec()]);
@@ -764,27 +783,26 @@ mod tests {
             let mut f = Fixture::new();
             f.luks.fail_test = break_test;
             f.luks.fail_remove = !break_test;
-            let r = f.run(&EfiVars::default());
-            assert_eq!(r.transition_key, TransitionKey::KeptAfterError);
+            let r = f.run(&enforcing());
+            let expected = if break_test {
+                TransitionKey::KeptNotSealed
+            } else {
+                TransitionKey::KeptAfterError
+            };
+            assert_eq!(r.transition_key, expected);
             assert!(f.key_exists());
             assert_eq!(f.luks.slots.len(), 2);
 
             f.luks.fail_test = false;
             f.luks.fail_remove = false;
-            assert_eq!(
-                f.run(&EfiVars::default()).transition_key,
-                TransitionKey::Removed
-            );
+            assert_eq!(f.run(&enforcing()).transition_key, TransitionKey::Removed);
             f.assert_retired();
         }
 
         // Power lost after the slot was wiped but before the file was removed.
         let mut f = Fixture::new();
         f.luks.slots = vec![RECOVERY.to_vec()];
-        assert_eq!(
-            f.run(&EfiVars::default()).transition_key,
-            TransitionKey::Removed
-        );
+        assert_eq!(f.run(&enforcing()).transition_key, TransitionKey::Removed);
         f.assert_retired();
     }
 

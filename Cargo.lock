@@ -6002,6 +6002,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "uxp-approve"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "libcosmic",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus 6.6.0",
+ "zeroize",
+]
+
+[[package]]
 name = "uxp-boot"
 version = "0.1.0"
 dependencies = [
@@ -7524,6 +7541,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
