@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use uxp_mcp_bridge::control::{
     SOCKET_IO_TIMEOUT, bind_secure_unix_listener, default_control_socket_path,
-    ensure_secure_runtime_dir, non_empty_env, spawn_control_server,
+    default_mcp_socket_path, ensure_secure_runtime_dir, non_empty_env, spawn_control_server,
 };
-use uxp_mcp_bridge::mcp::McpServer;
+use uxp_mcp_bridge::mcp::{McpServer, proxy_stdio_to_stream};
 use uxp_mcp_bridge::policy::{CapabilityLease, PolicyEngine, ToolDomain, unix_now};
 use uxp_mcp_bridge::providers::{
     ProviderRegistry, cosmic::CosmicProvider, craft::CraftProvider, fabric::FabricProvider,
@@ -19,6 +19,7 @@ struct CliArgs {
     daemon_mode: bool,
     control_socket: Option<PathBuf>,
     mcp_socket: Option<PathBuf>,
+    connect_socket: Option<PathBuf>,
 }
 
 fn parse_cli_args(args: impl IntoIterator<Item = String>) -> io::Result<CliArgs> {
@@ -59,6 +60,22 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> io::Result<CliArgs>
                 )
             })?;
             parsed.mcp_socket = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--connect=") {
+            if val.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--connect requires a non-empty path",
+                ));
+            }
+            parsed.connect_socket = Some(PathBuf::from(val));
+        } else if arg == "--connect" {
+            let val = iter.next().filter(|v| !v.is_empty()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--connect requires a path argument",
+                )
+            })?;
+            parsed.connect_socket = Some(PathBuf::from(val));
         }
     }
     Ok(parsed)
@@ -74,6 +91,55 @@ fn main() -> io::Result<()> {
     let daemon_mode = cli.daemon_mode;
     let uxp_root = PathBuf::from(env::var("UXP_ROOT").unwrap_or_else(|_| "/uxp".into()));
     let mut default_lease_id = non_empty_env("MINOS_LEASE_ID");
+    let dev_lease = env::var("MINOS_DEV_LEASE").as_deref() == Ok("1");
+
+    // When invoked as a per-bubble stdio MCP server (not `--daemon` and not a standalone
+    // `MINOS_DEV_LEASE=1` test), forward stdio JSON-RPC to the live `uxp-mcp-bridge --daemon`
+    // socket so tool calls share the host daemon's `PolicyEngine` and Panic Revoke state.
+    if !daemon_mode && !dev_lease {
+        let connect_target = cli
+            .connect_socket
+            .clone()
+            .or_else(|| non_empty_env("MINOS_MCP_CONNECT").map(PathBuf::from))
+            .or_else(|| {
+                if env::var("MINOS_NO_CONTROL_SOCK").as_deref() == Ok("1") {
+                    default_mcp_socket_path().ok().filter(|p| p.exists())
+                } else {
+                    None
+                }
+            });
+        if let Some(ref sock_path) = connect_target {
+            #[cfg(unix)]
+            {
+                use std::os::unix::net::UnixStream;
+                match UnixStream::connect(sock_path) {
+                    Ok(stream) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                        let writer = stream.try_clone()?;
+                        let reader = BufReader::new(stream);
+                        let stdin = io::stdin();
+                        let stdout = io::stdout();
+                        return proxy_stdio_to_stream(
+                            stdin.lock(),
+                            stdout.lock(),
+                            reader,
+                            writer,
+                            default_lease_id.as_deref(),
+                        );
+                    }
+                    Err(e) if cli.connect_socket.is_some() => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %sock_path.display(),
+                            error = %e,
+                            "could not connect to uxp-mcp-bridge daemon socket; falling back to local stdio engine"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     let policy = Arc::new(PolicyEngine::new());
 
@@ -199,9 +265,16 @@ mod tests {
                 daemon_mode: true,
                 control_socket: Some(PathBuf::from("/tmp/c.sock")),
                 mcp_socket: Some(PathBuf::from("/tmp/m.sock")),
+                connect_socket: None,
             }
+        );
+        let connect_parsed = parse_cli_args(["--connect=/run/minos/uxp-mcp-bridge.mcp.sock".into()]).unwrap();
+        assert_eq!(
+            connect_parsed.connect_socket,
+            Some(PathBuf::from("/run/minos/uxp-mcp-bridge.mcp.sock"))
         );
         assert!(parse_cli_args(["--control-socket".into()]).is_err());
         assert!(parse_cli_args(["--mcp-socket=".into()]).is_err());
+        assert!(parse_cli_args(["--connect".into()]).is_err());
     }
 }

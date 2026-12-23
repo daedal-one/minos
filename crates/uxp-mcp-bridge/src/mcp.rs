@@ -207,7 +207,7 @@ impl McpServer {
             .and_then(|m| m.get("confirmed"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let rids: Vec<String> = args
+        let mut rids: Vec<String> = args
             .get("rids")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -217,6 +217,25 @@ impl McpServer {
                     .collect()
             })
             .unwrap_or_default();
+        for key in ["path", "working_directory"] {
+            match args.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !rids.iter().any(|r| r == trimmed) {
+                        rids.push(trimmed.to_string());
+                    }
+                }
+                Some(_) => {
+                    return err(
+                        id,
+                        -32602,
+                        format!("invalid '{key}': expected string"),
+                        None,
+                    );
+                }
+            }
+        }
 
         let auth_req = AuthRequest {
             lease_id,
@@ -304,6 +323,115 @@ impl McpServer {
         }
         Ok(())
     }
+}
+
+/// Rewrite a single JSON-RPC line before forwarding it to `uxp-mcp-bridge --daemon`,
+/// attaching `_minos.lease_id = default_lease_id` on `tools/call` when `default_lease_id`
+/// is present so per-bubble stdio proxies inside `minos-sandbox` authenticate against the
+/// live daemon `PolicyEngine`.
+pub fn inject_default_lease_line(line: &str, default_lease_id: Option<&str>) -> String {
+    let Some(lid) = default_lease_id.filter(|s| !s.is_empty()) else {
+        return line.to_string();
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(line) else {
+        return line.to_string();
+    };
+    if val.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return line.to_string();
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return line.to_string();
+    };
+    let params = obj.entry("params").or_insert_with(|| json!({}));
+    if !params.is_object() {
+        *params = json!({});
+    }
+    let args = params
+        .as_object_mut()
+        .expect("object")
+        .entry("arguments")
+        .or_insert_with(|| json!({}));
+    if !args.is_object() {
+        *args = json!({});
+    }
+    let minos = args
+        .as_object_mut()
+        .expect("object")
+        .entry("_minos")
+        .or_insert_with(|| json!({}));
+    if !minos.is_object() {
+        *minos = json!({});
+    }
+    let minos_obj = minos.as_object_mut().expect("object");
+    if minos_obj
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        minos_obj.insert("lease_id".to_string(), Value::String(lid.to_string()));
+    }
+    serde_json::to_string(&val).unwrap_or_else(|_| line.to_string())
+}
+
+/// Forward newline-delimited MCP JSON-RPC requests from `stdin` to a connected daemon stream
+/// `(sock_reader, sock_writer)` and stream responses back to `stdout`.
+pub fn proxy_stdio_to_stream<R, W, SR, SW>(
+    mut stdin: R,
+    mut stdout: W,
+    mut sock_reader: SR,
+    mut sock_writer: SW,
+    default_lease_id: Option<&str>,
+) -> std::io::Result<()>
+where
+    R: BufRead,
+    W: Write,
+    SR: BufRead,
+    SW: Write,
+{
+    let mut in_line = String::new();
+    let mut sock_line = String::new();
+    loop {
+        match read_bounded_line(&mut stdin, &mut in_line, MAX_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let resp = err(Value::Null, -32600, e.to_string(), None);
+                let serialized = serde_json::to_string(&resp).expect("response serialization");
+                let _ = writeln!(stdout, "{serialized}");
+                let _ = stdout.flush();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+        let trimmed = in_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_notification = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .is_some_and(|v| v.get("id").is_none());
+        let rewritten = inject_default_lease_line(trimmed, default_lease_id);
+        writeln!(sock_writer, "{rewritten}")?;
+        sock_writer.flush()?;
+
+        if is_notification {
+            continue;
+        }
+        let n = read_bounded_line(&mut sock_reader, &mut sock_line, MAX_LINE_BYTES)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "uxp-mcp-bridge daemon closed MCP connection",
+            ));
+        }
+        let reply = sock_line.trim();
+        if !reply.is_empty() {
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
 }
 
 /// `engine.execute` drives a running app with the caller's own parameters, file paths included.
@@ -613,5 +741,76 @@ mod tests {
         let res = server.serve_stdio(std::io::Cursor::new(oversized.as_bytes()), &mut out);
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn args_path_and_working_directory_are_gated_by_lease_rid_prefixes() {
+        let tmp = std::env::temp_dir().join(format!("minos-path-scope-test-{}", std::process::id()));
+        let policy = Arc::new(PolicyEngine::new());
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(crate::providers::cosmic::CosmicProvider::new(&tmp)));
+        let server = McpServer::new(Arc::clone(&policy), Arc::new(registry), None);
+        policy.grant_lease(CapabilityLease {
+            lease_id: "scoped-cosmic".into(),
+            principal: "bubble-agent".into(),
+            allowed_domains: vec![ToolDomain::Cosmic],
+            allowed_peers: vec!["local".into()],
+            allowed_tools: vec!["cosmic.*".into()],
+            rid_prefixes: vec!["ux://me/home/minos/work".into()],
+            expires_at_unix: unix_now() + 3600,
+            remaining_calls: None,
+        });
+
+        for (tool, field, bad_val) in [
+            ("cosmic.files.open", "path", "/home/alice/.ssh"),
+            ("cosmic.edit.open", "path", "ux://me/home/minos/personal/notes.md"),
+            ("cosmic.term.open", "working_directory", "/etc"),
+        ] {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert(field.to_string(), Value::String(bad_val.to_string()));
+            arguments.insert("_minos".to_string(), json!({ "lease_id": "scoped-cosmic" }));
+            let resp = server
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(42)),
+                    method: "tools/call".into(),
+                    params: json!({
+                        "name": tool,
+                        "arguments": Value::Object(arguments),
+                    }),
+                })
+                .unwrap();
+            assert_eq!(
+                resp.error.unwrap().code,
+                -32001,
+                "{tool} with {field}={bad_val} must require consent outside lease RID prefix"
+            );
+        }
+
+        // Traversal via `path` is denied outright (-32003).
+        let trav = server
+            .handle_request(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(43)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "cosmic.edit.open",
+                    "arguments": {
+                        "path": "ux://me/home/minos/work/../../secret",
+                        "_minos": { "lease_id": "scoped-cosmic" }
+                    }
+                }),
+            })
+            .unwrap();
+        assert_eq!(trav.error.unwrap().code, -32003);
+
+        // `inject_default_lease_line` attaches `MINOS_LEASE_ID` on `tools/call` when absent.
+        let raw_call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"cosmic.files.open","arguments":{"path":"/etc"}}}"#;
+        let injected = inject_default_lease_line(raw_call, Some("scoped-cosmic"));
+        let parsed: Value = serde_json::from_str(&injected).unwrap();
+        assert_eq!(
+            parsed["params"]["arguments"]["_minos"]["lease_id"],
+            json!("scoped-cosmic")
+        );
     }
 }

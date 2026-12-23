@@ -37,8 +37,96 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
-use uxp_mcp_bridge::control::InProcessControl;
-use uxp_mcp_bridge::policy::{ConsentTier, PolicyEngine, ToolDomain};
+use uxp_mcp_bridge::control::{
+    ControlClient, ControlRequest, ControlResponse, ControlTransport, InProcessControl,
+    default_control_socket_path,
+};
+use uxp_mcp_bridge::policy::{CapabilityLease, ConsentTier, PolicyEngine, ToolDomain};
+
+const BRIDGE_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Mirrors `PolicyEngine` control mutations (`GrantLease`, `RevokeLease`, `PanicRevokeAll`)
+/// to both `minosd`'s local in-process `PolicyEngine` and, whenever `uxp-mcp-bridge --daemon`
+/// is running on `default_control_socket_path()`, the live host daemon socket used by
+/// sandboxed MCP proxies and `cosmic-applet-uxp`.
+struct MirroredBridgeControl {
+    local: InProcessControl,
+    daemon_socket: Option<PathBuf>,
+    synced_leases: Arc<Mutex<HashSet<String>>>,
+}
+
+impl MirroredBridgeControl {
+    fn new(policy: Arc<PolicyEngine>, synced_leases: Arc<Mutex<HashSet<String>>>) -> Self {
+        let daemon_socket = default_control_socket_path().ok().filter(|p| p.exists());
+        Self {
+            local: InProcessControl::new(policy),
+            daemon_socket,
+            synced_leases,
+        }
+    }
+
+    fn client(&self) -> Option<ControlClient> {
+        let sock = self.daemon_socket.as_ref()?;
+        Some(ControlClient::with_timeout(sock, BRIDGE_SYNC_TIMEOUT))
+    }
+
+    fn try_fetch_daemon_leases(&self) -> Option<Vec<CapabilityLease>> {
+        self.client()?.status().ok().map(|st| st.active_leases)
+    }
+
+    fn try_push_lease_to_daemon(&self, lease: &CapabilityLease) -> bool {
+        let Some(client) = self.client() else {
+            return false;
+        };
+        if matches!(
+            client.send(&ControlRequest::GrantLease {
+                lease: lease.clone(),
+            }),
+            Ok(ControlResponse::Ok { .. })
+        ) {
+            if let Ok(mut set) = self.synced_leases.lock() {
+                set.insert(lease.lease_id.clone());
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl ControlTransport for MirroredBridgeControl {
+    fn send(&self, req: &ControlRequest) -> std::io::Result<ControlResponse> {
+        let local_resp = self.local.send(req)?;
+        if let Some(client) = self.client() {
+            match client.send(req) {
+                Ok(_) => {
+                    if let Ok(mut set) = self.synced_leases.lock() {
+                        match req {
+                            ControlRequest::GrantLease { lease } => {
+                                set.insert(lease.lease_id.clone());
+                            }
+                            ControlRequest::RevokeLease { lease_id } => {
+                                set.remove(lease_id);
+                            }
+                            ControlRequest::PanicRevokeAll => {
+                                set.clear();
+                            }
+                            ControlRequest::GetStatus | ControlRequest::SetMasterEnabled { .. } => {
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        "uxp-mcp-bridge daemon socket unavailable during lease sync"
+                    );
+                }
+            }
+        }
+        Ok(local_resp)
+    }
+}
 
 /// Write a bubble's `0600` `mcp_config.json`, handing its MCP servers the agent token.
 fn write_agent_mcp_config(
@@ -176,6 +264,7 @@ pub struct MinosStateStore {
     inner: Mutex<StoreMutable>,
     pty_manager: Arc<PtyManager>,
     policy_engine: Arc<PolicyEngine>,
+    daemon_synced_leases: Arc<Mutex<HashSet<String>>>,
     harness_registry: RwLock<HarnessRegistry>,
     events_tx: broadcast::Sender<DaemonEvent>,
     authority: Arc<Authority>,
@@ -262,7 +351,11 @@ impl MinosStateStore {
         };
 
         let policy_engine = Arc::new(PolicyEngine::new());
-        let control = InProcessControl::new(Arc::clone(&policy_engine));
+        let daemon_synced_leases = Arc::new(Mutex::new(HashSet::new()));
+        let control = MirroredBridgeControl::new(
+            Arc::clone(&policy_engine),
+            Arc::clone(&daemon_synced_leases),
+        );
 
         let authority = Arc::new(Authority::new());
         let mut trace_stores = HashMap::new();
@@ -275,8 +368,10 @@ impl MinosStateStore {
             ensure_dir_0700(&sdir)?;
             bubble.workspace_dir = wdir.to_string_lossy().into_owned();
 
-            // Mint an active UXP CapabilityLease for active bubbles on startup
-            if bubble.lease_ids.is_empty()
+            // `PolicyEngine` is in-memory on both `minosd` and `uxp-mcp-bridge --daemon`, so
+            // replace any persisted lease IDs from a previous process lifetime with a fresh live lease.
+            bubble.lease_ids.clear();
+            if !bubble.archived
                 && let Ok(lease) = mint_bubble_lease(
                     &control,
                     &bubble.bubble_id,
@@ -341,6 +436,7 @@ impl MinosStateStore {
             }),
             pty_manager: Arc::clone(&pty_manager),
             policy_engine,
+            daemon_synced_leases,
             harness_registry: RwLock::new(HarnessRegistry::new(prefer_external_harnesses)),
             events_tx: events_tx.clone(),
             authority,
@@ -529,11 +625,13 @@ impl MinosStateStore {
                 active_tier: FocusGovernor::tier_for_focus(guard.state.global_focus_pct),
                 default_harness: guard.state.default_harness,
             },
-            active_leases: self.policy_engine.active_leases(),
+            active_leases: Vec::new(),
             ui_profile: guard.state.ui_history.current.clone(),
             ui_revision: guard.state.ui_history.ui_revision,
             cosmic_theme: guard.state.cosmic_theme.clone(),
         };
+        drop(guard);
+        snapshot.active_leases = self.synced_active_leases();
         scope_snapshot(&mut snapshot, role);
         snapshot
     }
@@ -680,7 +778,10 @@ impl MinosStateStore {
         ensure_dir_0700(&wdir).map_err(io_to_rpc)?;
         ensure_dir_0700(&sdir).map_err(io_to_rpc)?;
 
-        let control = InProcessControl::new(Arc::clone(&self.policy_engine));
+        let control = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
         let mut lease_ids = Vec::new();
         if let Ok(lease) = mint_bubble_lease(
             &control,
@@ -1170,9 +1271,53 @@ impl MinosStateStore {
 
     fn finalize_expired_pop(&self, snap: &PopSnapshot) {
         let _ = self.pty_manager.close_for_bubble(&snap.bubble.bubble_id);
+        let control = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
         for lid in &snap.bubble.lease_ids {
-            let _ = self.policy_engine.revoke_lease(lid);
+            let _ = uxp_mcp_bridge::control::ControlTransport::send(
+                &control,
+                &uxp_mcp_bridge::control::ControlRequest::RevokeLease {
+                    lease_id: lid.clone(),
+                },
+            );
         }
+    }
+
+    fn synced_active_leases(&self) -> Vec<uxp_mcp_bridge::policy::CapabilityLease> {
+        let bridge_ctrl = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
+        if let Some(mut remote_leases) = bridge_ctrl.try_fetch_daemon_leases() {
+            let mut remote_ids: HashSet<String> =
+                remote_leases.iter().map(|l| l.lease_id.clone()).collect();
+            for local in self.policy_engine.active_leases() {
+                if remote_ids.contains(&local.lease_id) {
+                    continue;
+                }
+                let was_synced = self
+                    .daemon_synced_leases
+                    .lock()
+                    .map(|set| set.contains(&local.lease_id))
+                    .unwrap_or(false);
+                if was_synced {
+                    // Previously synced to `uxp-mcp-bridge --daemon` and now absent there
+                    // (e.g. revoked via `cosmic-applet-uxp` Panic Revoke): revoke locally too.
+                    self.policy_engine.revoke_lease(&local.lease_id);
+                    if let Ok(mut set) = self.daemon_synced_leases.lock() {
+                        set.remove(&local.lease_id);
+                    }
+                } else if bridge_ctrl.try_push_lease_to_daemon(&local) {
+                    // Daemon was not listening when this lease was minted; push it now.
+                    remote_ids.insert(local.lease_id.clone());
+                    remote_leases.push(local);
+                }
+            }
+            return remote_leases;
+        }
+        self.policy_engine.active_leases()
     }
 
     // ========================================================================
