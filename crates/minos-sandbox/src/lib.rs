@@ -125,6 +125,8 @@ pub struct Host {
     pub addresses: Vec<Ipv4Addr>,
     pub uid: u32,
     pub gid: u32,
+    /// SELinux is on, in either mode.
+    pub selinux: bool,
 }
 
 impl Host {
@@ -161,6 +163,7 @@ impl Host {
             addresses: host_addresses()?,
             uid,
             gid,
+            selinux: Path::new("/sys/fs/selinux/enforce").exists(),
         })
     }
 
@@ -204,6 +207,10 @@ fn host_addresses() -> Result<Vec<Ipv4Addr>, SandboxError> {
     unsafe { libc::freeifaddrs(list) };
     Ok(out)
 }
+
+/// Domain and file label of agents in the MinOS SELinux policy (nixos/modules/selinux).
+const AGENT_LABEL: &str = "system_u:system_r:agent_t";
+const AGENT_DATA_LABEL: &str = "system_u:object_r:agent_data_t";
 
 /// One agent's view of the machine.
 #[derive(Debug, Clone, Default)]
@@ -324,6 +331,17 @@ impl Sandbox {
         );
         push!("--unshare-cgroup", "--disable-userns", "--cap-drop", "ALL");
         push!("--uid", host.uid.to_string(), "--gid", host.gid.to_string());
+        if host.selinux {
+            // Whatever starts inside runs in the agent domain, and its temporary files are its own.
+            label_tree(&home)?;
+            label_tree(&workspace)?;
+            push!(
+                "--exec-label",
+                AGENT_LABEL,
+                "--file-label",
+                AGENT_DATA_LABEL
+            );
+        }
         push!(
             "--die-with-parent",
             "--new-session",
@@ -361,6 +379,64 @@ impl Sandbox {
         argv.extend(args.into_iter().map(|a| a.as_ref().to_os_string()));
         Ok(argv)
     }
+}
+
+/// Gives an agent's own directory the label its domain may use. New files inherit it, so a labelled
+/// directory is left alone.
+#[cfg(target_os = "linux")]
+fn label_tree(root: &Path) -> Result<(), SandboxError> {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &std::ffi::CStr = c"security.selinux";
+
+    fn walk(path: &Path) -> io::Result<()> {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let label = AGENT_DATA_LABEL.as_bytes();
+        // SAFETY: both strings are NUL-terminated and `label` is valid for its length.
+        let rc = unsafe {
+            libc::lsetxattr(
+                c_path.as_ptr(),
+                NAME.as_ptr(),
+                label.as_ptr().cast(),
+                label.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if std::fs::symlink_metadata(path)?.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                walk(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut current = [0u8; 256];
+    let c_root = std::ffi::CString::new(root.as_os_str().as_bytes())
+        .map_err(|e| SandboxError::Refused(e.to_string()))?;
+    // SAFETY: the buffer is valid for its length.
+    let len = unsafe {
+        libc::lgetxattr(
+            c_root.as_ptr(),
+            NAME.as_ptr(),
+            current.as_mut_ptr().cast(),
+            current.len(),
+        )
+    };
+    let labelled = usize::try_from(len).is_ok_and(|n| {
+        current[..n].strip_suffix(b"\0").unwrap_or(&current[..n]) == AGENT_DATA_LABEL.as_bytes()
+    });
+    if labelled {
+        return Ok(());
+    }
+    walk(root)
+        .map_err(|e| SandboxError::Unavailable(format!("labelling '{}': {e}", root.display())))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn label_tree(_root: &Path) -> Result<(), SandboxError> {
+    Ok(())
 }
 
 fn absolute(path: &Path) -> Result<(), SandboxError> {
@@ -429,6 +505,7 @@ mod tests {
                 addresses: vec![Ipv4Addr::new(203, 0, 113, 7)],
                 uid: 1000,
                 gid: 100,
+                selinux: false,
             },
             tools: Tools {
                 bwrap: tool("bwrap"),
