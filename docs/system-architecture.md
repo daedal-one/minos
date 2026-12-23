@@ -382,7 +382,7 @@ children, so the unit's sandbox is theirs too.
 | `~/.config/uxp`, `~/UXP-Shared`, the files exec'd commands work on | `$HOME` writable, except as below |
 | Control socket, Wayland socket (`wl-copy`, `wl-paste`), PipeWire (`pw-cat`, `pactl`) | `$XDG_RUNTIME_DIR` |
 | QUIC on UDP 7443-7465, pairing multicast, interface discovery | IPv4, IPv6, netlink |
-| Desktop notifications | a session bus proxy (`uxp-agent-bus`) that only passes `org.freedesktop.Notifications` |
+| Notifications, media keys, handed-off links | a session bus proxy (`uxp-agent-bus`) that only passes `org.freedesktop.Notifications`, MPRIS players and the portal's `OpenURI` |
 | Battery status, `/run/minos/uxp-pairing-peers` | the file system, read-only |
 
 Hidden from it: `~/.ssh`, `~/.gnupg`, browser profiles (Firefox, Chromium, Flatpak apps),
