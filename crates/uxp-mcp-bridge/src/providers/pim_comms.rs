@@ -330,7 +330,7 @@ impl ToolProvider for PimCommsProvider {
                         }
                         let body = format!("{timer_label} ({seconds}s) finished.");
                         let _ = Command::new("notify-send")
-                            .args(["MinOS Timer", &body])
+                            .args(["--", "MinOS Timer", &body])
                             .status();
                         push_uxp_notification("MinOS Timer", &body);
                     })?;

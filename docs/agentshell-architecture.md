@@ -85,16 +85,34 @@ Every connection starts anonymous. The trusted role needs the UI secret (`minosd
 - web pages, including other loopback ports and guest `*.views.localhost` frames;
 - an agent, or any other local process, that only speaks the protocol: it cannot approve, read `confirm_token`, or get a shell without a token, and an agent token gives no way to the trusted role.
 
-**They do not stop hostile code running as your UID.** Agents are not sandboxed today: no bwrap, Landlock, seccomp or separate UID is applied to harnesses, MCP servers or PTYs. Such code can:
-- connect to `$XDG_RUNTIME_DIR/uxp-agent.sock` (`0600`) and answer consent requests from paired devices (`consent_approve`, or `approve_enrol` for a new device). The panel applet is the intended place to decide, and neither `minosd` nor `uxp-mcp-bridge` forwards these commands, but an agent with a shell (a harness tool, an agent PTY, a confirmed local `fabric.exec.run`) does not need them to;
+**They do not by themselves stop hostile code running as your UID.** The agent sandbox below is what keeps agents from being such code. Anything else you run as yourself (a browser exploit, a program you installed, a user PTY) can still:
+- connect to `$XDG_RUNTIME_DIR/uxp-agent.sock` (`0600`) and answer consent requests from paired devices;
 - read `minosd.ui-token`, or the bootstrap page before the browser redeems it (and so become the trusted UI);
-- read the browser profile, where the session token may be written to disk, or attach to the browser process;
-- read other bubbles' `mcp_config.json` and use their agent tokens;
-- replace the binaries, unit files or web assets the user runs.
+- read the browser profile, attach to the browser process, read other bubbles' `mcp_config.json`, or replace the binaries, unit files or web assets the user runs.
 
-`minosd` sets `PR_SET_DUMPABLE=0` on Linux, which keeps same-UID processes out of its memory, but that does nothing about the files above. `minosctl` and the launcher client refuse to read the UI secret when `MINOS_AGENT_TOKEN`, `MINOS_HARNESS` or `MINOS_AGENT_PTY` is set; this prevents accidents only, since an agent can unset them.
+`minosd` sets `PR_SET_DUMPABLE=0` on Linux, which keeps same-UID processes out of its memory, but that does nothing about the files above. `minosctl` and the launcher client refuse to read the UI secret when `MINOS_AGENT_TOKEN`, `MINOS_HARNESS` or `MINOS_AGENT_PTY` is set; this prevents accidents only.
 
-**What a real boundary needs (not implemented).** Run every harness, its MCP servers and agent PTYs either (a) under a separate, per-user agent account (for example `DynamicUser` or a `minos-agent` UID in a transient systemd unit), or (b) in a mount, PID and network namespace sandbox (`bwrap`) that bind-mounts only the bubble workspace, its `session/mcp_config.json` and a socket on which `minosd` accepts agent tokens only. It must hide `$XDG_RUNTIME_DIR/minos-mcp` otherwise, `$XDG_RUNTIME_DIR/uxp-agent.sock`, the browser profile and the user's home, give no ptrace access to host processes, and not share the host loopback (or filter it). Agent PTYs must be spawned inside that sandbox rather than by `minosd`, or `pty.open` becomes an escape from it.
+### The agent sandbox (Linux)
+Every harness, the MCP servers it starts, and every PTY opened by an agent run under `pasta -- minos-sandbox-helper -- bwrap` (`crates/minos-sandbox`). Without these tools nothing starts and the turn fails with `harness '...' not started`; there is no unsandboxed fallback and no mock stands in. The tool paths are fixed at build time. macOS development builds run unsandboxed only with `MINOS_UNSANDBOXED=1`.
+
+| | Inside the sandbox |
+| :--- | :--- |
+| Files | `/nix/store` read-only; `passwd`, `group`, `hosts`, `nsswitch.conf` and certificates; a private `/tmp` and `/dev`. Writable: the bubble's workspace and a private home per bubble and harness (`agent-home/<harness>`, `agent-home/shell`). `mcp_config.json` read-only. |
+| Sockets | Only `/run/minos/minosd.sock`, which is `minosd-agent.sock`: it refuses the UI secret and every UI role. No `uxp-agent.sock`, D-Bus, Wayland, PipeWire or `$XDG_RUNTIME_DIR`. |
+| Processes | Own user, PID, mount, IPC, UTS, cgroup and network namespaces; no capabilities, no new privileges, no nested user namespaces; dies with its parent. |
+| Network | Outbound IPv4 through `pasta`, DNS forwarded to the host's resolver. No host loopback, no host abstract sockets, no forwarded ports. Private, link-local, CGNAT and multicast ranges and the host's own addresses are unreachable. |
+
+**Credentials.** A harness cannot see `~/.claude`, `~/.codex`, `agent.json` or the like. It gets the variables in `~/.config/minos/agent-credentials/<harness>.env` (mode `0600`, `NAME=value` lines), for example `ANTHROPIC_API_KEY`, a `CLAUDE_CODE_OAUTH_TOKEN` made with `claude setup-token`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. A login made inside a bubble stays, and refreshes, in that bubble's private home only. `crates/minos-harness/src/credentials.rs` is the one place to change when a key broker takes over. The harness can read its own credential and, having internet access, can send it anywhere. Harness programs must be installed system-wide.
+
+**Bridge tools.** The bridge a harness starts is in the harness's sandbox, so whatever its tools run is too. The bridge daemon runs `fabric.exec.run` (local), the command of `cosmic.term.run` and `<app>-cli` in a sandbox of their own, with a scratch workspace and, for `craft.*`, the files named in the authorized `rids`.
+
+**What is not enforced.**
+- `_minos.confirmed` in a tool call is set by the caller: the bridge cannot tell a person's confirmation from an agent's claim. Inside a sandbox this gains nothing that the sandbox does not already allow, except for tools that reach outside through a network or a mounted fabric.
+- The LAN is blocked by address range. A LAN host with a public address (IPv6 is off altogether) is reachable.
+- Outbound internet is open, so what an agent can read it can also send away.
+- Native apps started through `minosd.app.launch` (UI only, catalog programs, targets inside the workspace or on removable media) and apps started by the bridge daemon (`sys.apps.launch`, `cosmic.*`) run outside this sandbox, and open files the agent may have written.
+- Files in a workspace are untrusted: running them, or `git` in such a directory (hooks, `config`), runs agent code as you.
+- There is no seccomp filter and no resource limit; a kernel or `bwrap` bug is a way out.
 
 ### Guarded UI Adaptation (`minosd.ui.*`)
 Users and agents can personalize styles, shader presets (`metaball-aurora`, `calm-paper`, `cyber-grid`, `minimal-matte`), layout topologies (`orbital-cluster`, `docked-columns`, `focus-zen`, `grid-bento`), and lens navigation via `minosd.ui.adapt`. Every patch is validated by `GuardrailValidator` in `minosd`:

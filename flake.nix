@@ -69,6 +69,17 @@
         ];
       };
 
+      # Programs the agent sandbox is built from, fixed at build time so that no `$PATH` an
+      # agent can influence picks them.
+      sandboxEnv = pkgs: {
+        MINOS_SANDBOX_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+        MINOS_SANDBOX_PASTA = "${pkgs.passt}/bin/pasta";
+        MINOS_SANDBOX_IP = "${pkgs.iproute2}/bin/ip";
+        MINOS_SANDBOX_HELPER = "${mkCrate pkgs "minos-sandbox"}/bin/minos-sandbox-helper";
+        # pasta forwards this address to the host's resolver.
+        MINOS_SANDBOX_RESOLV_CONF = "${pkgs.writeText "minos-sandbox-resolv.conf" "nameserver 192.0.2.3\n"}";
+      };
+
       mkCrate =
         pkgs: name:
         pkgs.rustPlatform.buildRustPackage {
@@ -81,6 +92,7 @@
           };
           cargoBuildFlags = [ "-p" name ];
           cargoTestFlags = [ "-p" name ];
+          env = nixpkgs.lib.optionalAttrs (name != "minos-sandbox") (sandboxEnv pkgs);
         };
 
       mkCosmicCrate =
@@ -110,6 +122,8 @@
             makeWrapper
           ];
           buildInputs = runtimeLibs;
+          # The launcher links the bridge's providers, which build sandboxes.
+          env = sandboxEnv pkgs;
           cargoBuildFlags = [ "-p" name "--features" "cosmic-ui" ];
           cargoTestFlags = [ "-p" name ];
           postFixup = ''
@@ -241,6 +255,7 @@
           installer-iso = installer.system.build.isoImage;
           uxp-mcp-bridge = mkCrate pkgs "uxp-mcp-bridge";
           uxp-clipd = mkCrate pkgs "uxp-clipd";
+          minos-sandbox = mkCrate pkgs "minos-sandbox";
           minos-harness = mkCrate pkgs "minos-harness";
           minosd = mkCrate pkgs "minosd";
           minos-agentshell-session = mkCrate pkgs "minos-agentshell-session";
@@ -452,6 +467,9 @@
           inherit pkgs self;
         };
         app-sandbox = import ./nixos/tests/app-sandbox {
+          inherit pkgs self;
+        };
+        minos-agent-sandbox = import ./nixos/tests/agent-sandbox.nix {
           inherit pkgs self;
         };
         minos-update-secureboot = import ./nixos/tests/minos-update.nix {

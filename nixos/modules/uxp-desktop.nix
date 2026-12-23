@@ -183,7 +183,10 @@ in
         partOf = [ "graphical-session.target" ];
         after = [ "minos-hud-tokens.service" ];
         unitConfig.ConditionUser = "!@system";
-        path = [ pkgs.libnotify ];
+        path = [
+          pkgs.libnotify
+          "/run/current-system/sw" # cosmic-*, <app>-cli
+        ];
         serviceConfig = {
           ExecStart = "${self.packages.${system}.uxp-mcp-bridge}/bin/uxp-mcp-bridge --daemon";
           Restart = "on-failure";

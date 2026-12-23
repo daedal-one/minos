@@ -172,6 +172,13 @@ async fn main() -> ExitCode {
 
     harden_process();
 
+    // macOS development only; on Linux agents are always sandboxed.
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var("MINOS_UNSANDBOXED").as_deref() == Ok("1") {
+        tracing::warn!("agents run WITHOUT a sandbox (MINOS_UNSANDBOXED=1)");
+        minos_sandbox::allow_unsandboxed_for_dev();
+    }
+
     let has_custom_data_dir = cli.data_dir.is_some();
     let resolved_data_dir = match cli.data_dir {
         Some(d) => d,

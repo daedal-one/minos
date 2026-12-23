@@ -186,6 +186,9 @@ impl ToolProvider for CosmicProvider {
             }
             "cosmic.settings.open" => {
                 let page = args.get("page").and_then(Value::as_str).unwrap_or("").trim();
+                if page.starts_with('-') {
+                    return Err(ProviderError::InvalidArgs("invalid 'page'".into()));
+                }
                 let mut cmd = Command::new("cosmic-settings");
                 if !page.is_empty() {
                     cmd.arg(page);
@@ -215,7 +218,10 @@ impl ToolProvider for CosmicProvider {
                 Ok(json!({ "launched": "cosmic-screenshot", "mode": mode }))
             }
             "cosmic.files.open" => {
-                let target = first_target_path(self, args);
+                let target = absolute_path(first_target_path(self, args))?;
+                if target.as_ref().is_some_and(|p| p.exists() && !p.is_dir()) {
+                    return Err(ProviderError::InvalidArgs("not a directory".into()));
+                }
                 let mut cmd = Command::new("cosmic-files");
                 if let Some(ref p) = target {
                     cmd.arg(p);
@@ -227,7 +233,7 @@ impl ToolProvider for CosmicProvider {
                 }))
             }
             "cosmic.edit.open" => {
-                let target = first_target_path(self, args);
+                let target = absolute_path(first_target_path(self, args))?;
                 let mut cmd = Command::new("cosmic-edit");
                 if let Some(ref p) = target {
                     cmd.arg(p);
@@ -265,11 +271,19 @@ impl ToolProvider for CosmicProvider {
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| self.resolve_path(s));
+                // The terminal is the user's; what it runs is the caller's and stays confined.
+                let in_place = minos_sandbox::inside() || minos_sandbox::unsandboxed();
+                let argv = crate::confine::argv(
+                    "sh",
+                    &["-lc".to_string(), command.to_string()],
+                    dir.clone(),
+                    Vec::new(),
+                )?;
                 let mut cmd = Command::new("cosmic-term");
-                if let Some(ref d) = dir {
+                if in_place && let Some(ref d) = dir {
                     cmd.arg("--working-directory").arg(d);
                 }
-                cmd.arg("-e").arg("sh").arg("-lc").arg(command);
+                cmd.arg("-e").args(argv);
                 spawn_detached(cmd, "cosmic-term")?;
                 Ok(json!({
                     "launched": "cosmic-term",
@@ -304,6 +318,16 @@ fn first_target_path(provider: &CosmicProvider, args: &Value) -> Option<PathBuf>
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(|s| provider.resolve_path(s))
+}
+
+/// A relative path could start with `-` and be read as an option.
+fn absolute_path(path: Option<PathBuf>) -> Result<Option<PathBuf>, ProviderError> {
+    match path {
+        Some(p) if !p.is_absolute() => {
+            Err(ProviderError::InvalidArgs("path must be absolute".into()))
+        }
+        other => Ok(other),
+    }
 }
 
 fn spawn_detached(mut cmd: Command, name: &str) -> Result<(), ProviderError> {
