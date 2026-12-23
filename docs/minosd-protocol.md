@@ -117,6 +117,8 @@ flowchart TB
 
 What this does **not** protect against is described in `agentshell-architecture.md`, "What the credentials do and do not protect".
 
+- **Agent socket:** beside `minosd.sock`, `minosd-agent.sock` speaks the same protocol but accepts agent tokens only. It is the one socket an agent sandbox sees, as `/run/minos/minosd.sock`. Agent PTYs are spawned inside such a sandbox; `cwd` is then a path inside it.
+
 #### Wire Framing (UDS)
 - **Encoding:** UTF-8 newline-delimited JSON-RPC 2.0 (`\n`, `0x0A`). Each message MUST be a single JSON object containing no unescaped raw newlines.
 - **Size Limit:** Maximum frame length `MAX_FRAME_BYTES = 4_194_304` (4 MiB). Frames exceeding 4 MiB immediately fail with JSON-RPC `-32600` (`Invalid Request`) and close the stream.

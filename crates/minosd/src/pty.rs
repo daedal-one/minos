@@ -367,6 +367,8 @@ pub struct PtySpawnSpec {
     pub size: PtySize,
     /// Opened on behalf of an agent role.
     pub agent_owned: bool,
+    /// Confinement of the shell; `cwd` is then a path inside it. Required when `agent_owned`.
+    pub sandbox: Option<minos_sandbox::Sandbox>,
 }
 
 /// Multiplexed manager for all live PTY sessions inside `minosd`.
@@ -444,33 +446,22 @@ impl PtyManager {
 
         #[cfg(unix)]
         {
-            std::fs::create_dir_all(&spec.cwd)?;
+            if spec.agent_owned && spec.sandbox.is_none() && !minos_sandbox::unsandboxed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "agent PTY without a sandbox",
+                ));
+            }
+            // An agent's `cwd` is its own text: never create or enter it outside the sandbox.
+            if spec.sandbox.is_none() {
+                std::fs::create_dir_all(&spec.cwd)?;
+            }
 
             let cmd_vec = if spec.command.is_empty() {
                 vec!["/bin/sh".to_string()]
             } else {
                 spec.command.clone()
             };
-
-            let resolved_prog = resolve_executable(&cmd_vec[0]);
-            let prog_cstr = CString::new(resolved_prog.as_bytes()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "command contains interior NUL")
-            })?;
-
-            let mut arg_cstrs = Vec::with_capacity(cmd_vec.len());
-            for arg in &cmd_vec {
-                arg_cstrs.push(CString::new(arg.as_bytes()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "argument contains interior NUL")
-                })?);
-            }
-            let mut argv_ptrs: Vec<*const libc::c_char> =
-                arg_cstrs.iter().map(|s| s.as_ptr()).collect();
-            argv_ptrs.push(std::ptr::null());
-
-            let cwd_cstr =
-                CString::new(spec.cwd.to_string_lossy().as_bytes()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "cwd contains interior NUL")
-                })?;
 
             // Build sanitized child environment BEFORE fork() (zero allocation after fork).
             let mut env_map: Vec<(String, String)> = Vec::new();
@@ -497,6 +488,40 @@ impl PtyManager {
                 // Keeps `minosctl` in an agent's shell from picking up the UI secret.
                 env_map.push(("MINOS_AGENT_PTY".to_string(), "1".to_string()));
             }
+
+            // What is executed: the command itself, or the sandbox that runs it.
+            let sandboxed = spec.sandbox.is_some();
+            let (prog, argv, host_cwd) = match spec.sandbox {
+                Some(mut sandbox) => {
+                    sandbox.cwd = Some(spec.cwd.clone());
+                    sandbox.keep_env = env_map.iter().map(|(k, _)| k.into()).collect();
+                    let argv: Vec<Vec<u8>> = sandbox
+                        .command_line(&cmd_vec[0], &cmd_vec[1..])?
+                        .into_iter()
+                        .map(std::os::unix::ffi::OsStringExt::into_vec)
+                        .collect();
+                    (argv[0].clone(), argv, sandbox.workspace)
+                }
+                None => (
+                    resolve_executable(&cmd_vec[0]).into_bytes(),
+                    cmd_vec.iter().map(|a| a.clone().into_bytes()).collect(),
+                    spec.cwd.clone(),
+                ),
+            };
+            let nul = |what: &str| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{what} contains NUL"))
+            };
+            let prog_cstr = CString::new(prog).map_err(|_| nul("command"))?;
+            let arg_cstrs = argv
+                .into_iter()
+                .map(CString::new)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| nul("argument"))?;
+            let mut argv_ptrs: Vec<*const libc::c_char> =
+                arg_cstrs.iter().map(|s| s.as_ptr()).collect();
+            argv_ptrs.push(std::ptr::null());
+            let cwd_cstr =
+                CString::new(host_cwd.as_os_str().as_encoded_bytes()).map_err(|_| nul("cwd"))?;
 
             let mut env_cstrs = Vec::with_capacity(env_map.len());
             for (k, v) in env_map {
@@ -559,7 +584,11 @@ impl PtyManager {
                 unsafe {
                     libc::close(master_fd);
                     let _ = libc::setsid();
-                    let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0 as libc::c_int);
+                    // A sandboxed shell takes the terminal itself, from inside its own
+                    // session, so that Ctrl-C and SIGHUP stay in there.
+                    if !sandboxed {
+                        let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0 as libc::c_int);
+                    }
                     let _ = libc::dup2(slave_fd, libc::STDIN_FILENO);
                     let _ = libc::dup2(slave_fd, libc::STDOUT_FILENO);
                     let _ = libc::dup2(slave_fd, libc::STDERR_FILENO);
@@ -728,6 +757,7 @@ mod tests {
         let session = mgr
             .spawn(PtySpawnSpec {
                 agent_owned: false,
+                sandbox: None,
                 pty_id: "pty_test_1".to_string(),
                 room_id: "laif".to_string(),
                 bubble_id: Some("email-davide".to_string()),

@@ -2,6 +2,30 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.appStore;
+  sandbox = import ../lib/sandbox.nix;
+
+  # Applied over every app's manifest. Precedence, later wins: this file, a system override for
+  # one app, the user's global override, the user's override for one app.
+  override = pkgs.writeText "minos-flatpak-override" (
+    lib.generators.toINI { } {
+      Context = {
+        # host:reset drops every file system grant of the manifest, not only the whole-tree ones.
+        filesystems = "!host:reset;xdg-download;";
+        sockets = "!x11;!fallback-x11;!session-bus;!system-bus;!ssh-auth;!gpg-agent;!pcsc;!inherit-wayland-socket;";
+        devices = "dri;!all;!input;!usb;!kvm;!shm;";
+        features = "!devel;!bluetooth;!canbus;";
+      };
+      # Names a manifest may ask for that lead out of the sandbox.
+      "Session Bus Policy" = {
+        "org.freedesktop.Flatpak" = "none";
+        "org.freedesktop.impl.portal.PermissionStore" = "none";
+        "org.freedesktop.secrets" = "none";
+        "org.freedesktop.systemd1" = "none";
+        "org.gtk.vfs.*" = "none";
+      };
+      "System Bus Policy"."org.freedesktop.systemd1" = "none";
+    }
+  );
 in
 {
   options.minos.appStore = {
@@ -26,6 +50,11 @@ in
       xdg.portal.enable = true;
       appstream.enable = true;
       environment.systemPackages = [ pkgs.cosmic-store ];
+      # Put back at every boot.
+      systemd.tmpfiles.rules = [
+        "d /var/lib/flatpak/overrides 0755 root root -"
+        "L+ /var/lib/flatpak/overrides/global - - - - ${override}"
+      ];
     }
 
     (lib.mkIf cfg.flathub.enable {
@@ -40,7 +69,12 @@ in
           StartLimitIntervalSec = 0;
           RequiresMountsFor = "/var/lib/flatpak";
         };
-        serviceConfig = {
+        serviceConfig = sandbox.strict // {
+          PrivateNetwork = false;
+          IPAddressDeny = "";
+          RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
+          StateDirectory = "flatpak";
+          ReadWritePaths = "-/var/lib/flatpak-cache";
           Type = "exec";
           Restart = "on-failure";
           RestartSec = 30;
@@ -66,9 +100,10 @@ in
           DefaultDependencies = false;
           RequiresMountsFor = "/mnt/state";
         };
-        serviceConfig = {
+        serviceConfig = sandbox.early // {
           Type = "oneshot";
           RemainAfterExit = true;
+          ReadWritePaths = "/mnt/state";
         };
         script = ''
           install -d -m 0755 /mnt/state/flatpak

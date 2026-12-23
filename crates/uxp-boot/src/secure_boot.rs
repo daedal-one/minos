@@ -291,8 +291,8 @@ pub fn ensure_device_secure_boot_keys(
 }
 
 /// Locally PE-sign a verified UEFI/UKI binary using the machine's on-device Secure Boot `db.key`
-/// when present. Non-PE payloads (such as synthetic unit-test fixtures) or hosts without `sbsign`
-/// pass through unmodified.
+/// when present. Non-PE payloads (such as synthetic unit-test fixtures) and machines without keys
+/// pass through unmodified. Keys without `sbsign` are an error: the firmware would refuse the result.
 pub fn sign_efi_with_device_key_if_available(
     state_dir: &Path,
     efi_bytes: &[u8],
@@ -304,8 +304,13 @@ pub fn sign_efi_with_device_key_if_available(
     let sb_dir = secure_boot_dir(state_dir);
     let db_key = sb_dir.join("db.key");
     let db_crt = sb_dir.join("db.crt");
-    if !db_key.exists() || !db_crt.exists() || !has_binary("sbsign") {
+    if !db_key.exists() || !db_crt.exists() {
         return Ok(efi_bytes.to_vec());
+    }
+    if !has_binary("sbsign") {
+        return Err(BootError::Command(
+            "this machine has Secure Boot keys but `sbsign` is not in PATH".into(),
+        ));
     }
 
     let pid = std::process::id();
@@ -641,13 +646,16 @@ fn write_agent_home_vault(
     Err(BootError::Command("Unix sockets required".into()))
 }
 
+/// Looks through `PATH` itself: a systemd unit's `PATH` has no `sh` to ask.
 fn has_binary(name: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {name} >/dev/null 2>&1"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    std::env::var_os("PATH").is_some_and(|path| find_in_path(&path, name))
+}
+
+fn find_in_path(path: &std::ffi::OsStr, name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).any(|dir| {
+        fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 fn set_mode_0700(path: &Path) -> Result<(), BootError> {
@@ -783,6 +791,20 @@ pub fn cap_tpm2_pcr(pcr: u32) -> Result<(), BootError> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn finds_executables_without_a_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("sbsign");
+        let path = std::env::join_paths([Path::new("/nonexistent"), dir.path()]).unwrap();
+        assert!(!find_in_path(&path, "sbsign"));
+        fs::write(&tool, "").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!find_in_path(&path, "sbsign"));
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(find_in_path(&path, "sbsign"));
+    }
 
     #[test]
     fn generates_recovery_key_on_device_sb_keys_and_escrows_over_uxp_socket() {

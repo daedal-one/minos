@@ -6,6 +6,7 @@ members = [
     "crates/minos-launcher",
     "crates/uxp-clipd",
     "crates/uxp-boot",
+    "crates/minos-sandbox",
     "crates/minos-harness",
     "crates/minosd",
     "crates/minos-agentshell-session",

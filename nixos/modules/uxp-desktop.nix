@@ -4,6 +4,70 @@ let
   cfg = config.minos.uxp;
   system = pkgs.stdenv.hostPlatform.system;
   clipd = self.packages.${system}.uxp-clipd;
+  sandbox = import ../lib/sandbox.nix;
+
+  # Commands a paired device runs after consent (`ipc/exec`) are children of uxp-agent and share its
+  # sandbox. They work on the user's files, so $HOME stays writable except for credentials and the
+  # places that start programs later. See docs/system-architecture.md, "Service sandboxing".
+  agentHidden = [
+    "%h/.ssh"
+    "%h/.gnupg"
+    "%h/.mozilla"
+    "%h/.cache/mozilla"
+    "%h/.config/mozilla"
+    "%h/.config/chromium"
+    "%h/.var/app"
+    "%h/.local/share/minos-apps/org.mozilla.firefox"
+    "%h/.local/share/keyrings"
+    "%h/.config/minos"
+    # The session bus and the user manager would run commands outside the sandbox.
+    "%t/bus"
+    "%t/systemd"
+    "%t/gnupg"
+    "%t/keyring"
+    "%t/gcr"
+  ];
+  agentReadOnly = [
+    "%h/.bashrc"
+    "%h/.bash_profile"
+    "%h/.bash_login"
+    "%h/.profile"
+    "%h/.zshrc"
+    "%h/.zshenv"
+    "%h/.zprofile"
+    "%h/.pam_environment"
+    "%h/.config/autostart"
+    "%h/.config/systemd"
+    "%h/.config/environment.d"
+    "%h/.config/fish"
+    "%h/.config/cosmic"
+    "%h/.local/bin"
+    "%h/.local/share/applications"
+    "%h/.local/share/dbus-1"
+    "%h/.local/share/systemd"
+  ];
+  # A path that does not exist cannot be protected, so make the ones a command could create.
+  agentProtectPaths = pkgs.writeShellScript "uxp-agent-protect-paths" ''
+    set -eu
+    cd "$HOME"
+    mkdir -p .config/autostart .config/systemd .config/environment.d .config/fish .config/cosmic \
+      .config/mozilla .config/chromium .config/minos .local/bin .local/share/applications \
+      .local/share/dbus-1 .local/share/systemd .local/share/minos-apps/org.mozilla.firefox
+    mkdir -p -m 0700 .ssh .gnupg
+    # bash reads only the first of these three, so a new one must not hide ~/.profile.
+    if [ ! -e .bash_profile ] && [ ! -L .bash_profile ] && [ ! -e .bash_login ]; then
+      echo '[ ! -r ~/.profile ] || . ~/.profile' > .bash_profile
+    fi
+    for f in .bashrc .profile .zshrc .zshenv .zprofile; do
+      [ -e "$f" ] || [ -L "$f" ] || : > "$f"
+    done
+  '';
+
+  # Handed-off links open through the portal, outside uxp-agent's sandbox.
+  openLink = pkgs.writeShellScriptBin "xdg-open" ''
+    exec ${pkgs.systemd}/bin/busctl --user call org.freedesktop.portal.Desktop \
+      /org/freedesktop/portal/desktop org.freedesktop.portal.OpenURI OpenURI 'ssa{sv}' "" "$1" 0
+  '';
 in
 {
   options.minos.uxp = {
@@ -74,9 +138,13 @@ in
         wantedBy = [ "default.target" "graphical-session-pre.target" ];
         before = [ "graphical-session.target" "uxp-mcp-bridge.service" ];
         unitConfig.ConditionUser = "!@system";
-        serviceConfig = {
+        serviceConfig = sandbox.user // {
           Type = "oneshot";
           RemainAfterExit = true;
+          ProtectHome = "read-only";
+          # Writes $XDG_RUNTIME_DIR/minos-hud.
+          ReadWritePaths = "%t";
+          PrivateNetwork = true;
         };
         path = [ pkgs.coreutils pkgs.systemd pkgs.dbus ];
         script = ''
@@ -115,7 +183,10 @@ in
         partOf = [ "graphical-session.target" ];
         after = [ "minos-hud-tokens.service" ];
         unitConfig.ConditionUser = "!@system";
-        path = [ pkgs.libnotify ];
+        path = [
+          pkgs.libnotify
+          "/run/current-system/sw" # cosmic-*, <app>-cli
+        ];
         serviceConfig = {
           ExecStart = "${self.packages.${system}.uxp-mcp-bridge}/bin/uxp-mcp-bridge --daemon";
           Restart = "on-failure";
@@ -137,9 +208,12 @@ in
         description = "Expose the UXP clipboard session token from QEMU fw_cfg";
         wantedBy = [ "multi-user.target" ];
         after = [ "systemd-modules-load.service" ];
-        serviceConfig = {
+        serviceConfig = sandbox.strict // {
           Type = "oneshot";
           RemainAfterExit = true;
+          ReadWritePaths = "/run";
+          # Hands the file to the users group.
+          CapabilityBoundingSet = "CAP_CHOWN";
         };
         script = ''
           src=/sys/firmware/qemu_fw_cfg/by_name/${cfg.clipboard.tokenFwCfgName}/raw
@@ -162,7 +236,10 @@ in
           ConditionUser = "!@system";
         };
         path = [ pkgs.wl-clipboard ];
-        serviceConfig = {
+        serviceConfig = sandbox.user // {
+          # Writes its mirror under the /uxp FUSE mount, which "strict" could leave read-only.
+          ProtectSystem = "full";
+          RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6";
           ExecStart = "${clipd}/bin/uxp-clipd guest --connect ${cfg.clipboard.hostAddress} --token-file /run/minos/uxp-clip-token --uxp-root ${cfg.mountPoint}";
           Restart = "always";
           RestartSec = 3;
@@ -192,9 +269,12 @@ in
         after = [ "systemd-tmpfiles-setup.service" "systemd-homed.service" ];
         before = [ "greetd.service" "display-manager.service" ];
         path = [ pkgs.coreutils pkgs.util-linux pkgs.gnugrep ];
-        serviceConfig = {
+        serviceConfig = sandbox.strict // {
           Type = "oneshot";
           RemainAfterExit = true;
+          # Not ReadWritePaths: that would mount over ${cfg.mountPoint}, which the script takes to be in use.
+          ProtectSystem = "full";
+          CapabilityBoundingSet = "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE";
         };
         script = ''
           SETUP_COMPLETE="/mnt/state/persist/current/var/lib/minos/setup-complete"
@@ -219,9 +299,10 @@ in
         description = "Expose optional UXP pairing probe peers from QEMU fw_cfg";
         wantedBy = [ "multi-user.target" ];
         after = [ "systemd-modules-load.service" ];
-        serviceConfig = {
+        serviceConfig = sandbox.strict // {
           Type = "oneshot";
           RemainAfterExit = true;
+          ReadWritePaths = "/run";
         };
         script = ''
           src=/sys/firmware/qemu_fw_cfg/by_name/opt/minos/uxp-pairing-peers/raw
@@ -238,9 +319,11 @@ in
         before = [ "uxp-agent.service" "uxp-fsd.service" "uxp-mcp-bridge.service" "graphical-session.target" ];
         unitConfig.ConditionUser = "!@system";
         path = [ pkgs.coreutils ];
-        serviceConfig = {
+        serviceConfig = sandbox.user // {
           Type = "oneshot";
           RemainAfterExit = true;
+          PrivateNetwork = true;
+          ReadWritePaths = [ "%h" "-/mnt/state/persist/current/var/lib/minos" ];
         };
         script = ''
           SEED_DIR="/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed/$USER"
@@ -257,29 +340,79 @@ in
                 install -m 0600 "$src_path" "$dst_path"
               fi
             done
-            rm -rf "$SEED_DIR"
+            # The directory itself stays: its parent belongs to root.
+            find "$SEED_DIR" -mindepth 1 -delete
           fi
         '';
+      };
+
+      # The session bus through a proxy that only allows notifications, media players and opening
+      # links: the bus itself would let uxp-agent, or a command it runs, start units outside the sandbox.
+      systemd.user.services.uxp-agent-bus = lib.mkIf (cfg.fabric.agentPackage != null) {
+        description = "Filtered session bus for uxp-agent";
+        unitConfig.ConditionUser = "!@system";
+        serviceConfig = sandbox.restrict // {
+          ExecStart = "${pkgs.xdg-dbus-proxy}/bin/xdg-dbus-proxy unix:path=%t/bus %t/uxp-agent-bus --filter --talk=org.freedesktop.Notifications --talk=org.mpris.MediaPlayer2.* --call=org.freedesktop.portal.Desktop=org.freedesktop.portal.OpenURI.OpenURI@/org/freedesktop/portal/desktop";
+          Restart = "always";
+          RestartSec = 2;
+        };
       };
 
       systemd.user.services.uxp-agent = lib.mkIf (cfg.fabric.agentPackage != null) {
         description = "UXP fabric node daemon";
         wantedBy = [ "default.target" ];
-        after = [ "minos-firstboot-seed-import.service" ];
+        wants = [ "uxp-agent-bus.service" ];
+        after = [ "minos-firstboot-seed-import.service" "uxp-agent-bus.service" ];
         before = [ "uxp-fsd.service" "uxp-mcp-bridge.service" ];
         unitConfig = {
           ConditionUser = "!@system";
           StartLimitIntervalSec = 0;
         };
-        path = [ pkgs.wl-clipboard pkgs.libnotify ];
-        serviceConfig = {
-          Environment = "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers";
+        path = [
+          pkgs.wl-clipboard
+          pkgs.libnotify
+          pkgs.pipewire # pw-cat, for shared audio
+          pkgs.wireplumber # wpctl
+          pkgs.playerctl
+          openLink
+        ];
+        serviceConfig = sandbox.user // {
+          # Exec'd commands must keep working: JITs, nested sandboxes and builds included.
+          MemoryDenyWriteExecute = false;
+          RestrictNamespaces = false;
+          # These mount over parts of /proc, and the kernel then refuses a nested sandbox
+          # (bubblewrap, Flatpak, the browser) its own /proc. They add nothing without privileges.
+          ProtectHostname = false;
+          ProtectKernelLogs = false;
+          ProtectKernelTunables = false;
+          SystemCallFilter = "~@clock @cpu-emulation @module @obsolete @raw-io @reboot @swap";
+          SystemCallErrorNumber = "EPERM";
+          RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
+          # %t holds its control socket. The mounted directories below $HOME cannot be renamed,
+          # which would otherwise move the protected paths out of the way.
+          ReadWritePaths = [ "%h" "%t" ];
+          BindPaths = [
+            "%h/.config"
+            "%h/.local"
+            "%h/.local/share"
+            "%h/.local/share/minos-apps"
+          ];
+          InaccessiblePaths = map (p: "-${p}") agentHidden;
+          ReadOnlyPaths = map (p: "-${p}") agentReadOnly;
+          Environment = [
+            "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers"
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=%t/uxp-agent-bus"
+          ];
+          # Unsandboxed ("+"): it creates what the sandbox is then built around.
+          ExecStartPre = "+${agentProtectPaths}";
           ExecStart = "${cfg.fabric.agentPackage}/bin/uxp-agent run --listen 0.0.0.0:${toString cfg.fabric.listenPort} --socket %t/uxp-agent.sock";
           Restart = "always";
           RestartSec = 2;
         };
       };
 
+      # uxp-fsd is not sandboxed: it mounts /uxp for the whole session with the setuid fusermount3,
+      # and every user-unit sandbox option implies NoNewPrivileges or a private mount namespace.
       systemd.user.services.uxp-fsd = lib.mkIf (cfg.fabric.fsdPackage != null) {
         description = "UXP FUSE namespace daemon mounting /uxp from uxp-agent";
         wantedBy = [ "graphical-session.target" ];
