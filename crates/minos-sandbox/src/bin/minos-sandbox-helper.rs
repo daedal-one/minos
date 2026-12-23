@@ -4,7 +4,7 @@
 //! addresses, drops every variable not named, then becomes bubblewrap, which has no rights
 //! over this namespace and so cannot undo the routes.
 //!
-//! `tty`: run by bubblewrap in the new session. Makes a terminal on stdin the controlling one.
+//! `tty`: run by bubblewrap inside the sandbox. Makes a terminal on stdin the controlling one.
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -92,10 +92,13 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Result<()
                 libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
             }
         }
-        Some("tty") => {
-            // Fails harmlessly when stdin is no terminal, or one that another session holds.
-            unsafe { libc::ioctl(0, libc::TIOCSCTTY as _, 0 as libc::c_int) };
-        }
+        // bwrap's `--new-session` leaves its own pid 1 as the session leader, so lead one of
+        // our own to get a controlling terminal. The ioctl fails harmlessly when stdin is no
+        // terminal, or one that another session holds.
+        Some("tty") => unsafe {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0 as libc::c_int);
+        },
         _ => return Err(Error::other("expected 'net' or 'tty'")),
     }
     Err(command.exec())
