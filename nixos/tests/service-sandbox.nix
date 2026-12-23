@@ -129,6 +129,7 @@ let
         pkgs.bubblewrap
       ]
     }:/run/wrappers/bin
+    set -e # a misspelt check must fail the unit, not be skipped
     failed=0
     must() { if "$@"; then echo "ok: $*"; else echo "FAIL (refused): $*"; failed=1; fi; }
     mustnot() { if "$@"; then echo "FAIL (allowed): $*"; failed=1; else echo "ok, refused: $*"; fi; }
@@ -172,8 +173,8 @@ let
     must cat /run/minos/uxp-pairing-peers
     must busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
       org.freedesktop.Notifications GetServerInformation
-    refused mv .local/share/minos-apps .local/share/minos-apps.moved
-    refused touch .local/share/minos-apps/org.mozilla.firefox/probe
+    mustnot mv .local/share/minos-apps .local/share/minos-apps.moved
+    mustnot touch .local/share/minos-apps/org.mozilla.firefox/probe
     must mkdir -p .local/share/minos-apps/ai.storyteller.probe
     must bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev true
     must python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).bind(("0.0.0.0", 0))'
