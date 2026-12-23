@@ -5,7 +5,7 @@
 //! (`/mnt/install-state`). Verifies all `ML-DSA-65` and BLAKE3 digests before populating disk state.
 
 use crate::bless::{BlessOptions, bless_generation};
-use crate::release::PUBKEY_LEN;
+use crate::release::{PUBKEY_LEN, SignedRelease};
 use crate::repo::{PullUpdateOptions, current_arch, pull_and_stage_update};
 use crate::{BootError, atomic_write_bytes, ensure_state_layout};
 use std::fs;
@@ -98,20 +98,46 @@ pub fn seed_initial_install(opts: &SeedInstallOptions) -> Result<SeedInstallResu
         generation: staged.staged_generation,
     })?;
 
-    // Copy rescue UKI if bundled in the repository (`ukis/minos-rescue.efi`), locally PE-signing
-    // with this machine's on-device Secure Boot `db.key` before writing to ESP.
+    // Verify rescue UKI against the publisher-signed ReleaseStatement (`rescue_uki_hash`) before
+    // locally PE-signing with this machine's on-device Secure Boot `db.key` and writing to ESP.
+    let saved_rel_path = opts.state_dir.join(format!(
+        "cache/uxp/releases/gen-{}.json",
+        blessed.blessed_generation
+    ));
+    let verified_rel = SignedRelease::load_from_file(&saved_rel_path)?;
+    verified_rel.verify_against_keys(&opts.trusted_keys)?;
+
     let repo_rescue = opts.repo_dir.join("ukis/minos-rescue.efi");
-    let rescue_uki_path = if repo_rescue.exists() {
-        let rescue_bytes = fs::read(&repo_rescue).map_err(|e| BootError::io(&repo_rescue, e))?;
-        let signed_rescue = crate::secure_boot::sign_efi_with_device_key_if_available(
-            &opts.state_dir,
-            &rescue_bytes,
-        )?;
-        let dst = opts.esp_dir.join("EFI/Linux/minos-rescue.efi");
-        atomic_write_bytes(&dst, &signed_rescue)?;
-        Some(dst)
-    } else {
-        None
+    let rescue_uki_path = match (
+        verified_rel.statement.rescue_uki_hash,
+        repo_rescue.exists(),
+    ) {
+        (Some(expected_hash), true) => {
+            let rescue_bytes =
+                fs::read(&repo_rescue).map_err(|e| BootError::io(&repo_rescue, e))?;
+            if blake3::hash(&rescue_bytes).as_bytes() != &expected_hash {
+                return Err(BootError::UkiHashMismatch);
+            }
+            let signed_rescue = crate::secure_boot::sign_efi_with_device_key_if_available(
+                &opts.state_dir,
+                &rescue_bytes,
+            )?;
+            let dst = opts.esp_dir.join("EFI/Linux/minos-rescue.efi");
+            atomic_write_bytes(&dst, &signed_rescue)?;
+            Some(dst)
+        }
+        (Some(_), false) => {
+            return Err(BootError::ReleaseFormat(
+                "signed release requires ukis/minos-rescue.efi, which is missing".into(),
+            ));
+        }
+        (None, true) => {
+            return Err(BootError::ReleaseFormat(
+                "refusing unverified ukis/minos-rescue.efi not covered by signed ReleaseStatement"
+                    .into(),
+            ));
+        }
+        (None, false) => None,
     };
 
     // Write hardened systemd-boot configuration (`editor no` blocks interactive cmdline tampering)
@@ -207,5 +233,94 @@ mod tests {
 
         let machine_id = fs::read_to_string(state_dir.join("persist/current/etc/machine-id")).unwrap();
         assert_eq!(machine_id.trim().len(), 32);
+    }
+
+    #[test]
+    fn rejects_tampered_or_unsigned_rescue_uki_during_seed_install() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_tampered = tmp.path().join("repo-tampered");
+        let repo_unsigned = tmp.path().join("repo-unsigned");
+
+        let seed = [0x88; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        let pkg = store_root.join("aaa-minos-system-1.0");
+        fs::create_dir_all(pkg.join("bin")).unwrap();
+        fs::write(pkg.join("bin/init"), vec![0x44; 1024]).unwrap();
+
+        let uki = tmp.path().join("minos-gen1.efi");
+        let rescue = tmp.path().join("minos-rescue.efi");
+        fs::write(&uki, b"gen1-signed-uki").unwrap();
+        fs::write(&rescue, b"rescue-authentic-uki").unwrap();
+
+        // 1. Publish with signed rescue_uki_hash, then tamper ukis/minos-rescue.efi -> rejected!
+        publish_release(&PublishOptions {
+            repo_dir: repo_tampered.clone(),
+            store_root: store_root.clone(),
+            store_paths: vec![pkg.clone()],
+            uki_path: uki.clone(),
+            rescue_uki_path: Some(rescue),
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 1000,
+        })
+        .unwrap();
+        fs::write(repo_tampered.join("ukis/minos-rescue.efi"), b"evil-rescue").unwrap();
+
+        let err = seed_initial_install(&SeedInstallOptions {
+            repo_dir: repo_tampered,
+            state_dir: tmp.path().join("st1"),
+            esp_dir: tmp.path().join("esp1"),
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            now: 1005,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, BootError::IntegrityMismatch { .. } | BootError::UkiHashMismatch),
+            "expected integrity mismatch on tampered rescue UKI, got: {err:?}"
+        );
+        assert!(!tmp.path().join("esp1/EFI/Linux/minos-rescue.efi").exists());
+
+        // 2. Publish WITHOUT rescue_uki_path, then drop an unverified ukis/minos-rescue.efi into
+        //    the repository -> rejected!
+        publish_release(&PublishOptions {
+            repo_dir: repo_unsigned.clone(),
+            store_root,
+            store_paths: vec![pkg],
+            uki_path: uki,
+            rescue_uki_path: None,
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 1000,
+        })
+        .unwrap();
+        fs::write(
+            repo_unsigned.join("ukis/minos-rescue.efi"),
+            b"dropped-in-unsigned-rescue",
+        )
+        .unwrap();
+
+        let err2 = seed_initial_install(&SeedInstallOptions {
+            repo_dir: repo_unsigned,
+            state_dir: tmp.path().join("st2"),
+            esp_dir: tmp.path().join("esp2"),
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            now: 1005,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err2, BootError::ReleaseFormat(_)),
+            "expected ReleaseFormat rejection on unsigned rescue UKI, got: {err2:?}"
+        );
+        assert!(!tmp.path().join("esp2/EFI/Linux/minos-rescue.efi").exists());
     }
 }

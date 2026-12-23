@@ -1222,6 +1222,7 @@ mod tests {
                 generation: 7,
                 root_cid,
                 uki_hash: *blake3::hash(b"uki").as_bytes(),
+                rescue_uki_hash: None,
                 timestamp: 1000,
             },
             &seed,

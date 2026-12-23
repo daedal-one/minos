@@ -274,6 +274,7 @@ mod tests {
                     generation: g,
                     root_cid: digest(g as u8),
                     uki_hash: digest((g + 100) as u8),
+                    rescue_uki_hash: None,
                     timestamp: 1000 + g,
                 },
                 &seed,
