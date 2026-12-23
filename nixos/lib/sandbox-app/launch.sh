@@ -130,6 +130,8 @@ bwrap=(
   --ro-bind-try "$home/.local/share/fonts" "$home/.local/share/fonts"
 )
 if [[ $network != 1 ]]; then bwrap+=(--unshare-net); fi
+# The app domain of nixos/modules/selinux.
+if [[ -e /sys/fs/selinux/enforce ]]; then bwrap+=(--exec-label system_u:system_r:app_t); fi
 
 etc=(fonts ssl pki passwd group nsswitch.conf zoneinfo machine-id os-release)
 if [[ $network == 1 ]]; then etc+=(resolv.conf hosts host.conf); fi

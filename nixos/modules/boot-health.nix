@@ -56,6 +56,9 @@ let
       mkdir -p -m 0700 "$dir" || return 0
       {
         echo "== $(date -u +%FT%TZ) generation $gen, boot attempt $attempts: $2"
+        # The reasons, which a noisy boot pushes out of the excerpts below. journald takes the
+        # prefix that `say` writes for the identifier.
+        timeout 30 journalctl -b --no-pager -t minos-boot || true
         timeout 30 systemctl list-units --state=failed --no-legend --no-pager || true
         timeout 30 journalctl -b --no-pager -n 50 -u minos-boot-check -u greetd || true
         echo "-- journal"
