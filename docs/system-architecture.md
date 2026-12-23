@@ -187,7 +187,7 @@ Why a boot failed is logged in `/mnt/state/boot-failures/generation-<N>.log`, wh
 | **Physical access to sleeping laptop** *(cold boot / DMA / wake)* | `systemd-homed` (`luks`) runs `luksSuspend` on sleep, wiping user home & UXP keys from RAM. | Enable strict IOMMU (`iommu.strict=1`) against Thunderbolt/PCIe DMA; use TPM2 salted session encryption (`systemd-cryptenroll`) against SPI/LPC bus sniffing. |
 | **Compromised `builder` or network MITM** | Explicit QUIC TLS / UXP ML-DSA-65 pinning (no TOFU). OS admission requires an offline ML-DSA-65 publisher signature + monotonic watermark (separate from UXP fetch tokens). | Keep OS publisher ML-DSA-65 private key separate from `builder`'s runtime host key. |
 | **XFS disk corruption / local blob tampering** | `@uxp-casd` verifies every chunk's BLAKE3 hash against its verified Merkle tree node (`EIO` on mismatch); warm files served via sealed `memfd`s. | Fails closed (`EIO`), never executes tampered bytes. |
-| **Compromised AI agent or userspace app** | Ephemeral `tmpfs` `/` + read-only `/nix/store`; agents have zero ambient access to `$HOME` and run behind holder-bound, caveated UXP leases in `uxp-mcp-bridge` with 1-click panic revoke in `cosmic-applet-uxp`. Harness shells and PTYs are **not** sandboxed yet and run as the user, so they can also reach `uxp-agent.sock` and approve other devices' consent requests (see `agentshell-architecture.md`). | Unprivileged persistence is confined to the active user's `.home` volume while logged in. `sudo` asks for the password; the only passwordless actions are starting `minos-updater.service` and `minos-vault-escrow.service`. |
+| **Compromised AI agent or userspace app** | Ephemeral `tmpfs` `/` + read-only `/nix/store`; Firefox, the ArtCraft apps and Flatpak apps are sandboxed (section 8.3); agents have zero ambient access to `$HOME` and run behind holder-bound, caveated UXP leases in `uxp-mcp-bridge` with 1-click panic revoke in `cosmic-applet-uxp`. Harness shells and PTYs are **not** sandboxed yet and run as the user, so they can also reach `uxp-agent.sock` and approve other devices' consent requests (see `agentshell-architecture.md`). | Unprivileged persistence is confined to the active user's `.home` volume while logged in. `sudo` asks for the password; the only passwordless actions are starting `minos-updater.service` and `minos-vault-escrow.service`. |
 
 ### 6.1 When the state volume is TPM-sealed
 
@@ -282,12 +282,80 @@ bare metal they are part of `persist/current`, so update checkpoints and rollbac
 No extension is installed by default. To add uBlock Origin, an administrator can supply an
 `ExtensionSettings` policy (it downloads from addons.mozilla.org).
 
+Firefox is nixpkgs' build inside the MinOS sandbox (section 8.3), not Flathub's. Flatpak denies
+user namespaces inside its sandbox, which Firefox's content sandbox uses; our wrapper leaves them,
+so Firefox confines its content processes as it would unwrapped. The image build also works offline
+at first boot and keeps the two policy layers above. The cost: security updates arrive with OS
+generations, not on Flathub's schedule.
+
 ### 8.2 Flatpak
 
 `minos-flathub.service` adds the Flathub remote once the network is reachable and retries until it
 succeeds. On bare metal `/var/lib/flatpak` and `/var/lib/flatpak-cache` are bind mounts from
 `/mnt/state/flatpak{,-cache}`, outside `persist/current`: apps are neither copied into update
 checkpoints nor reverted by rollback.
+
+A system-wide override of every app, put back at each boot
+(`/var/lib/flatpak/overrides/global`), removes what manifests commonly ask for: all file system
+access except `~/Downloads`, X11, the unfiltered session and system buses, the SSH and GnuPG
+agents, all devices except the GPU, debugging and Bluetooth, and talking to `org.freedesktop.Flatpak`,
+`systemd1`, the permission store, the Secret Service and gvfs. Network, Wayland, PulseAudio, CUPS
+and the portals remain. Other bus names a manifest asks for also remain.
+
+Later layers win, in this order: the MinOS override, a system override for one app, the user's
+override for all apps, the user's override for one app. To relax one app, and to undo it:
+
+```bash
+flatpak override --user --filesystem=home org.example.App
+flatpak override --user --device=all org.example.App
+flatpak override --user --reset org.example.App
+```
+
+### 8.3 App sandbox
+
+`nixos/lib/sandbox-app` wraps a package in bubblewrap. The wrapper replaces the package: its
+programs, desktop entries, icons and MIME types are what gets installed, and the unsandboxed
+programs are not on `$PATH`. It is used for Firefox and the ArtCraft apps, including `<app>-cli`.
+
+Every sandbox has its own mount, PID, IPC, UTS and network namespace (Firefox shares the network),
+`no_new_privs`, a cleared environment, a read-only `/nix/store`, a few `/etc` files and a private
+home kept in `~/.local/share/minos-apps/<app id>`. The session bus goes through `xdg-dbus-proxy`
+(portals, notifications, the app's own names); there is no system bus. The Wayland socket carries a
+security context (`security-context-v1`), so cosmic-comp withholds screen capture, layer-shell,
+virtual keyboard and clipboard-manager protocols. `uxp-agent.sock`, the `minosd` token, `minos-mcp`,
+`/uxp` and `~/.ssh` are not there.
+
+Files come in two ways. The file chooser portal, and file names on the command line (double click,
+"open with"), go through the document portal, which gives one app access to one file. A
+command-line run (`<app>-cli`) instead gets copies of the files it names, in otherwise empty
+directories at the same paths, and only the named paths are copied back. A directory named on the
+command line (`--root DIR`) is shared read-write, except the home directory, its dot directories
+and `/uxp`.
+
+| App | Can reach |
+|---|---|
+| Firefox | Network including host loopback, `~/Downloads` (read-write), PulseAudio (playback and microphone), GPU, security keys present when it started, cameras through the portal |
+| ArtCraft GUI | GPU, the CUPS socket if printing is enabled, files opened through the portal |
+| ArtCraft CLI | GPU, the files and directories it names |
+
+Not sandboxed: the COSMIC shell and settings, the terminal, file manager, text editor, media player
+and store, the MinOS components, and AgentShell's Chromium, mpv and yt-dlp.
+
+Limits:
+
+- There is no seccomp filter, and apps can create user namespaces (Firefox needs to), so the kernel
+  attack surface is not reduced.
+- PulseAudio access includes recording without a prompt.
+- A program that knows the store path of an unsandboxed app can still run it; that needs code
+  execution outside a sandbox already.
+- `<app>-cli` cannot see files named only inside a script or an MCP request, unless their
+  directory is given with `--root`.
+- Each launch of an ArtCraft app is its own sandbox, so it cannot pass files to a running window.
+  Firefox extensions cannot reach native messaging hosts.
+- Live control from `uxp-mcp-bridge` is forwarded only for PhotoCraft, the one app that implements
+  the bridge's token. VectorCraft 0.24's control server has no authentication (MinOS's session
+  environment would have opened it to any local process), WordCraft expects a key of its own and
+  PdfCraft a `--control` file.
 
 ## 9. Service sandboxing
 

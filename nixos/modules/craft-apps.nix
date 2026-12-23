@@ -2,6 +2,29 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.minos.craftApps;
+  sandbox = import ../lib/sandbox-app { inherit pkgs; };
+
+  # uxp-mcp-bridge's live-control ports. Only PhotoCraft implements the token it authenticates
+  # with; the others get no control server at all.
+  liveControl = {
+    photocraft = {
+      name = "photocraft";
+      port = 41701;
+    };
+  };
+
+  # No network, audio or home directory: files come from the file chooser and the command line.
+  sandboxed =
+    name: package:
+    sandbox {
+      inherit package;
+      appId = "ai.storyteller.${name}";
+      gui = [ name ];
+      cli = [ "${name}-cli" ];
+      # Printing goes to the CUPS daemon's local socket.
+      readOnlyPaths = lib.optional config.services.printing.enable "/run/cups/cups.sock";
+      control = liveControl.${name} or null;
+    };
 
   # Libraries egui/wgpu/winit dlopen at runtime (Wayland-only; MinOS disables Xwayland).
   runtimeLibs = with pkgs; [
@@ -221,7 +244,7 @@ in
       type = lib.types.attrsOf lib.types.package;
       readOnly = true;
       default = selected;
-      description = "The ArtCraft packages for the selected `source` (for `nix build` of one app).";
+      description = "The ArtCraft packages for the selected `source`, unsandboxed (for `nix build` of one app).";
     };
     flakePinnedPackages = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
@@ -232,7 +255,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = map (name: selected.${name}) cfg.apps;
+    environment.systemPackages = map (name: sandboxed name selected.${name}) cfg.apps;
     xdg.mime.enable = true;
 
     # Ensure standard fonts are discoverable by egui / Craft typography engines
