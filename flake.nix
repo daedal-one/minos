@@ -451,6 +451,9 @@
         minos-update = import ./nixos/tests/minos-update.nix {
           inherit pkgs self;
         };
+        app-sandbox = import ./nixos/tests/app-sandbox {
+          inherit pkgs self;
+        };
         minos-update-secureboot = import ./nixos/tests/minos-update.nix {
           inherit pkgs self;
           secureBoot = true;
