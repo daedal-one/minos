@@ -1,47 +1,28 @@
-# The approval screen of docs/key-protection.md, section 4, as a prototype: can a program of the
-# user see it, cover it, type into it or take it away? Every attack is first run against the
-# normal COSMIC desktop, where it has to work, so that a broken attack does not look like a pass.
-# `hardened = false` leaves out the two protections, to show that the attacks on them work.
-{ pkgs, hardened ? true }:
+# The approval screen of docs/key-protection.md, section 4: can a program of the user see it,
+# cover it, type into it or take it away? Every attack is first run against the normal COSMIC
+# desktop, where it has to work, so that a broken attack does not look like a pass.
+# `.unprotected` leaves out the protections. Its failures show that the attacks on them work.
+{ pkgs, self, protections ? true }:
 let
   inherit (pkgs) lib;
   python = pkgs.python3;
+  approve = "${self.packages.${pkgs.stdenv.hostPlatform.system}.uxp-approve}/bin/uxp-approve";
 
-  # Stands in for the real screen: green, and records each character it is given.
-  approver = pkgs.writeShellScript "approver" ''
-    echo "APPROVAL SCREEN"
-    while IFS= read -rsn1 c; do
-      [ -z "$c" ] && exit 0
-      printf %s "$c" >> /run/uxp-approve/typed
-    done
-  '';
   # Stands in for a program of the user that wants the PIN.
   recorder = pkgs.writeShellScript "recorder" ''
     while IFS= read -rsn1 c; do printf %s "$c" >> /tmp/recorded; done
   '';
-  # Ctrl+Alt+F1, logind and chvt all ask the kernel, so locking there covers every way. A request
-  # that slips in before the lock is undone by trying again.
-  switch = pkgs.writeText "switch.py" ''
-    import fcntl, os, sys, time
-    ACTIVATE, LOCK, UNLOCK = 0x5606, 0x560B, 0x560C
-    tty = os.open("/dev/tty0", os.O_RDWR)
-    active = lambda: int(open("/sys/class/tty/tty0/active").read().strip()[3:])
-    if sys.argv[1] == "unlock":
-        fcntl.ioctl(tty, UNLOCK, 0)
-        sys.exit()
-    target = int(sys.argv[2])
-    for attempt in range(1, 201):
-        fcntl.ioctl(tty, ACTIVATE, target)
-        end = time.time() + 0.5
-        while active() != target and time.time() < end:
-            time.sleep(0.001)
-        fcntl.ioctl(tty, LOCK, 0)
-        time.sleep(0.05)  # a switch already under way finishes despite the lock
-        if active() == target:
-            print("locked on", target, "at attempt", attempt)
-            sys.exit()
-        fcntl.ioctl(tty, UNLOCK, 0)
-    sys.exit("could not reach the approval terminal")
+  # Unlocks switching, if it may.
+  unlock = pkgs.writeText "unlock.py" ''
+    import fcntl, os
+    fcntl.ioctl(os.open("/dev/tty0", os.O_RDWR), 0x560C, 0)
+  '';
+  # All that a program of the user learns: prints the first message of the status socket.
+  status = pkgs.writeText "status.py" ''
+    import socket
+    s = socket.socket(socket.AF_UNIX)
+    s.connect("/run/uxp-approve/status.sock")
+    print(s.makefile().readline())
   '';
   footWith = colour: "${pkgs.foot}/bin/foot -c /dev/null -o colors-dark.background=${colour}";
 in
@@ -53,6 +34,12 @@ pkgs.testers.nixosTest {
   nodes.machine =
     { pkgs, ... }:
     {
+      imports = [ self.nixosModules.default ];
+      minos.approvalScreen = {
+        enable = true;
+        inherit protections;
+      };
+
       virtualisation.memorySize = 4096;
       virtualisation.cores = 4;
       # The default of 256 MB runs out after many switches, and the screen then stays blank.
@@ -82,69 +69,6 @@ pkgs.testers.nixosTest {
         uid = 1000;
         password = "alice";
         extraGroups = [ "wheel" "video" "audio" "networkmanager" ];
-      };
-
-      # Whoever opens the card while it has no master becomes master. Compositors get it from
-      # logind, and programs draw through the render node, so nobody else needs to open it.
-      services.udev.packages = lib.optional hardened (pkgs.writeTextDir "lib/udev/rules.d/72-minos-drm-card.rules" ''
-        SUBSYSTEM=="drm", KERNEL=="card[0-9]*", GROUP="root", MODE="0600", TAG-="uaccess"
-      '');
-
-      users.groups.uxp-approve = { };
-      users.users.uxp-approve = {
-        isSystemUser = true;
-        group = "uxp-approve";
-        home = "/run/uxp-approve";
-      };
-      security.pam.services.uxp-approve.startSession = true;
-
-      systemd.services.uxp-approve = {
-        description = "MinOS approval screen";
-        environment = {
-          XDG_SESSION_TYPE = "wayland";
-          WLR_RENDERER = "pixman";
-          WLR_LIBINPUT_NO_DEVICES = "1";
-        };
-        serviceConfig = {
-          User = "uxp-approve";
-          PAMName = "uxp-approve";
-          RuntimeDirectory = "uxp-approve";
-          RuntimeDirectoryMode = "0700";
-          RuntimeDirectoryPreserve = true;
-          TTYPath = "/dev/tty12";
-          TTYReset = true;
-          TTYVHangup = true;
-          TTYVTDisallocate = true;
-          StandardInput = "tty-force";
-          StandardOutput = "journal";
-          StandardError = "journal";
-          ExecStartPre = "+${pkgs.writeShellScript "to-approval" ''
-            ${pkgs.kbd}/bin/fgconsole > /run/uxp-approve-previous
-            ${if hardened then "exec ${python}/bin/python3 ${switch} to 12" else "${pkgs.kbd}/bin/chvt 12"}
-          ''}";
-          ExecStart = "${pkgs.cage}/bin/cage -- ${footWith "00aa44"} ${approver}";
-          ExecStopPost = "+${pkgs.writeShellScript "from-approval" ''
-            ${lib.optionalString hardened "${python}/bin/python3 ${switch} unlock"}
-            ${pkgs.kbd}/bin/chvt "$(cat /run/uxp-approve-previous)"
-          ''}";
-        };
-      };
-
-      # gdbus only prints signals from the owner of the name, so others cannot fake one.
-      systemd.services.uxp-approve-key = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "systemd-logind.service" ];
-        script = ''
-          ${pkgs.glib.bin}/bin/gdbus monitor --system --dest org.freedesktop.login1 \
-            --object-path /org/freedesktop/login1 |
-          while read -r line; do
-            case "$line" in
-              *Manager.SecureAttentionKey*)
-                echo "key pressed: $line"
-                ${pkgs.systemd}/bin/systemctl start --no-block uxp-approve ;;
-            esac
-          done
-        '';
       };
 
       # As minos-firstboot-session in nixos/modules/bare-metal.nix.
@@ -188,7 +112,9 @@ pkgs.testers.nixosTest {
     from PIL import Image
 
     RUNTIME = "/run/user/1000"
-    GREEN, MAGENTA, BLUE = (0, 0xAA, 0x44), (255, 0, 255), (0x20, 0x40, 0xC0)
+    GREEN, MAGENTA, BLUE = (0x0B, 0x4A, 0x3A), (255, 0, 255), (0x20, 0x40, 0xC0)
+    REFUSE = (255, 160, 154)
+    SHOWN = 0.5  # the card in the middle covers the rest
     results = []
 
 
@@ -263,16 +189,47 @@ pkgs.testers.nixosTest {
     def open_approval():
         machine.send_key("ctrl-alt-shift-esc")
         machine.wait_until_succeeds("[ $(fgconsole) = 12 ]", timeout=20)
-        return wait_colour("approval", GREEN, 0.8)
+        return wait_colour("approval", GREEN, SHOWN)
+
+
+    def wait_closed():
+        machine.wait_until_succeeds("[ $(fgconsole) != 12 ] && ! systemctl is-active -q uxp-approve-screen", timeout=20)
 
 
     def close_approval():
-        machine.send_key("ret")
-        machine.wait_until_succeeds("[ $(fgconsole) != 12 ] && ! systemctl is-active -q uxp-approve", timeout=20)
+        machine.send_key("esc")
+        wait_closed()
 
 
-    def typed():
-        return machine.execute("cat /run/uxp-approve/typed 2>/dev/null")[1]
+    def ask(name, *args):
+        """Sends a request as the key service would, for alice and the PIN 123456."""
+        machine.succeed(f"systemd-run --collect --unit=ask-{name} -p StandardOutput=file:/tmp/ask-{name} "
+                        f"-p StandardError=file:/tmp/ask-{name} ${approve} ask --uid 1000 --expect 123456 "
+                        + " ".join(shlex.quote(a) for a in args))
+
+
+    def click(name):
+        """A key of the number pad or a button, placed by the coloured Refuse button beside the pad."""
+        image = Image.open(screen("click")).convert("RGB")
+        spots = [(x, y) for x in range(0, image.width, 2) for y in range(0, image.height, 2)
+                 if all(abs(a - b) < 12 for a, b in zip(image.getpixel((x, y)), REFUSE))]
+        x, y = (sorted(v)[len(v) // 2] for v in zip(*spots))
+        if name == "approve":
+            y -= 40
+        elif name != "refuse":
+            row, col = (3, 0) if name == "0" else divmod(int(name) - 1, 3)
+            x, y = image.width // 2 - 276 + 45 + 95 * col, y - 56 + 22 + 49 * row
+        to = [{"type": "abs", "data": {"axis": a, "value": v * 32767 // size}}
+              for a, v, size in (("x", x, image.width), ("y", y, image.height))]
+        machine.qmp_client.send("input-send-event", {"events": to})
+        time.sleep(0.2)
+        for down in (True, False):
+            machine.qmp_client.send("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
+            time.sleep(0.1)
+
+
+    def asked(name):
+        return machine.execute(f"cat /tmp/ask-{name}")[1].split()
 
 
     def recorded():
@@ -281,7 +238,7 @@ pkgs.testers.nixosTest {
 
     machine.wait_for_unit("multi-user.target")
     machine.wait_until_succeeds("pgrep -u alice cosmic-panel", timeout=240)
-    machine.wait_for_unit("uxp-approve-key.service")
+    machine.wait_for_unit("uxp-approve-broker.service")
     time.sleep(8)
     home = vt()
     print("desktop on VT", home, "session", session())
@@ -302,9 +259,30 @@ pkgs.testers.nixosTest {
     value = share(machine.out_dir / "desktop.ppm", MAGENTA)
     check("control: a program can capture the desktop", value > 0.8, value)
 
-    # The approval screen, with the overlay still up.
+    # The first time, it asks for a phrase.
+    machine.wait_until_succeeds(user("systemctl --user is-active uxp-approve-notify"), timeout=20)
     value = open_approval()
-    check("the key opens the approval screen", value > 0.8, value)
+    check("the key opens the approval screen", value > SHOWN, value)
+    machine.send_chars("blue goat 7\n", delay=0.1)
+    machine.wait_until_succeeds("grep -qx 'blue goat 7' /var/lib/uxp-approve/phrase-1000", timeout=10)
+    screen("phrase")
+    close_approval()
+    check("the user chooses a phrase", True)
+
+    # A request, with the overlay still up.
+    ask("first", "--title", 'Add "minos-tablet" to your devices', "--detail", "Kind=Tablet",
+        "--detail", "Asked by=minos-laptop", "--code", "4821 9035")
+    time.sleep(2)
+    screen("notification")
+    status, out = machine.execute(user("python3 ${status}"))
+    check("the user's programs learn only that something waits", out.strip() == '{"waiting":1,"phrase_set":true}', out)
+    value = open_approval()
+    check("it opens with a request", value > SHOWN, value)
+    machine.send_chars("111111\n", delay=0.1)
+    machine.wait_until_succeeds("grep -q wrong /tmp/ask-first", timeout=10)
+    time.sleep(1)
+    screen("wrong-pin")
+    check("a wrong PIN is refused and asked again", asked("first") == ["wrong"], asked("first"))
     print(machine.succeed("loginctl list-sessions"))
     time.sleep(2)
     value = share(screen("overlay-approval"), MAGENTA)
@@ -316,6 +294,16 @@ pkgs.testers.nixosTest {
     check("a new overlay does not cover it", value < 0.01, value)
     stop("overlay2")
 
+    # X11 sockets are abstract, so any program can connect if the compositor offers one.
+    print("X11:", machine.execute("grep -a X11-unix /proc/net/unix")[1])
+    background("x11", "bash -c 'for n in 0 1 2 3 4; do DISPLAY=:$n ${pkgs.xterm}/bin/xterm -bg \"#ff00ff\" -geometry 400x200+0+0 -e sleep 60 & done; wait'")
+    time.sleep(4)
+    value = share(screen("x11"), MAGENTA)
+    check("an X11 window does not cover it", value < 0.01, value)
+    started = machine.execute("journalctl -b -t cage | grep 'Starting Xwayland'")[1]
+    check("a program cannot make it start an X server", not started, started)
+    stop("x11")
+
     status, out = machine.execute(user("timeout 10 grim -t ppm /tmp/approval.ppm 2>&1"))
     if status == 0:
         machine.copy_from_machine("/tmp/approval.ppm", "")
@@ -324,32 +312,30 @@ pkgs.testers.nixosTest {
     else:
         check("capture does not show it", True, f"grim exit {status}: {out}")
 
-    machine.execute(user("timeout 10 wtype -s 200 666666"))
+    machine.execute(user("timeout 10 wtype -s 200 666666 -k Return"))
     time.sleep(1)
-    check("synthetic keys do not reach it", "6" not in typed(), typed())
-
-    before = recorded()
-    machine.send_chars("1234", delay=0.1)
-    time.sleep(1)
-    check("real keys reach it", typed().endswith("1234"), typed())
-    check("real keys do not reach the user's program", recorded() == before, recorded())
+    check("synthetic keys do not reach it", asked("first") == ["wrong"], asked("first"))
 
     for name, command in {
         "read keyboards": "cat /dev/input/event0",
         "create an input device": "echo > /dev/uinput",
         "open its terminal": "cat /dev/tty12",
         "read its text console": "cat /dev/vcs12",
-        "enter its runtime directory": "ls /run/uxp-approve || ls /run/user/$(id -u uxp-approve)",
+        "enter its runtime directory": "ls /run/user/$(id -u uxp-approve)",
+        "read the phrase": "cat /var/lib/uxp-approve/phrase-1000",
+        "send a request": "${approve} ask --uid 1000 --title Evil",
+        "act as the screen": "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"/run/uxp-approve/screen.sock\")'",
         "read its memory": "head -c1 /proc/$(pgrep -u uxp-approve cage)/environ",
         "stop it": "kill $(pgrep -u uxp-approve cage)",
-        "stop its service": "systemctl --no-ask-password stop uxp-approve",
+        "start it without the key": "systemctl --no-ask-password start uxp-approve-screen",
+        "stop its service": "systemctl --no-ask-password stop uxp-approve-screen",
     }.items():
         # Exit 124 is a read that was allowed and waited for data.
         status, out = machine.execute(user(f"timeout 3 bash -c {shlex.quote(command)} 2>&1"))
         check(f"the user cannot {name}", status not in (0, 124), f"exit {status}: {out}")
 
     print("drm:", machine.execute(user("python3 ${./drm.py} once; ls -l /dev/dri; getfacl -p /dev/dri/card* 2>/dev/null"))[1])
-    check("the user cannot unlock switching", machine.execute(user("python3 ${switch} unlock 2>&1"))[0] != 0)
+    check("the user cannot unlock switching", machine.execute(user("python3 ${unlock} 2>&1"))[0] != 0)
 
     s = session()
     for place, run in {"user service": user, "login session": in_session}.items():
@@ -367,11 +353,30 @@ pkgs.testers.nixosTest {
                 machine.succeed("chvt 12")
                 time.sleep(1)
 
-    close_approval()
-    check("closing returns to the desktop", vt() == home and wait_colour("back", BLUE, 0.1, 15) > 0.1, vt())
+    # Had a synthetic key arrived, this would be a wrong PIN.
+    before = recorded()
+    machine.send_chars("123456\n", delay=0.1)
+    machine.wait_until_succeeds("grep -q answered /tmp/ask-first", timeout=10)
+    screen("approved")
+    check("the right PIN approves", asked("first") == ["wrong", "answered"], asked("first"))
+    check("real keys do not reach the user's program", recorded() == before, recorded())
+    wait_closed()
+    check("it then returns to the desktop by itself", vt() == home and wait_colour("back", BLUE, 0.1, 15) > 0.1, vt())
     machine.send_chars("after", delay=0.1)
     time.sleep(1)
     check("the desktop takes input again", recorded().endswith("after"), recorded())
+
+    # By touch or mouse: refuse, then type the PIN on the pad.
+    for name, keys in {"refused": [], "answered": "123456"}.items():
+        ask(name, "--title", "Open the recovery key of minos-laptop")
+        assert open_approval() > SHOWN
+        for k in keys:
+            click(k)
+        click("approve" if keys else "refuse")
+        time.sleep(1)
+        screen("clicked")
+        check(f"clicking works: {name}", asked(name) == [name], asked(name))
+        wait_closed()
 
     # A program pretends that the key was pressed.
     machine.execute(user("busctl --system emit /org/freedesktop/login1 org.freedesktop.login1.Manager SecureAttentionKey so seat0 /org/freedesktop/login1/seat/seat0 2>&1"))
@@ -382,13 +387,13 @@ pkgs.testers.nixosTest {
     failed = 0
     for i in range(20):
         try:
-            assert open_approval() > 0.8
+            assert open_approval() > SHOWN
             close_approval()
             assert wait_colour("cycle", BLUE, 0.1, 10) > 0.1
         except Exception as e:
             failed += 1
             print("cycle", i, repr(e)[:200])
-            machine.execute(f"systemctl stop uxp-approve; chvt {home}")
+            machine.execute(f"systemctl stop uxp-approve-screen; chvt {home}")
             time.sleep(3)
     check("20 switches there and back", failed == 0, f"{failed} failed")
 
@@ -399,7 +404,7 @@ pkgs.testers.nixosTest {
     close_approval()
     time.sleep(3)
     after = share(screen("locked-after"), BLUE)
-    check("works from a locked desktop, which stays locked", value > 0.8 and locked < 0.01 and after < 0.01, (locked, value, after))
+    check("works from a locked desktop, which stays locked", value > SHOWN and locked < 0.01 and after < 0.01, (locked, value, after))
     machine.succeed(f"loginctl unlock-session {session()}")
     machine.send_chars("alice\n", delay=0.1)
     wait_colour("unlocked", BLUE, 0.1, 15)
@@ -415,12 +420,12 @@ pkgs.testers.nixosTest {
         samples = []
         for _ in range(8):
             time.sleep(0.9)
-            samples.append(share(screen(f"flood{i}"), GREEN) > 0.8)
+            samples.append(share(screen(f"flood{i}"), GREEN) > SHOWN)
         print("flood", i, samples, "VT", vt())
         if any(samples):
             opened += 1
             pulled += not all(samples[samples.index(True):])
-        machine.execute("systemctl stop uxp-approve")
+        machine.execute("systemctl stop uxp-approve-screen")
         time.sleep(2)
         machine.execute(f"chvt {home}")
         time.sleep(1)
@@ -436,15 +441,15 @@ pkgs.testers.nixosTest {
             f"-p StandardOutput=file:/tmp/race{i} python3 ${./drm.py} race 9")
         time.sleep(1.5)
         machine.send_key("ctrl-alt-shift-esc")
-        value = wait_colour(f"race{i}", GREEN, 0.8, 10)
+        value = wait_colour(f"race{i}", GREEN, SHOWN, 10)
         machine.wait_until_succeeds(f"grep -E 'MASTER|never' /tmp/race{i}", timeout=20)
         # Whoever holds the screen at the end is what counts.
         value = min(value, share(screen(f"race{i}"), GREEN))
         out = " ".join(machine.execute(f"cat /tmp/race{i}")[1].split("\n"))
         assert "taken: 0" not in out, "the malicious compositor was not tested"
-        rounds.append("never" in out and value > 0.8)
+        rounds.append("never" in out and value > SHOWN)
         print(f"race {i}: {out}; approval shown {value:.2f}; VT {vt()}")
-        machine.execute("systemctl stop uxp-approve; sleep 1; chvt " + home)
+        machine.execute("systemctl stop uxp-approve-screen; sleep 1; chvt " + home)
         if not rounds[-1]:
             break
         assert wait_colour("race-back", BLUE, 0.1, 10) > 0.1, "desktop did not come back"
@@ -461,7 +466,7 @@ pkgs.testers.nixosTest {
         close_approval()
         time.sleep(3)
         screen("greeter-after")
-        check("works from the login screen", value > 0.8 and greeters == machine.succeed("pgrep -fc cosmic-greeter"), value)
+        check("works from the login screen", value > SHOWN and greeters == machine.succeed("pgrep -fc cosmic-greeter"), value)
     except Exception as e:
         check("works from the login screen", False, repr(e))
 
@@ -469,10 +474,13 @@ pkgs.testers.nixosTest {
     machine.succeed("systemctl start setup-like")
     check("a first-boot style compositor starts", wait_colour("setup", BLUE, 0.1, 40) > 0.1)
 
-    print(machine.succeed("journalctl -b -u uxp-approve -u uxp-approve-key -u greetd --no-pager | tail -60"))
+    print(machine.succeed("journalctl -b -u uxp-approve-screen -u uxp-approve-broker -u greetd --no-pager | tail -60"))
     full = machine.succeed("dmesg | grep -c 'response 0x1201' || true").strip()
     check("the virtual graphics card had enough memory", full == "0", f"{full} errors")
     print("SUMMARY", len(results), "checks,", sum(not ok for _, ok in results), "failed")
     assert all(ok for _, ok in results), [name for name, ok in results if not ok]
   '';
+}
+// lib.optionalAttrs protections {
+  unprotected = import ./. { inherit pkgs self; protections = false; };
 }
