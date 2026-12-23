@@ -72,9 +72,9 @@ second device is needed.
 | a fingerprint reader | touches it; the PIN is needed after each restart and once a day |
 | a security key | plugs it in or holds it near, enters its PIN and touches it |
 
-**Why not a window on the desktop.** From reading `cosmic-comp`'s source (`src/state.rs`, not
-tested), any program started without a Wayland security context may draw over other windows,
-capture the screen and send key presses. The app sandbox closes this for confined apps, but
+**Why not a window on the desktop.** Any program started without a Wayland security context may
+draw over other windows, capture the screen and send key presses. The test below does all three
+on a normal COSMIC desktop. The app sandbox closes this for confined apps, but
 not for the terminal, the file manager, the editor, or anything started from them.
 
 **The approval screen.** MinOS uses a separate full-screen session on its own virtual terminal,
@@ -95,17 +95,46 @@ as the login screen does:
   `uxp-approve`, so an imitation in the desktop can be recognised.
 - After the answer, the system returns to the desktop.
 
-**To be tested before building on it:**
+**Two protections it needs.** Without them, a program of the user can take the screen away:
 
-1. a program in a COSMIC session cannot cover, capture or type into the approval session;
-2. `cosmic-greeter` does not also react to `SecureAttentionKey`, and switching there and back is
-   reliable with suspend, several screens and the NVIDIA driver;
+1. **Lock the terminal.** `logind` lets any program in the user's login session switch terminals,
+   with `loginctl activate` for example. Before showing anything, a root helper switches to the
+   approval terminal and locks switching in the kernel (`VT_LOCKSWITCH`). It then checks that it
+   arrived, and tries again if not. It unlocks when the screen closes, also after a crash. If it
+   cannot get there, no approval screen opens and nothing can be approved.
+2. **Only root opens the display device.** The kernel gives control of the display to whoever opens
+   `/dev/dri/card*` while nobody has it, which is the case for an instant at each switch. A udev
+   rule makes these files `root`, `0600`, without the `uaccess` tag. Compositors get the device from
+   `logind`, and programs draw through `/dev/dri/renderD*`, which stays open to them. Any MinOS
+   program that opens `card*` itself would stop working.
+
+**Tested** on 2026-12-23 in an x86_64 virtual machine, with nixpkgs' COSMIC and a prototype of the
+screen: `nixos/tests/approval-screen`. It is not yet one of the flake's checks.
+
+| A program of the user tries to | Without the two protections | With them |
+|---|---|---|
+| cover, capture or type into the screen, or read what is typed there | fails | fails |
+| read its memory, stop it, or fake the key combination | fails | fails |
+| switch away while it is open | **works** from the login session | fails |
+| keep it from opening by asking to switch all the time | **works**, 5 of 5 | fails, 5 of 5 |
+| take control of the display during the switch | **works**, first try | fails, 10 of 10 |
+
+- The last attack also had copies of COSMIC's own display handles, as if the compositor itself were
+  malicious.
+- Twenty switches there and back worked. The screen also opens from a locked desktop, which stays
+  locked, and from the login screen.
+- A bare `cosmic-comp`, started as at first boot, still works with the device rule.
+
+**Not tested yet:**
+
+1. real hardware, suspend, several screens and the NVIDIA driver;
+2. AgentShell's session, and confined apps drawing on a real graphics card, under the device rule;
 3. which button on tablets can take the place of the key combination. A long press of the power
-   button is the first candidate.
+   button is the first candidate;
+4. the real screen. The prototype has no request, phrase, PIN or on-screen keyboard.
 
-If the first test fails, approvals go to a second device, or to a security key with its own
-display. `ext-session-lock` is a possible alternative, if synthetic input turns out not to
-reach a lock surface.
+If it proves unreliable on some hardware, approvals there go to a second device, or to a security
+key with its own display.
 
 **Setting up.** First boot asks for a PIN right after the account is created, offers the
 fingerprint reader and a security key if it finds them, and recommends a second method. The
@@ -225,7 +254,7 @@ add their own key store and approver later.
 | Step | Depends on | Done when |
 |---|---|---|
 | Stop writing `home/.vault`; exclusion list | – | a new pairing leaves no plaintext key in `home/` |
-| Approval screen, tests of section 4 | – | a desktop program can neither see nor drive it, in a VM and on the tablet |
+| Approval screen with its two protections; prototype passes in a VM | – | the tests of section 4 pass with the real screen, in a VM and on the tablet |
 | Key service core with TPM and no-TPM storage; separate agent user | – | a user program cannot read the key or get a signature |
 | PIN and passphrase, then security key, then fingerprint | the two above | each works alone; removing one keeps the others |
 | Vault and recovery key replacement | key service on two devices | a locked tablet is opened with a key from another device |
