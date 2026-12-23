@@ -523,19 +523,163 @@ pub fn escrow_hardware_vault_to_uxp_fabric(
 }
 
 #[cfg(unix)]
-fn connect_uxp_agent_socket(agent_socket: &Path) -> Result<std::os::unix::net::UnixStream, BootError> {
-    use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+pub fn verify_uxp_agent_socket_metadata(agent_socket: &Path) -> Result<(u32, u64, u64), BootError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if !agent_socket.is_absolute()
+        || agent_socket
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BootError::Command(format!(
+            "refusing non-canonical uxp-agent socket path {}",
+            agent_socket.display()
+        )));
+    }
+    let parent = agent_socket.parent().ok_or_else(|| {
+        BootError::Command(format!(
+            "uxp-agent socket {} has no parent directory",
+            agent_socket.display()
+        ))
+    })?;
+    let parent_meta = fs::symlink_metadata(parent).map_err(|e| BootError::io(parent, e))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(BootError::Command(format!(
+            "refusing symlink or non-directory parent {}",
+            parent.display()
+        )));
+    }
+    if (parent_meta.mode() & 0o022) != 0 {
+        return Err(BootError::Command(format!(
+            "refusing group/world-writable uxp-agent parent directory {} (mode {:04o})",
+            parent.display(),
+            parent_meta.mode() & 0o7777
+        )));
+    }
 
     let meta = fs::symlink_metadata(agent_socket).map_err(|e| BootError::io(agent_socket, e))?;
-    if !meta.file_type().is_socket() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
         return Err(BootError::Command(format!(
             "refusing non-socket uxp-agent path {}",
             agent_socket.display()
         )));
     }
+    if (meta.mode() & 0o077) != 0 {
+        return Err(BootError::Command(format!(
+            "refusing group/world-accessible uxp-agent socket {} (mode {:04o})",
+            agent_socket.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    if meta.uid() != parent_meta.uid() {
+        return Err(BootError::Command(format!(
+            "uxp-agent socket {} uid ({}) does not match parent directory uid ({})",
+            agent_socket.display(),
+            meta.uid(),
+            parent_meta.uid()
+        )));
+    }
+    if let Ok(rel) = agent_socket.strip_prefix("/run/user") {
+        let uid_part = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| {
+                BootError::Command(format!(
+                    "invalid /run/user UID path for {}",
+                    agent_socket.display()
+                ))
+            })?;
+        if uid_part < 1000 || meta.uid() != uid_part {
+            return Err(BootError::Command(format!(
+                "refusing /run/user socket {} with unexpected uid {}",
+                agent_socket.display(),
+                meta.uid()
+            )));
+        }
+    }
+    Ok((meta.uid(), meta.dev(), meta.ino()))
+}
+
+#[cfg(target_os = "linux")]
+fn connected_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u32, BootError> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(BootError::Command(format!(
+            "SO_PEERCRED check failed on uxp-agent socket: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn connected_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u32, BootError> {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            0,
+            libc::LOCAL_PEERCRED,
+            (&mut cred as *mut libc::xucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(BootError::Command(format!(
+            "LOCAL_PEERCRED check failed on uxp-agent socket: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(cred.cr_uid)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn connected_unix_peer_uid(_stream: &std::os::unix::net::UnixStream) -> Result<u32, BootError> {
+    Err(BootError::Command(
+        "peer credential verification unsupported on this Unix target".into(),
+    ))
+}
+
+#[cfg(unix)]
+fn connect_uxp_agent_socket(agent_socket: &Path) -> Result<std::os::unix::net::UnixStream, BootError> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (expected_uid, expected_dev, expected_ino) = verify_uxp_agent_socket_metadata(agent_socket)?;
     let stream = UnixStream::connect(agent_socket).map_err(|e| BootError::io(agent_socket, e))?;
+    let (after_uid, after_dev, after_ino) = verify_uxp_agent_socket_metadata(agent_socket)?;
+    if (expected_uid, expected_dev, expected_ino) != (after_uid, after_dev, after_ino) {
+        return Err(BootError::Command(format!(
+            "uxp-agent socket {} changed identity during connect",
+            agent_socket.display()
+        )));
+    }
+    let peer_uid = connected_unix_peer_uid(&stream)?;
+    if peer_uid != expected_uid {
+        return Err(BootError::Command(format!(
+            "uxp-agent socket {} peer uid ({peer_uid}) does not match socket owner ({expected_uid})",
+            agent_socket.display()
+        )));
+    }
     let timeout = Some(Duration::from_secs(5));
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
@@ -856,6 +1000,38 @@ mod tests {
         assert_eq!(sanitize_subj_hostname("minos-01.local"), "minos-01.local");
         assert_eq!(sanitize_subj_hostname("bad/CN=evil\n"), "badCNevil");
         assert_eq!(sanitize_subj_hostname("///"), "minos");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_metadata_guard_rejects_world_writable_dirs_symlinks_and_loose_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("run");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sock = dir.join("uxp-agent.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+
+        // Loose 0660 socket permissions must be rejected.
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(verify_uxp_agent_socket_metadata(&sock).is_err());
+
+        // Tight 0600 socket inside 0700 owner directory passes metadata verification.
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_uxp_agent_socket_metadata(&sock).is_ok());
+
+        // Symlink pointing at the 0600 socket must be rejected.
+        let link = dir.join("symlink.sock");
+        symlink(&sock, &link).unwrap();
+        assert!(verify_uxp_agent_socket_metadata(&link).is_err());
+
+        // Group/world-writable parent directory must be rejected.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(verify_uxp_agent_socket_metadata(&sock).is_err());
     }
 
     #[test]

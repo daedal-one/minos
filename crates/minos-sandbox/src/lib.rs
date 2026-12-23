@@ -12,6 +12,9 @@ use std::process::Command;
 
 /// Where the agent-only `minosd` socket appears inside the sandbox.
 pub const MINOSD_SOCKET: &str = "/run/minos/minosd.sock";
+/// Where the capability-gated `uxp-mcp-bridge` MCP JSON-RPC socket appears inside the sandbox
+/// (never the privileged `uxp-mcp-bridge.sock` control socket).
+pub const MCP_BRIDGE_SOCKET: &str = "/run/minos/uxp-mcp-bridge.mcp.sock";
 /// A directory only a sandbox has.
 const MARKER: &str = "/run/minos-sandbox";
 
@@ -225,6 +228,8 @@ pub struct Sandbox {
     pub read_write: Vec<PathBuf>,
     /// Host path of the agent-only `minosd` socket, bound at [`MINOSD_SOCKET`].
     pub minosd_socket: Option<PathBuf>,
+    /// Host path of `uxp-mcp-bridge.mcp.sock`, bound read-only at [`MCP_BRIDGE_SOCKET`].
+    pub mcp_bridge_socket: Option<PathBuf>,
     /// Names of variables of the launching process to pass on. Values never appear in argv.
     pub keep_env: Vec<OsString>,
 }
@@ -270,7 +275,30 @@ impl Sandbox {
         let workspace = own_dir(host, &self.workspace)?;
         let home = own_dir(host, &self.home)?;
         let cwd = match &self.cwd {
-            Some(dir) => self.workspace.join(dir),
+            Some(dir) => {
+                if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err(SandboxError::Refused(format!(
+                        "cwd '{}' must not contain '..'",
+                        dir.display()
+                    )));
+                }
+                if dir.is_absolute() {
+                    if let Ok(rel) = dir
+                        .strip_prefix(&self.workspace)
+                        .or_else(|_| dir.strip_prefix(&workspace))
+                    {
+                        self.workspace.join(rel)
+                    } else {
+                        return Err(SandboxError::Refused(format!(
+                            "cwd '{}' must stay inside the sandbox workspace '{}'",
+                            dir.display(),
+                            self.workspace.display()
+                        )));
+                    }
+                } else {
+                    self.workspace.join(dir)
+                }
+            }
             None => self.workspace.clone(),
         };
 
@@ -321,6 +349,9 @@ impl Sandbox {
         if self.minosd_socket.is_some() {
             push!("--set", format!("MINOSD_SOCKET={MINOSD_SOCKET}"));
         }
+        if self.mcp_bridge_socket.is_some() {
+            push!("--set", format!("MINOS_MCP_CONNECT={MCP_BRIDGE_SOCKET}"));
+        }
 
         push!("--", &tools.bwrap);
         push!(
@@ -370,9 +401,13 @@ impl Sandbox {
             push!("--ro-bind", bindable(host, path)?, path);
         }
         if let Some(socket) = &self.minosd_socket {
-            // The one thing taken from the runtime directory.
+            // Agent-scoped sockets explicitly selected from the runtime directory.
             absolute(socket)?;
             push!("--ro-bind", socket, MINOSD_SOCKET);
+        }
+        if let Some(socket) = &self.mcp_bridge_socket {
+            absolute(socket)?;
+            push!("--ro-bind", socket, MCP_BRIDGE_SOCKET);
         }
         push!("--chdir", cwd);
         push!("--", &tools.helper, "tty", "--", program.as_ref());
@@ -537,6 +572,7 @@ mod tests {
         let f = fixture();
         let mut s = sandbox(&f);
         s.minosd_socket = Some(f.root.join("runtime/minos-mcp/minosd-agent.sock"));
+        s.mcp_bridge_socket = Some(f.root.join("runtime/minos-mcp/uxp-mcp-bridge.mcp.sock"));
         s.keep_env = vec!["SECRET_TOKEN".into()];
         let line = line(&f, &s).unwrap();
         for part in [
@@ -549,6 +585,8 @@ mod tests {
             "--die-with-parent --new-session",
             "minosd-agent.sock /run/minos/minosd.sock",
             "MINOSD_SOCKET=/run/minos/minosd.sock",
+            "uxp-mcp-bridge.mcp.sock /run/minos/uxp-mcp-bridge.mcp.sock",
+            "MINOS_MCP_CONNECT=/run/minos/uxp-mcp-bridge.mcp.sock",
         ] {
             assert!(line.contains(part), "missing '{part}' in: {line}");
         }
@@ -591,6 +629,21 @@ mod tests {
         let mut s = sandbox(&f);
         s.read_only = vec![f.root.join("runtime/minos-mcp")];
         assert!(refused(s));
+        for bad_cwd in [
+            PathBuf::from("/etc"),
+            PathBuf::from("../secret"),
+            PathBuf::from("sub/../../escape"),
+            f.root.join("user"),
+            f.root.join("user/work/../state"),
+        ] {
+            let mut s = sandbox(&f);
+            s.cwd = Some(bad_cwd.clone());
+            assert!(refused(s), "cwd {bad_cwd:?}");
+        }
+        // Absolute path equal to or inside the sandbox workspace (as used by `minosd` PTYs) is allowed.
+        let mut s_ok = sandbox(&f);
+        s_ok.cwd = Some(f.root.join("user/work/subdir"));
+        assert!(line(&f, &s_ok).is_ok());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(f.root.join("user"), f.root.join("user/work/link")).unwrap();
