@@ -195,6 +195,8 @@ pkgs.testers.nixosTest {
       minos.uxp.clipboard.enable = true;
       minos.uxp.fabric.enable = true;
       minos.uxp.fabric.agentPackage = agent;
+      # Built from the UXP source as well, and not under test.
+      minos.uxp.fabric.guestGatewayPackage = null;
       minos.appStore.enable = true;
       minos.appStore.flathub.url = "file://${flatpakRepo}/flathub.flatpakrepo";
       minos.browser.enable = true;
