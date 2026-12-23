@@ -1346,6 +1346,9 @@ fn confined_command(kind: HarnessKind, req: &HarnessRequest) -> io::Result<Comma
             .filter(|p| !p.starts_with("/nix/store")),
     );
     sandbox.minosd_socket = req.agent_socket.clone();
+    sandbox.mcp_bridge_socket = uxp_mcp_bridge::control::default_mcp_socket_path()
+        .ok()
+        .filter(|p| p.exists());
     sandbox.keep_env = inner
         .get_envs()
         .filter(|(_, value)| value.is_some())

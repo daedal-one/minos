@@ -123,6 +123,7 @@ type_transition os_t home_t:dir secret_t ".gnupg";
 type_transition os_t home_t:dir minos_data_t "minos";
 type_transition os_t user_run_t:dir minos_run_t "minos-mcp";
 type_transition os_t minos_run_t:sock_file agent_sock_t "minosd-agent.sock";
+type_transition os_t minos_run_t:sock_file agent_sock_t "uxp-mcp-bridge.mcp.sock";
 
 neverallow boxed os_t:process {{ ptrace transition dyntransition signal sigkill sigstop }};
 neverallow boxed {{ secret_t minos_run_t security_t }}:{{ file sock_file dir }} *;

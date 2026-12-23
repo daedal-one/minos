@@ -224,7 +224,12 @@ fn tool_matches(allowed: &[String], tool: &str) -> bool {
 }
 
 fn has_path_traversal(rid: &str) -> bool {
-    rid.split('/').any(|seg| seg == "..")
+    let lower = rid.to_ascii_lowercase();
+    rid.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || rid.split('/').any(|seg| seg == "..")
 }
 
 fn rid_matches(prefixes: &[String], rid: &str) -> bool {
@@ -312,15 +317,22 @@ mod tests {
             ScopeDecision::RequireConsent { .. }
         ));
 
-        // Traversal must be hard-denied
-        let traversal = AuthRequest {
-            rids: vec!["ux://me/home/brand/../private/key.pem".into()],
-            ..outside
-        };
-        assert!(matches!(
-            engine.authorize_at(&traversal, 1000),
-            ScopeDecision::Deny { .. }
-        ));
+        // Traversal (literal or percent-encoded) must be hard-denied
+        for bad_rid in [
+            "ux://me/home/brand/../private/key.pem",
+            "ux://me/home/brand/%2e%2e/private/key.pem",
+            "ux://me/home/brand/%2F..%2Fprivate/key.pem",
+            "ux://me/home/brand\\..\\private",
+        ] {
+            let traversal = AuthRequest {
+                rids: vec![bad_rid.into()],
+                ..outside.clone()
+            };
+            assert!(
+                matches!(engine.authorize_at(&traversal, 1000), ScopeDecision::Deny { .. }),
+                "expected traversal denial for {bad_rid}"
+            );
+        }
     }
 
     #[test]
