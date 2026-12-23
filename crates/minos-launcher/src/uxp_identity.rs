@@ -714,6 +714,20 @@ pub fn join_via_agent_socket(socket_path: &Path, uri: &str) -> Result<serde_json
     )
 }
 
+/// Forward a Phase-2 `uxp-enrol:` join request immediately after a confirmed BLE Quick-Start
+/// exchange so `uxp-agent` does not flash a second, different 6-digit code over `active_join`.
+#[cfg(unix)]
+pub fn join_via_agent_socket_preconfirmed(
+    socket_path: &Path,
+    uri: &str,
+) -> Result<serde_json::Value, IdentityError> {
+    agent_socket_rpc(
+        socket_path,
+        &serde_json::json!({ "cmd": "join", "uri": uri, "ble_preconfirmed": true }),
+        "uxp-agent join failed",
+    )
+}
+
 /// Query the local `uxp-agent` status over its Unix socket.
 #[cfg(unix)]
 pub fn query_agent_status(socket_path: &Path) -> Result<serde_json::Value, IdentityError> {
@@ -742,14 +756,20 @@ pub fn agent_status_via_socket(_sock: &Path) -> Result<AgentStatusSummary, Strin
     Err("uxp-agent Unix socket unavailable on this platform".into())
 }
 
-/// Return the 6-digit SAS code for an in-progress join on the local `uxp-agent`, if any.
+/// The confirmation code of a join in progress on the local `uxp-agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JoinCode {
+    pub sas: String,
+    /// The user has to confirm on this device too that the codes match (Bluetooth quick start).
+    #[serde(default)]
+    pub needs_confirmation: bool,
+}
+
+/// Return the confirmation code of an in-progress join on the local `uxp-agent`, if any.
 #[cfg(unix)]
-pub fn active_join_sas(socket_path: &Path) -> Option<String> {
+pub fn active_join_code(socket_path: &Path) -> Option<JoinCode> {
     let val = query_agent_status(socket_path).ok()?;
-    val.get("active_join")?
-        .get("sas")?
-        .as_str()
-        .map(str::to_string)
+    serde_json::from_value(val.get("active_join")?.clone()).ok()
 }
 
 /// Put the local `uxp-agent` into explicit Pairing Mode (`"invite"` or `"join"`).
@@ -876,26 +896,57 @@ pub fn quick_start_begin_via_socket(
     serde_json::from_value(val).map_err(|e| IdentityError::Format(e.to_string()))
 }
 
+/// Pass the host's reply to `uxp-agent` and return the chunks of this device's nonce.
 #[cfg(unix)]
-pub fn quick_start_accept_kem_via_socket(
+pub fn quick_start_accept_reply_via_socket(
     socket_path: &Path,
     session_id: &str,
     chunks_b64: &[String],
-) -> Result<String, IdentityError> {
-    let val = agent_socket_rpc_with_timeout(
+) -> Result<Vec<String>, IdentityError> {
+    let mut val = agent_socket_rpc_with_timeout(
         socket_path,
         &serde_json::json!({
-            "cmd": "quick_start_accept_kem",
+            "cmd": "quick_start_accept_reply",
             "session_id": session_id,
             "chunks_b64": chunks_b64,
         }),
-        "quick_start_accept_kem failed",
+        "quick_start_accept_reply failed",
         Some(Duration::from_secs(5)),
     )?;
-    val.get("sas")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| IdentityError::Format("missing sas in quick_start_accept_kem".into()))
+    serde_json::from_value(val["nonce_chunks_b64"].take())
+        .map_err(|e| IdentityError::Format(e.to_string()))
+}
+
+/// Pass the host's nonce to `uxp-agent`, which then has the code to show ([`active_join_code`]).
+#[cfg(unix)]
+pub fn quick_start_accept_host_nonce_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    chunks_b64: &[String],
+) -> Result<(), IdentityError> {
+    agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_accept_host_nonce",
+            "session_id": session_id,
+            "chunks_b64": chunks_b64,
+        }),
+        "quick_start_accept_host_nonce failed",
+        Some(Duration::from_secs(5)),
+    )
+    .map(|_| ())
+}
+
+/// Tell `uxp-agent` that the user confirmed that the other device shows the code `sas`.
+#[cfg(unix)]
+pub fn quick_start_confirm_via_socket(socket_path: &Path, sas: &str) -> Result<(), IdentityError> {
+    agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({ "cmd": "quick_start_confirm", "sas": sas }),
+        "quick_start_confirm failed",
+        Some(Duration::from_secs(5)),
+    )
+    .map(|_| ())
 }
 
 #[cfg(unix)]
@@ -1526,7 +1577,7 @@ mod tests {
                 let resp = match req.get("cmd").and_then(|v| v.as_str()) {
                     Some("status") => serde_json::json!({
                         "ok": true,
-                        "result": { "active_join": { "sas": "482910" } }
+                        "result": { "active_join": { "sas": "482910", "needs_confirmation": true } }
                     }),
                     Some("join") => serde_json::json!({
                         "ok": true,
@@ -1541,7 +1592,13 @@ mod tests {
             }
         });
 
-        assert_eq!(active_join_sas(&sock).as_deref(), Some("482910"));
+        assert_eq!(
+            active_join_code(&sock),
+            Some(JoinCode {
+                sas: "482910".into(),
+                needs_confirmation: true,
+            })
+        );
         let joined = join_via_agent_socket(&sock, "uxp-enrol:test").unwrap();
         assert_eq!(
             joined.get("joined_peer").and_then(|v| v.as_str()),

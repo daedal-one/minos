@@ -883,43 +883,91 @@ fn cmd_init_device_sb(args: &[String]) -> Result<(), BootError> {
 }
 
 #[cfg(unix)]
-fn is_unix_socket(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_socket())
-        .unwrap_or(false)
+fn is_valid_agent_socket(path: &std::path::Path) -> bool {
+    uxp_boot::secure_boot::verify_uxp_agent_socket_metadata(path).is_ok()
 }
 
 #[cfg(not(unix))]
-fn is_unix_socket(_path: &std::path::Path) -> bool {
+fn is_valid_agent_socket(_path: &std::path::Path) -> bool {
     false
 }
 
-fn discover_active_uxp_agent_sockets() -> Vec<PathBuf> {
+#[cfg(unix)]
+fn lookup_provisioned_owner_uid(state_dir: &std::path::Path) -> Option<u32> {
+    use std::ffi::CString;
+    let setup_complete = state_dir.join("persist/current/var/lib/minos/setup-complete");
+    let raw = fs::read_to_string(setup_complete).ok()?;
+    let owner = raw.lines().next()?.trim();
+    if owner.is_empty()
+        || owner.len() > 31
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let c_name = CString::new(owner).ok()?;
+    let pw = unsafe { libc::getpwnam(c_name.as_ptr()) };
+    if pw.is_null() {
+        return None;
+    }
+    let uid = unsafe { (*pw).pw_uid };
+    (uid >= 1000).then_some(uid)
+}
+
+#[cfg(not(unix))]
+fn lookup_provisioned_owner_uid(_state_dir: &std::path::Path) -> Option<u32> {
+    None
+}
+
+fn discover_active_uxp_agent_sockets(state_dir: &std::path::Path) -> Vec<PathBuf> {
     let mut socks = Vec::new();
     if let Ok(sock) = env::var("UXP_AGENT_SOCKET") {
         let p = PathBuf::from(sock);
-        if is_unix_socket(&p) {
+        if is_valid_agent_socket(&p) {
             socks.push(p);
         }
     }
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(xdg).join("uxp-agent.sock");
-        if is_unix_socket(&p) && !socks.contains(&p) {
+        if is_valid_agent_socket(&p) && !socks.contains(&p) {
             socks.push(p);
         }
     }
+
+    // When `setup-complete` names the provisioned primary owner, restrict `/run/user`
+    // discovery strictly to that owner's runtime directory and disallow `/run/minos-setup`.
+    if let Some(owner_uid) = lookup_provisioned_owner_uid(state_dir) {
+        let p = PathBuf::from(format!("/run/user/{owner_uid}/uxp-agent.sock"));
+        if is_valid_agent_socket(&p) && !socks.contains(&p) {
+            socks.push(p);
+        }
+        return socks;
+    }
+
     if let Ok(entries) = fs::read_dir("/run/user") {
-        for entry in entries.flatten() {
-            let p = entry.path().join("uxp-agent.sock");
-            if is_unix_socket(&p) && !socks.contains(&p) {
+        let mut uid_dirs: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let uid = e.file_name().to_str()?.parse::<u32>().ok()?;
+                (uid >= 1000).then(|| (uid, e.path().join("uxp-agent.sock")))
+            })
+            .collect();
+        uid_dirs.sort_by_key(|(uid, _)| *uid);
+        for (_, p) in uid_dirs {
+            if is_valid_agent_socket(&p) && !socks.contains(&p) {
                 socks.push(p);
             }
         }
     }
-    let setup_sock = PathBuf::from("/run/minos-setup/home/uxp/uxp-agent.sock");
-    if is_unix_socket(&setup_sock) && !socks.contains(&setup_sock) {
-        socks.push(setup_sock);
+    let setup_exists = state_dir
+        .join("persist/current/var/lib/minos/setup-complete")
+        .exists();
+    if !setup_exists {
+        let setup_sock = PathBuf::from("/run/minos-setup/home/uxp/uxp-agent.sock");
+        if is_valid_agent_socket(&setup_sock) && !socks.contains(&setup_sock) {
+            socks.push(setup_sock);
+        }
     }
     socks
 }
@@ -957,15 +1005,20 @@ fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
         return Ok(());
     };
 
-    let candidates = match agent_socket {
-        Some(s) => vec![s],
-        None => discover_active_uxp_agent_sockets(),
-    };
-    if candidates.is_empty() {
-        if !force && let Some(fab) = existing.escrowed_to_fabric {
+    // Never re-escrow automatically once `escrowed_to_fabric` is recorded; changing or
+    // repeating escrow after initial enrollment requires explicit `--force`.
+    if !force {
+        if let Some(fab) = existing.escrowed_to_fabric {
             println!("escrow=already_complete fabric={fab}");
             return Ok(());
         }
+    }
+
+    let candidates = match agent_socket {
+        Some(s) => vec![s],
+        None => discover_active_uxp_agent_sockets(&state_dir),
+    };
+    if candidates.is_empty() {
         return Err(BootError::Command(
             "no active uxp-agent.sock found under /run/user".into(),
         ));
@@ -973,14 +1026,6 @@ fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
 
     let mut last_err = None;
     for sock in candidates {
-        if !force
-            && let Some(ref prev_fab) = existing.escrowed_to_fabric
-            && let Ok((cur_fab, _)) = uxp_boot::secure_boot::query_agent_fabric_identity(&sock)
-            && prev_fab == &cur_fab
-        {
-            println!("escrow=already_complete fabric={cur_fab}");
-            return Ok(());
-        }
         match escrow_hardware_vault_to_uxp_fabric(&state_dir, &sock, now_unix()) {
             Ok(rec) => {
                 println!(
@@ -992,10 +1037,6 @@ fn cmd_escrow_secrets(args: &[String]) -> Result<(), BootError> {
             }
             Err(e) => last_err = Some(e),
         }
-    }
-    if !force && let Some(fab) = existing.escrowed_to_fabric {
-        println!("escrow=already_complete fabric={fab}");
-        return Ok(());
     }
     Err(last_err.unwrap_or_else(|| BootError::Command("UXP vault escrow failed".into())))
 }
