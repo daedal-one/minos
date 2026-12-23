@@ -34,10 +34,11 @@ use crate::intent::{
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{
-    AgentStatusSummary, EnrolInvite, FabricMembership, MirroredFabricProfile, PairingCandidate,
-    PairingStatus, UxpIdentity, active_join_sas, agent_status_via_socket, default_agent_socket,
-    detect_local_user_profile, join_via_agent_socket, mirror_profile_via_socket,
-    pair_peer_via_socket, pairing_status_via_socket, publish_profile_via_socket,
+    AgentStatusSummary, EnrolInvite, FabricMembership, JoinCode, MirroredFabricProfile,
+    PairingCandidate, PairingStatus, UxpIdentity, active_join_code, agent_status_via_socket,
+    default_agent_socket, detect_local_user_profile, join_via_agent_socket,
+    mirror_profile_via_socket, pair_peer_via_socket, pairing_status_via_socket,
+    publish_profile_via_socket, quick_start_cancel_via_socket, quick_start_confirm_via_socket,
     start_pairing_via_socket, stop_pairing_via_socket,
 };
 use crate::voice::{
@@ -198,7 +199,7 @@ pub struct MinosApp {
     uxp_invite: String,
     uxp_status: String,
     uxp_joining: bool,
-    uxp_join_sas: Option<String>,
+    uxp_join_code: Option<JoinCode>,
     uxp_pairing_active: bool,
     uxp_pairing_candidates: Vec<PairingCandidate>,
     uxp_ble_scan_inflight: bool,
@@ -281,6 +282,8 @@ pub enum Message {
     UxpTogglePairingMode,
     UxpPairingUpdated(Result<PairingStatus, String>),
     UxpBleScanFinished,
+    /// The user compared the Bluetooth pairing codes: `true` if they are the same.
+    UxpConfirmJoinCode(bool),
     UxpPollPairing,
     UxpPairCandidate(String),
     UxpToggleManualInvite,
@@ -430,7 +433,7 @@ impl cosmic::Application for MinosApp {
             uxp_invite: String::new(),
             uxp_status,
             uxp_joining: false,
-            uxp_join_sas: None,
+            uxp_join_code: None,
             uxp_pairing_active: false,
             uxp_pairing_candidates: Vec::new(),
             uxp_ble_scan_inflight: false,
@@ -627,7 +630,7 @@ impl cosmic::Application for MinosApp {
             Message::UxpModeSelected(m) => {
                 self.uxp_mode = m;
                 if !self.uxp_joining {
-                    self.uxp_join_sas = None;
+                    self.uxp_join_code = None;
                     self.uxp_status.clear();
                 }
                 if m == UxpSetupMode::Join {
@@ -684,7 +687,7 @@ impl cosmic::Application for MinosApp {
                     .find(|c| c.device_id == device_id)
                     .is_some_and(|c| c.medium == "ble" && c.invite_uri.is_none());
                 self.uxp_joining = true;
-                self.uxp_join_sas = None;
+                self.uxp_join_code = None;
                 if is_ble_quickstart {
                     self.uxp_status =
                         "Connecting via Bluetooth Quick Start — check your other device…".into();
@@ -729,7 +732,7 @@ impl cosmic::Application for MinosApp {
                         if self.uxp_mode == UxpSetupMode::Join {
                             self.uxp_identity = Some(id);
                             self.uxp_joining = true;
-                            self.uxp_join_sas = None;
+                            self.uxp_join_code = None;
                             self.uxp_status = "Connecting to fabric admin…".into();
                             let invite_uri = self.uxp_invite.trim().to_string();
                             return spawn_join_rpc_task(move || {
@@ -751,6 +754,26 @@ impl cosmic::Application for MinosApp {
                     self.uxp_pairing_candidates = status.candidates;
                 }
             }
+            Message::UxpConfirmJoinCode(same) => {
+                let sock = default_agent_socket();
+                let Some(code) = self.uxp_join_code.as_mut() else {
+                    return Task::none();
+                };
+                if !same {
+                    // The join task then finds its session gone and finishes with an error.
+                    quick_start_cancel_via_socket(&sock);
+                    self.uxp_join_code = None;
+                    self.uxp_status = "Stopping: the codes are different…".into();
+                } else {
+                    match quick_start_confirm_via_socket(&sock, &code.sas) {
+                        Ok(()) => {
+                            code.needs_confirmation = false;
+                            self.uxp_status = "Waiting for approval on your other device…".into();
+                        }
+                        Err(e) => self.uxp_status = format!("✗ {e}"),
+                    }
+                }
+            }
             Message::UxpPollPairing => {
                 let sock = default_agent_socket();
                 if self.uxp_pairing_active {
@@ -760,9 +783,13 @@ impl cosmic::Application for MinosApp {
                     }
                 }
                 if self.uxp_joining {
-                    if let Some(sas) = active_join_sas(&sock) {
-                        self.uxp_join_sas = Some(sas);
-                        self.uxp_status = "Waiting for approval on your other device…".into();
+                    if let Some(code) = active_join_code(&sock) {
+                        self.uxp_status = if code.needs_confirmation {
+                            "Compare the codes, then confirm on both devices.".into()
+                        } else {
+                            "Waiting for approval on your other device…".into()
+                        };
+                        self.uxp_join_code = Some(code);
                     }
                 } else if self.uxp_pairing_active && !self.uxp_ble_scan_inflight {
                     let due = self
@@ -780,7 +807,7 @@ impl cosmic::Application for MinosApp {
             }
             Message::UxpJoinFinished(res) => {
                 self.uxp_joining = false;
-                self.uxp_join_sas = None;
+                self.uxp_join_code = None;
                 match res {
                     Ok((peer, peer_id, fabric_id, agent_summary)) => {
                         self.uxp_pairing_active = false;
@@ -874,7 +901,7 @@ impl cosmic::Application for MinosApp {
                     FirstBootStep::AddDevicePair => {
                         self.uxp_mode = UxpSetupMode::Join;
                         self.uxp_pairing_candidates.clear();
-                        self.uxp_join_sas = None;
+                        self.uxp_join_code = None;
                         self.uxp_status = "Opening Pairing Mode…".into();
                         return Task::batch([
                             refresh_firstboot_network_task(false),
@@ -3101,19 +3128,12 @@ impl MinosApp {
             }
         }
 
-        if let Some(sas) = &self.uxp_join_sas {
+        if let Some(code) = &self.uxp_join_code {
             col = col.push(
-                container(
-                    column::with_capacity(2)
-                        .spacing(4)
-                        .push(text::title3(format!("Confirmation code: {sas}")))
-                        .push(text::caption(
-                            "Check that this 6-digit code matches the approval prompt on your other device.",
-                        )),
-                )
-                .padding(12)
-                .width(Length::Fill)
-                .class(theme::Container::Card),
+                container(join_code_view(code))
+                    .padding(12)
+                    .width(Length::Fill)
+                    .class(theme::Container::Card),
             );
         }
 
@@ -3545,12 +3565,8 @@ impl MinosApp {
 
         content = content.push(text::caption(&self.uxp_status));
 
-        if let Some(sas) = &self.uxp_join_sas {
-            content = content
-                .push(text::title3(format!("Confirmation code: {sas}")))
-                .push(text::caption(
-                    "Check that this 6-digit code matches the approval prompt on your other device.",
-                ));
+        if let Some(code) = &self.uxp_join_code {
+            content = content.push(join_code_view(code));
         }
 
         content
@@ -3580,6 +3596,36 @@ fn friendly_medium(medium: &str) -> &'static str {
         "wifi_aware" => "Wi-Fi Aware",
         _ => "Nearby",
     }
+}
+
+/// The confirmation code of a join. After a Bluetooth quick start the user also answers here: a fake
+/// host would "approve" on its own, so approval on the other device proves nothing to this one.
+fn join_code_view(code: &JoinCode) -> Element<'_, Message> {
+    let mut col = column::with_capacity(3)
+        .spacing(8)
+        .push(text::title3(format!("Confirmation code: {}", code.sas)));
+    if code.needs_confirmation {
+        col = col
+            .push(text::caption(
+                "Does your other device show the same code? If not, someone nearby may be interfering.",
+            ))
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .push(
+                        button::suggested("Same code").on_press(Message::UxpConfirmJoinCode(true)),
+                    )
+                    .push(
+                        button::destructive("Different")
+                            .on_press(Message::UxpConfirmJoinCode(false)),
+                    ),
+            );
+    } else {
+        col = col.push(text::caption(
+            "Check that this 6-digit code matches the approval prompt on your other device.",
+        ));
+    }
+    col.into()
 }
 
 fn start_pairing_task(device_name: &str) -> Task<Message> {
