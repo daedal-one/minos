@@ -5,6 +5,8 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   clipd = self.packages.${system}.uxp-clipd;
   sandbox = import ../lib/sandbox.nix;
+  agentSystemUser = "uxp-agent";
+  agentSystemUid = 891;
 
   # Commands a paired device runs after consent (`ipc/exec`) are children of uxp-agent and share its
   # sandbox. They work on the user's files, so $HOME stays writable except for credentials and the
@@ -278,11 +280,50 @@ in
         }
       ];
       programs.fuse.userAllowOther = true;
+
+      users.groups.${agentSystemUser} = {
+        gid = agentSystemUid;
+      };
+      users.users.${agentSystemUser} = {
+        isSystemUser = true;
+        uid = agentSystemUid;
+        group = agentSystemUser;
+        home = "/var/lib/uxp-agent";
+      };
+      minos.keyService.agentUid = lib.mkDefault agentSystemUid;
+
       systemd.tmpfiles.rules = [
         (if cfg.mountOwner == "root"
          then "d ${cfg.mountPoint} 0755 root root -"
          else "d ${cfg.mountPoint} 0755 ${cfg.mountOwner} users -")
+        "d /run/uxp-agent 0711 ${agentSystemUser} ${agentSystemUser} -"
       ];
+
+      systemd.services.minos-agent-state = lib.mkIf config.minos.bareMetal.enable {
+        description = "Prepare the persistent UXP agent state directory";
+        unitConfig = {
+          DefaultDependencies = false;
+          RequiresMountsFor = "/mnt/state";
+        };
+        serviceConfig = sandbox.early // {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ReadWritePaths = "/mnt/state";
+          ExecStart = "${pkgs.coreutils}/bin/install -d -m 0700 /mnt/state/uxp-agent";
+        };
+      };
+      fileSystems = lib.mkIf config.minos.bareMetal.enable {
+        "/var/lib/uxp-agent" = {
+          device = "/mnt/state/uxp-agent";
+          fsType = "none";
+          options = [
+            "bind"
+            "nofail"
+            "x-systemd.before=local-fs.target"
+            "x-systemd.requires=minos-agent-state.service"
+          ];
+        };
+      };
 
       systemd.services.minos-uxp-mountpoint = lib.mkIf (cfg.mountOwner == "root") {
         description = "Assign UXP FUSE mountpoint ownership to primary MinOS homed account";
@@ -379,8 +420,56 @@ in
         };
       };
 
+      # System-isolated UXP fabric node daemon: runs as its own system user (`uxp-agent`, UID 891)
+      # with ProtectHome=yes, delegating cryptographic operations to `uxp-keyd` when enabled so zero
+      # private keys sit in the user's home directory or on disk.
+      systemd.services."uxp-agent@" = lib.mkIf (cfg.fabric.agentPackage != null) {
+        description = "UXP fabric node daemon for user %i";
+        bindsTo = [ "user@%i.service" ];
+        after = [ "user@%i.service" "uxp-pairing-peers.service" ]
+          ++ lib.optional config.minos.keyService.enable "uxp-keyd.service";
+        path = lib.optional config.services.tailscale.enable config.services.tailscale.package;
+        unitConfig.StartLimitIntervalSec = 0;
+        serviceConfig = sandbox.strict // {
+          User = agentSystemUser;
+          Group = agentSystemUser;
+          ExecCondition = "${pkgs.coreutils}/bin/test %i -ge 1000 -a %i -le 60513";
+          PrivateNetwork = false;
+          IPAddressDeny = "";
+          RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
+          RuntimeDirectory = "uxp-agent/%i";
+          RuntimeDirectoryMode = "0711";
+          StateDirectory = [ "uxp-agent" "uxp-agent/%i" ];
+          StateDirectoryMode = "0700";
+          UMask = "0077";
+          ReadWritePaths = lib.optional config.minos.keyService.enable "-/run/uxp-key";
+          MemorySwapMax = 0;
+          LimitCORE = 0;
+          Environment = [
+            "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers"
+          ];
+          ExecStart =
+            "${cfg.fabric.agentPackage}/bin/uxp-agent run"
+            + " --listen 0.0.0.0:${toString cfg.fabric.listenPort}"
+            + " --socket /run/uxp-agent/%i/ctl.sock"
+            + " --target-uid %i"
+            + " --helper-listen /run/uxp-agent/%i/helper.sock"
+            + " --config-dir /var/lib/uxp-agent/%i"
+            + lib.optionalString config.minos.keyService.enable " --keyd-socket /run/uxp-key/key.sock --keyd-uid %i";
+          Restart = "always";
+          RestartSec = 2;
+        };
+      };
+
+      systemd.services."user@" = lib.mkIf (cfg.fabric.agentPackage != null) {
+        overrideStrategy = "asDropin";
+        wants = [ "uxp-agent@%i.service" ];
+      };
+
+      # Zero-key user-session helper: bridges `%t/uxp-agent.sock`, Wayland clipboard, notifications,
+      # link handoff, `~/UXP-Shared`, and sandboxed `ipc/exec` to `uxp-agent@%U.service`.
       systemd.user.services.uxp-agent = lib.mkIf (cfg.fabric.agentPackage != null) {
-        description = "UXP fabric node daemon";
+        description = "UXP user-session helper (zero-key bridge to uxp-agent)";
         wantedBy = [ "default.target" ];
         wants = [ "uxp-agent-bus.service" ];
         after = [ "minos-firstboot-seed-import.service" "uxp-agent-bus.service" ];
@@ -409,9 +498,10 @@ in
           SystemCallFilter = "~@clock @cpu-emulation @module @obsolete @raw-io @reboot @swap";
           SystemCallErrorNumber = "EPERM";
           RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
-          # %t holds its control socket. The mounted directories below $HOME cannot be renamed,
-          # which would otherwise move the protected paths out of the way.
-          ReadWritePaths = [ "%h" "%t" ];
+          # %t holds its control socket; /run/uxp-agent holds the system daemon's ctl/helper sockets.
+          # The mounted directories below $HOME cannot be renamed, which would otherwise move the
+          # protected paths out of the way.
+          ReadWritePaths = [ "%h" "%t" "-/run/uxp-agent" ];
           BindPaths = [
             "%h/.config"
             "%h/.local"
@@ -426,7 +516,7 @@ in
           ];
           # Unsandboxed ("+"): it creates what the sandbox is then built around.
           ExecStartPre = "+${agentProtectPaths}";
-          ExecStart = "${cfg.fabric.agentPackage}/bin/uxp-agent run --listen 0.0.0.0:${toString cfg.fabric.listenPort} --socket %t/uxp-agent.sock";
+          ExecStart = "${cfg.fabric.agentPackage}/bin/uxp-agent session-helper --socket %t/uxp-agent.sock --upstream /run/uxp-agent/%U/ctl.sock --helper-socket /run/uxp-agent/%U/helper.sock";
           Restart = "always";
           RestartSec = 2;
         };

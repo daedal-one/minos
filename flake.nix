@@ -240,7 +240,7 @@
           '';
         in
         {
-          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway;
+          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway uxp-keyd;
           uxp-boot = (mkCrate pkgs "uxp-boot").overrideAttrs (old: {
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.openssl
@@ -284,6 +284,11 @@
           inherit (hvf.minos.craftApps.flakePinnedPackages) pdfcraft vectorcraft photocraft wordcraft;
           minos-launcher = mkCosmicCrate pkgs "minos-launcher";
           cosmic-applet-uxp = mkCosmicCrate pkgs "cosmic-applet-uxp";
+          # Only the screen draws. The rest also runs as root, and needs none of these libraries.
+          uxp-approve = (mkCosmicCrate pkgs "uxp-approve").overrideAttrs (old: {
+            env = { };
+            postFixup = builtins.replaceStrings [ "/bin/uxp-approve\"" ] [ "/bin/uxp-approve-screen\"" ] old.postFixup;
+          });
           desktop-vm = desktop.system.build.vm;
           desktop-hvf-artifacts = pkgs.linkFarm "minos-desktop-hvf-artifacts" [
             {
@@ -472,9 +477,11 @@
         minos-agent-sandbox = import ./nixos/tests/agent-sandbox.nix {
           inherit pkgs self;
         };
-        minos-update-secureboot = import ./nixos/tests/minos-update.nix {
+        approval-screen = import ./nixos/tests/approval-screen {
           inherit pkgs self;
-          secureBoot = true;
+        };
+        key-service = import ./nixos/tests/key-service.nix {
+          inherit pkgs self;
         };
         service-sandbox = import ./nixos/tests/service-sandbox.nix {
           inherit pkgs self;

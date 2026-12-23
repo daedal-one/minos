@@ -23,18 +23,28 @@ pub struct ReleaseStatement {
     pub root_cid: [u8; 32],
     #[serde(with = "hex32_serde")]
     pub uki_hash: [u8; 32],
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::opt_hex32_serde"
+    )]
+    pub rescue_uki_hash: Option<[u8; 32]>,
     pub timestamp: u64,
 }
 
 impl ReleaseStatement {
     /// Canonical domain-separated bytes signed by the offline publisher key.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(RELEASE_DOMAIN.len() + 8 + 32 + 32 + 8);
+        let mut buf = Vec::with_capacity(RELEASE_DOMAIN.len() + 8 + 32 + 32 + 8 + 33);
         buf.extend_from_slice(RELEASE_DOMAIN);
         buf.extend_from_slice(&self.generation.to_be_bytes());
         buf.extend_from_slice(&self.root_cid);
         buf.extend_from_slice(&self.uki_hash);
         buf.extend_from_slice(&self.timestamp.to_be_bytes());
+        if let Some(rescue_hash) = &self.rescue_uki_hash {
+            buf.push(1);
+            buf.extend_from_slice(rescue_hash);
+        }
         buf
     }
 }
@@ -358,6 +368,7 @@ mod tests {
             generation: 42,
             root_cid: test_digest(1),
             uki_hash: test_digest(2),
+            rescue_uki_hash: None,
             timestamp: 1_700_000_042,
         };
         let mut signed = sign_release(stmt, &seed).unwrap();
@@ -391,6 +402,7 @@ mod tests {
                 generation: 42,
                 root_cid: test_digest(42),
                 uki_hash: test_digest(142),
+                rescue_uki_hash: None,
                 timestamp: 1000,
             },
             &seed,
@@ -417,6 +429,7 @@ mod tests {
                 generation: 41,
                 root_cid: test_digest(41),
                 uki_hash: test_digest(141),
+                rescue_uki_hash: None,
                 timestamp: 1002,
             },
             &seed,
@@ -446,6 +459,7 @@ mod tests {
                 generation: 42,
                 root_cid: cid_42,
                 uki_hash: test_digest(142),
+                rescue_uki_hash: None,
                 timestamp: 1000,
             },
             &seed,
@@ -461,6 +475,7 @@ mod tests {
                 generation: 43,
                 root_cid: cid_43,
                 uki_hash: test_digest(143),
+                rescue_uki_hash: None,
                 timestamp: 2000,
             },
             &seed,
@@ -510,6 +525,7 @@ mod tests {
                 generation: 41,
                 root_cid: test_digest(41),
                 uki_hash: test_digest(141),
+                rescue_uki_hash: None,
                 timestamp: 3000,
             },
             &seed,

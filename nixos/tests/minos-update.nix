@@ -4,18 +4,19 @@
 # UEFI, systemd-boot and the published UKIs. The system is the bare-metal profile without the
 # desktop, so it builds and boots in minutes.
 #
-# secureBoot = false: firmware without Secure Boot, so the TPM (swtpm) must be refused and every
-#   boot after the first is unlocked by typing the recovery key on the keyboard.
-# secureBoot = true: firmware in Setup Mode. systemd-boot enrols the machine's own keys, the disk
-#   is sealed to the TPM, and every later boot (updates included) unlocks by itself.
+# The firmware starts in Setup Mode. systemd-boot enrols the machine's own keys, the disk is sealed
+# to the TPM, and every later boot (updates included) unlocks by itself. MinOS needs a TPM 2.0 and
+# Secure Boot, so without them the installer must leave the disk alone and an installed system must
+# stop before unlocking it.
 {
   pkgs,
   self,
-  secureBoot ? false,
   selinux ? "permissive",
 }:
 let
   inherit (pkgs) lib;
+  # Public CI has no UXP source, and tests everything but the key service.
+  withKeyService = builtins.pathExists "${self.inputs.uxp}/uxp-fabric-node/crates/keyd";
   trial = import ./selinux-trial.nix { inherit lib pkgs; mode = selinux; };
   system = pkgs.stdenv.hostPlatform.system;
   uxpBoot = self.packages.${system}.uxp-boot;
@@ -66,6 +67,8 @@ let
         trial.module
         {
           minos.cosmic.enable = false;
+          minos.approvalScreen.enable = withKeyService;
+          minos.keyService.enable = withKeyService;
           minos.craftApps.enable = false;
           minos.agentShell.enable = false;
           minos.appStore.enable = false;
@@ -222,34 +225,14 @@ let
       ];
     }).config.system.build.minosInstall;
 
-  firmware = if secureBoot then pkgs.OVMFFull else pkgs.OVMF;
-in
-pkgs.testers.nixosTest {
-  name = "minos-update" + lib.optionalString secureBoot "-secureboot" + trial.suffix;
-
-  nodes.installer = {
+  firmware = pkgs.OVMFFull;
+  # The default one supports Secure Boot too, and starts in Setup Mode.
+  firmwareWithoutSecureBoot = pkgs.OVMF.override { secureBoot = false; };
+  # Boots whatever is on the disk `installer` wrote; the node's own NixOS config is unused.
+  installed = ovmf: {
     virtualisation = {
       useEFIBoot = true;
-      efi.OVMF = firmware;
-      tpm.enable = true;
-      memorySize = 3072;
-      cores = 4;
-      emptyDiskImages = [ 8192 ];
-    };
-    boot.supportedFilesystems = [
-      "vfat"
-      "xfs"
-      "squashfs"
-    ];
-    boot.kernelModules = [ "dm_crypt" ];
-    environment.systemPackages = [ minosInstall ];
-  };
-
-  # Boots whatever is on the disk `installer` wrote; this node's own NixOS config is unused.
-  nodes.target = {
-    virtualisation = {
-      useEFIBoot = true;
-      efi.OVMF = firmware;
+      efi.OVMF = ovmf;
       directBoot.enable = false;
       useDefaultFilesystems = false;
       mountHostNixStore = false;
@@ -274,13 +257,51 @@ pkgs.testers.nixosTest {
     };
   };
 
+  # A computer that cannot run MinOS.
+  unsupported = virtualisation: {
+    virtualisation = {
+      useEFIBoot = true;
+      emptyDiskImages = [ 64 ];
+    } // virtualisation;
+    environment.systemPackages = [ minosInstall ];
+  };
+in
+pkgs.testers.nixosTest {
+  name = "minos-update" + trial.suffix;
+
+  nodes.installer = {
+    virtualisation = {
+      useEFIBoot = true;
+      efi.OVMF = firmware;
+      tpm.enable = true;
+      memorySize = 3072;
+      cores = 4;
+      emptyDiskImages = [ 8192 ];
+    };
+    boot.supportedFilesystems = [
+      "vfat"
+      "xfs"
+      "squashfs"
+    ];
+    boot.kernelModules = [ "dm_crypt" ];
+    environment.systemPackages = [ minosInstall ];
+  };
+
+  nodes.noTpm = unsupported { efi.OVMF = firmware; };
+  nodes.noSecureBoot = unsupported {
+    efi.OVMF = firmwareWithoutSecureBoot;
+    tpm.enable = true;
+  };
+
+  nodes.insecure = installed firmwareWithoutSecureBoot;
+  nodes.target = installed firmware;
+
   testScript = ''
     import json
     import os
     import re
     import select
 
-    SECURE_BOOT = ${if secureBoot then "True" else "False"}
     STATE = "/var/lib/uxp"
     DEVICE = "/dev/disk/by-partlabel/MINOS-STATE"
     ESP = "/boot/EFI/Linux"
@@ -290,17 +311,9 @@ pkgs.testers.nixosTest {
         return json.loads(target.succeed("cat /mnt/state/cache/uxp/db/watermark.json"))
 
 
-    def unlock():
-        if not SECURE_BOOT:
-            target.wait_for_console_text("Please enter passphrase for disk", timeout=600)
-            target.send_chars(recovery_key + "\n")
-
-
     def boot(generation, first=False):
         # On the first Secure Boot start systemd-boot enrols the keys and resets the machine.
-        target.start(allow_reboot=first and SECURE_BOOT)
-        if not first:
-            unlock()
+        target.start(allow_reboot=first)
         check_booted(generation)
 
 
@@ -317,6 +330,20 @@ pkgs.testers.nixosTest {
     def assert_sandboxes_set_up():
         # A unit whose sandbox cannot be set up, or that was dropped to break an ordering cycle.
         target.fail("journalctl -b | grep -E 'ordering cycle|status=(218/CAPABILITIES|226/NAMESPACE|228/SECCOMP)'")
+
+
+    def device_key():
+        """Logs in to the key service as some user would, and returns the public key it unlocks."""
+        requests = '{"operation":"login","secret":"' + "A" * 43 + '="}\\n{"operation":"status"}\\n'
+        target.wait_for_file("/run/uxp-key/key.sock")
+        out = target.succeed(
+            f"(printf '{requests}'; sleep 5) | setpriv --reuid 1500 --regid 100 --clear-groups "
+            "socat - UNIX-CONNECT:/run/uxp-key/key.sock"
+        ).splitlines()
+        assert json.loads(out[0]) == {"ok": True}, out[0]
+        status = json.loads(out[1])
+        assert status["unlocked"], status
+        return status["device_key"]
 
 
     def pull(repo):
@@ -349,6 +376,15 @@ pkgs.testers.nixosTest {
         target.succeed(f"test -e {ESP}/minos-gen{generation}.efi")
         target.fail(f"ls {ESP}/minos-gen{generation}+*")
 
+
+    with subtest("the installer refuses a computer without a TPM or without Secure Boot"):
+        for machine, reason in [(noTpm, "has no TPM 2.0"), (noSecureBoot, "Secure Boot")]:
+            machine.wait_for_unit("multi-user.target")
+            before = machine.succeed("sha256sum < /dev/vdb")
+            code, out = machine.execute("minos-install --yes --disk /dev/vdb 2>&1")
+            assert code != 0 and "MinOS needs a TPM 2.0 and Secure Boot." in out and reason in out, out
+            assert machine.succeed("sha256sum < /dev/vdb") == before
+            machine.shutdown()
 
     with subtest("minos-install installs generation 1 non-interactively"):
         installer.wait_for_unit("multi-user.target")
@@ -399,17 +435,14 @@ pkgs.testers.nixosTest {
         target.succeed(f"printf %s '{recovery_key}' | cryptsetup open --test-passphrase --key-file=- {DEVICE}")
         target.fail(f"printf %s '{firstboot_key}' | cryptsetup open --test-passphrase --key-file=- {DEVICE}")
 
-    if SECURE_BOOT:
-        with subtest("Secure Boot enforces the machine's keys and the TPM is sealed"):
-            target.succeed("bootctl status 2>/dev/null | grep -q 'Secure Boot: enabled'")
-            target.succeed(f"cryptsetup luksDump {DEVICE} | grep -q systemd-tpm2")
-    else:
-        with subtest("without Secure Boot the TPM is refused"):
-            target.succeed("journalctl -b -u minos-tpm2-firstboot-seal | grep -q 'TPM auto-unlock NOT set up'")
-            target.fail(f"cryptsetup luksDump {DEVICE} | grep -q systemd-tpm2")
-            target.fail("minos-reseal-tpm2 </dev/null")
-            target.fail(f"cryptsetup luksDump {DEVICE} | grep -q systemd-tpm2")
+    with subtest("Secure Boot enforces the machine's keys and the TPM is sealed"):
+        target.succeed("bootctl status 2>/dev/null | grep -q 'Secure Boot: enabled'")
+        target.succeed(f"cryptsetup luksDump {DEVICE} | grep -q systemd-tpm2")
 
+    ${lib.optionalString withKeyService ''
+      with subtest("the key service runs and makes a key"):
+          first_key = device_key()
+    ''}
     with subtest("tampered releases are refused"):
         target.succeed(f"echo from-gen1 > {STATE}/state-file")
         # Ownership and a setgid bit, which checkpoints must carry over.
@@ -426,6 +459,7 @@ pkgs.testers.nixosTest {
         target.shutdown()
         boot(2)
         assert_blessed(2)
+        ${lib.optionalString withKeyService "assert device_key() == first_key, 'the update lost the UXP key'"}
         target.succeed(f"grep -qx from-gen1 {STATE}/state-file")
         target.succeed("journalctl -b -u minos-boot-check | grep -q 'login screen stable'")
         # Counted boot: panics still reboot.
@@ -460,9 +494,7 @@ pkgs.testers.nixosTest {
         target.shutdown()
         target.start(allow_reboot=True)
         for failure in ["boot-complete.target failed", "no verdict", "boot-complete.target failed"]:
-            unlock()
             wait_for_reboot(f"generation 3 failed .{failure}")
-        unlock()
         reconnect()
         check_booted(2)
         assert_blessed(2)
@@ -503,9 +535,7 @@ pkgs.testers.nixosTest {
         target.succeed("minos-updater pull --source /run/repo/g4")
         target.shutdown()
         target.start(allow_reboot=True)
-        unlock()
         wait_for_reboot("generation 4 failed in the initrd")
-        unlock()
         reconnect()
         target.wait_for_unit("multi-user.target")
         target.succeed("grep -qw minos.gen=4 /proc/cmdline")
@@ -520,12 +550,18 @@ pkgs.testers.nixosTest {
         # The user reboots; the third attempt fails unattended and generation 2 returns.
         target.shutdown()
         target.start(allow_reboot=True)
-        unlock()
         wait_for_reboot("generation 4 failed .boot-complete.target failed")
-        unlock()
         reconnect()
         check_booted(2)
         assert_blessed(2)
         assert "a user is logged in" in verdict(4)
+
+    with subtest("with Secure Boot off the installed system stops before unlocking the disk"):
+        target.shutdown()
+        # The same disk in a machine whose firmware has no Secure Boot.
+        insecure.start()
+        insecure.wait_for_console_text("MinOS needs a TPM 2.0 and Secure Boot. Secure Boot is off", timeout=600)
+        insecure.wait_for_console_text("reboot: Restarting system", timeout=300)
+        assert "Please enter passphrase" not in insecure.get_console_log()
   '' + lib.replaceStrings [ "machine." ] [ "target." ] trial.denials;
 }
