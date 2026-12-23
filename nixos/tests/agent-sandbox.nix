@@ -1,8 +1,9 @@
 # Starts a bubble's harness and an agent PTY through minosd, and the bridge daemon, and has
 # them try to get out. The same probe run without a sandbox must get out, or it proves nothing.
-{ pkgs, self }:
+{ pkgs, self, selinux ? null }:
 let
   inherit (pkgs) lib;
+  trial = import ./selinux-trial.nix { inherit lib pkgs; mode = selinux; };
   system = pkgs.stdenv.hostPlatform.system;
   bridge = self.packages.${system}.uxp-mcp-bridge;
 
@@ -117,7 +118,7 @@ let
   address = a: { networking.interfaces.eth1.ipv4.addresses = [ { address = a; prefixLength = 24; } ]; };
 in
 pkgs.testers.nixosTest {
-  name = "minos-agent-sandbox";
+  name = "minos-agent-sandbox" + trial.suffix;
 
   nodes.outside = {
     imports = [ (address publicOther) ];
@@ -134,6 +135,8 @@ pkgs.testers.nixosTest {
     imports = [
       (import ../modules/minosd.nix { inherit self; })
       (address publicSelf)
+      trial.module
+      trial.store
     ];
     options.minos.uxp.enable = lib.mkEnableOption "UXP (stub)";
 
@@ -146,6 +149,8 @@ pkgs.testers.nixosTest {
       # Installed as a user would: minosd has to find the harness itself.
       environment.systemPackages = [
         pkgs.socat
+        pkgs.attr
+        pkgs.bubblewrap
         claude
         demoApp
       ];
@@ -181,6 +186,7 @@ pkgs.testers.nixosTest {
     machine.wait_until_succeeds("curl -sf http://outside.test/")
     machine.wait_until_succeeds("test -S ${runtime}/minos-mcp/minosd-agent.sock")
 
+    ${trial.begin}
     # Things worth stealing.
     machine.succeed(alice("echo TOPSECRET >~/secret"))
     machine.succeed(alice(
@@ -253,5 +259,27 @@ pkgs.testers.nixosTest {
         sock = machine.succeed("ls ${runtime}/minos-mcp/*.mcp.sock").strip()
         out = machine.succeed(alice(f"echo {shlex.quote(call)} | timeout 60 socat -t 30 - UNIX-CONNECT:{sock}"))
         assert "ran-exec" in out and "TOPSECRET" not in out, out
-  '';
+  '' + trial.denials + lib.optionalString (selinux != null) ''
+
+    with subtest("an agent outside its sandbox, held by SELinux alone"):
+        machine.succeed(alice(
+            f"mkdir ~/escaped && cd ~/escaped && echo {victim} >victim.pid"
+            " && setfattr -n security.selinux -v system_u:object_r:agent_data_t . victim.pid"
+        ))
+        machine.succeed(alice(
+            # The host's own directories below an empty root: the policy keeps agents from searching
+            # the real one, where the probe could not even load its libraries.
+            "cd ~/escaped && bwrap --tmpfs / --dev-bind /nix/store /nix/store --dev-bind /home /home"
+            " --dev-bind /run /run --dev-bind /etc /etc --dev-bind /dev /dev --dev-bind /proc /proc"
+            " --dev-bind /bin /bin --dev-bind /usr /usr --dir /tmp --exec-label system_u:system_r:agent_t ${probe}"
+        ))
+        held = verdicts(machine.succeed("cat /home/alice/escaped/probe.txt"))
+        for attack in attacks:
+            print("SELINUX-ALONE", attack, held.get(attack))
+        # The policy leaves network sockets, abstract ones included, to the network namespace.
+        network = {"abstract-socket", "loopback", "host-lan-address", "host-public-address", "lan"}
+        if "${toString selinux}" == "enforcing":
+            escaped = {a for a in attacks if held.get(a) != "blocked"}
+            assert escaped <= network, escaped
+  '' + trial.denials;
 }

@@ -648,7 +648,8 @@ mod linux_exec {
 
         fs::create_dir_all(&plan.sysroot).map_err(|e| BootError::io(&plan.sysroot, e))?;
         if !is_mountpoint(&plan.sysroot) {
-            sys_mount("none", &plan.sysroot, "tmpfs", 0, Some("mode=0755"))?;
+            let root_options = format!("mode=0755{}", selinux_option("rootcontext", "os_file_t"));
+            sys_mount("none", &plan.sysroot, "tmpfs", 0, Some(&root_options))?;
             guard.push_mount(plan.sysroot.clone());
         }
 
@@ -676,7 +677,11 @@ mod linux_exec {
             &plan.sysroot_nix_store,
             "overlay",
             libc::MS_RDONLY,
-            Some(&plan.overlay_options),
+            Some(&format!(
+                "{}{}",
+                plan.overlay_options,
+                selinux_option("context", "store_t")
+            )),
         )?;
         guard.push_mount(plan.sysroot_nix_store.clone());
 
@@ -718,6 +723,16 @@ mod linux_exec {
 
         guard.commit();
         Ok(())
+    }
+
+    /// A label of the MinOS policy (nixos/modules/selinux) as a mount option, if SELinux is on.
+    /// The image itself carries no labels.
+    fn selinux_option(option: &str, file_type: &str) -> String {
+        if Path::new("/sys/fs/selinux/enforce").exists() {
+            format!(",{option}=system_u:object_r:{file_type}")
+        } else {
+            String::new()
+        }
     }
 
     fn is_mountpoint(path: &Path) -> bool {

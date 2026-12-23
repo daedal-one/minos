@@ -12,9 +12,11 @@
   pkgs,
   self,
   secureBoot ? false,
+  selinux ? null,
 }:
 let
   inherit (pkgs) lib;
+  trial = import ./selinux-trial.nix { inherit lib pkgs; mode = selinux; };
   system = pkgs.stdenv.hostPlatform.system;
   uxpBoot = self.packages.${system}.uxp-boot;
 
@@ -61,6 +63,7 @@ let
       modules = [
         (import ../profiles/bare-metal.nix { self = selfStub; })
         (pkgs.path + "/nixos/modules/testing/test-instrumentation.nix")
+        trial.module
         {
           minos.cosmic.enable = false;
           minos.craftApps.enable = false;
@@ -222,7 +225,7 @@ let
   firmware = if secureBoot then pkgs.OVMFFull else pkgs.OVMF;
 in
 pkgs.testers.nixosTest {
-  name = "minos-update" + lib.optionalString secureBoot "-secureboot";
+  name = "minos-update" + lib.optionalString secureBoot "-secureboot" + trial.suffix;
 
   nodes.installer = {
     virtualisation = {
@@ -371,6 +374,8 @@ pkgs.testers.nixosTest {
         target.succeed("grep -q ' /run/uxp/cas fuse' /proc/mounts")
         target.succeed("pgrep -f '^@uxp-casd'")
         assert_blessed(1)
+        ${lib.replaceStrings [ "machine." "\n" ] [ "target." "\n    " ] trial.begin}
+        ${lib.replaceStrings [ "machine." "\n" ] [ "target." "\n    " ] trial.denials}
 
     with subtest("the health check passes on the first-boot GUI"):
         target.succeed("grep -qx 0 /proc/sys/kernel/panic")
@@ -434,7 +439,10 @@ pkgs.testers.nixosTest {
         target.succeed("systemctl restart minos-boot-guard.service")
         target.wait_until_succeeds("journalctl -b | grep -q 'not rebooting: generation 2 is already blessed'")
         assert target.succeed("cat /proc/sys/kernel/random/boot_id") == boot_id
-        target.succeed("rm /run/minos-test-break-greeter && systemctl restart greetd.service")
+        # On a fast machine the greeter has failed often enough by now to hit systemd's start limit.
+        target.succeed(
+            "rm /run/minos-test-break-greeter && systemctl reset-failed greetd.service && systemctl restart greetd.service"
+        )
 
     with subtest("older generations are refused"):
         out = target.succeed("minos-updater pull --source /run/repo/g1")
@@ -468,7 +476,9 @@ pkgs.testers.nixosTest {
         log = verdict(3)
         for attempt in [1, 2, 3]:
             assert f"boot attempt {attempt}:" in log, log
-        assert "did not stay up" in log, log
+        # The reason comes first, whatever else the boot logged.
+        reasons = log.split("-- journal")[0]
+        assert "did not stay up" in reasons, log
 
     with subtest("state written after the rollback survives two reboots"):
         target.succeed(f"echo after-rollback > {STATE}/after-rollback")
@@ -517,5 +527,5 @@ pkgs.testers.nixosTest {
         check_booted(2)
         assert_blessed(2)
         assert "a user is logged in" in verdict(4)
-  '';
+  '' + lib.replaceStrings [ "machine." ] [ "target." ] trial.denials;
 }
