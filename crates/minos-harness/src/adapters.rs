@@ -1,8 +1,10 @@
 //! Multi-harness CLI adapters (`claude-code`, `codex`, `gemini`, `dsh`, `opencode`, `mock`),
 //! real-time JSONL stream parsers, deterministic offline `MockAdapter`, and `HarnessRegistry`.
 
+use crate::credentials;
 use crate::governor::{FocusGovernor, ModelTier};
 use crate::trace::{TraceEventKind, TraceEventPatch, TraceStore, unix_now_ms};
+use minos_sandbox::{Sandbox, SandboxError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +40,12 @@ pub enum HarnessError {
         harness: HarnessKind,
         code: Option<i32>,
         stderr: String,
+    },
+
+    #[error("harness '{harness}' not started: {reason}")]
+    Sandbox {
+        harness: HarnessKind,
+        reason: String,
     },
 }
 
@@ -276,6 +284,12 @@ pub struct HarnessRequest {
     pub binary_override: Option<PathBuf>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
+    /// Private `$HOME` for this bubble's harness. Required: a sandboxed harness has no other.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// Host path of the `minosd` socket that accepts agent tokens only.
+    #[serde(default)]
+    pub agent_socket: Option<PathBuf>,
 }
 
 impl HarnessRequest {
@@ -301,6 +315,8 @@ impl HarnessRequest {
             resume_session_id: None,
             binary_override: None,
             extra_env: BTreeMap::new(),
+            state_dir: None,
+            agent_socket: None,
         }
     }
 
@@ -1306,6 +1322,52 @@ fn extract_directive_from_tool_payload(payload: &Value) -> Option<HarnessUiDirec
     None
 }
 
+/// The harness command inside its sandbox. `cwd` is the only directory of the host it may
+/// write for its work; the MCP servers it starts live in the same sandbox.
+fn confined_command(kind: HarnessKind, req: &HarnessRequest) -> io::Result<Command> {
+    let inner = kind.build_command(req);
+    if minos_sandbox::unsandboxed() {
+        return Ok(inner);
+    }
+    let inner = inner.as_std();
+    let missing = |what: &str| SandboxError::Refused(format!("request has no {what}"));
+    let workspace = req.cwd.clone().ok_or_else(|| missing("workspace"))?;
+    let state = req
+        .state_dir
+        .clone()
+        .ok_or_else(|| missing("state directory"))?;
+    let credentials = credentials::for_harness(kind)?;
+
+    let mut sandbox = Sandbox::new(workspace, state);
+    sandbox.read_only.extend(req.mcp_config_path.clone());
+    sandbox.read_only.extend(
+        req.binary_override
+            .clone()
+            .filter(|p| !p.starts_with("/nix/store")),
+    );
+    sandbox.minosd_socket = req.agent_socket.clone();
+    sandbox.keep_env = inner
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| key.to_os_string())
+        .chain(credentials.iter().map(|(key, _)| key.into()))
+        .collect();
+
+    let mut cmd = Command::from(sandbox.command(inner.get_program(), inner.get_args())?);
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    cmd.envs(credentials)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
 // ============================================================================
 // External CLI Subprocess Adapter
 // ============================================================================
@@ -1345,13 +1407,26 @@ impl HarnessAdapter for ExternalCliAdapter {
             }
 
             let start_ms = unix_now_ms();
-            let mut cmd = self.kind.build_command(req);
-            let mut child = cmd
-                .spawn()
-                .map_err(|source| HarnessError::Io {
+            // Fail closed: any problem here ends the turn, and none may look like a missing
+            // harness, which the registry answers with the mock.
+            let refused = |e: io::Error| {
+                tracing::error!(harness = %self.kind, error = %e, "harness not started");
+                HarnessError::Sandbox {
                     harness: self.kind,
-                    source,
-                })?;
+                    reason: e.to_string(),
+                }
+            };
+            let mut cmd = confined_command(self.kind, req).map_err(refused)?;
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(source) if minos_sandbox::unsandboxed() => {
+                    return Err(HarnessError::Io {
+                        harness: self.kind,
+                        source,
+                    });
+                }
+                Err(e) => return Err(refused(e)),
+            };
 
             let stdout = child.stdout.take().ok_or_else(|| HarnessError::Io {
                 harness: self.kind,
@@ -2702,9 +2777,25 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    /// Linux never runs a harness unboxed: what cannot be boxed is refused, and no mock answers
+    /// in its place. The boxed run itself is `nixos/tests/agent-sandbox.nix`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn harness_that_cannot_be_sandboxed_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trace = TraceStore::open("b-live", tmp.path().join("b-live")).unwrap();
+        let req = HarnessRequest::new("b-live", "s-live", HarnessKind::ClaudeCode, "Show chart")
+            .with_binary_override("/bin/sh");
+        assert!(matches!(
+            HarnessRegistry::new(true).execute_turn(&req, &trace).await,
+            Err(HarnessError::Sandbox { .. })
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[tokio::test]
     async fn external_cli_adapter_streams_real_subprocess_jsonl_into_trace_store() {
+        minos_sandbox::allow_unsandboxed_for_dev();
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();

@@ -5,6 +5,9 @@
 source "$1"
 shift
 
+# An agent's sandbox (crates/minos-sandbox) is stricter than this one and allows none inside it.
+if [[ $mode == cli && -d /run/minos-sandbox ]]; then exec "$exe" "$@"; fi
+
 : "${XDG_RUNTIME_DIR:?no user session}"
 home=$HOME
 instance=minos-$$
