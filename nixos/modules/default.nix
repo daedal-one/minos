@@ -11,5 +11,6 @@
     (import ./bare-metal.nix { inherit self; })
     ./app-store.nix
     ./browser.nix
+    ./selinux
   ];
 }

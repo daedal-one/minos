@@ -1,8 +1,9 @@
 # The app sandbox with the real wrapper, portals and cosmic-comp. Every isolation check is run a
 # second time without the sandbox, where it has to come out the other way.
-{ pkgs, self }:
+{ pkgs, self, selinux ? "permissive" }:
 let
   inherit (pkgs) lib;
+  trial = import ../selinux-trial.nix { inherit lib pkgs; mode = selinux; };
   sandbox = import ../../lib/sandbox-app { inherit pkgs; };
 
   # `probe COMMAND...` runs a command inside a sandbox.
@@ -76,12 +77,16 @@ let
   '';
 in
 pkgs.testers.nixosTest {
-  name = "app-sandbox";
+  name = "app-sandbox" + trial.suffix;
 
   nodes.machine =
     { config, pkgs, ... }:
     {
-      imports = [ self.nixosModules.default ];
+      imports = [
+        self.nixosModules.default
+        trial.module
+        trial.store
+      ];
 
       minos.browser.enable = true;
       programs.firefox.autoConfig = firefoxReport;
@@ -213,6 +218,7 @@ pkgs.testers.nixosTest {
 
       machine.wait_for_unit("multi-user.target")
       machine.wait_for_file("/tmp/wayland-display", timeout=120)
+      ${trial.begin}
       machine.succeed(user(
           "mkdir -p .ssh Documents Downloads && echo KEY > .ssh/id_ed25519 && echo DOC > Documents/note.txt "
           "&& echo OTHER > Documents/other.txt && echo DOWN > Downloads/d.txt"
@@ -411,5 +417,6 @@ pkgs.testers.nixosTest {
           print(machine.succeed(user("flatpak info --show-permissions eu.minos.FlatpakProbe")))
           machine.succeed(user("flatpak override --user --reset eu.minos.FlatpakProbe"))
           machine.fail(app(f"read -r k < {HOME}/Documents/note.txt"))
-    '';
+    ''
+    + trial.denials;
 }

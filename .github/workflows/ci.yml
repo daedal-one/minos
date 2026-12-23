@@ -39,16 +39,17 @@ jobs:
           persist-credentials: false
       - run: for f in scripts/*.sh; do bash -n "$f" || exit 1; done
 
-  # VM tests: install, signed update and fallback, and the service and app sandboxes. minos-boot is left
-  # out: it needs the private UXP source, while these build nothing from it, so an empty directory
-  # stands in for the flake input.
+  # VM tests: install, signed update and fallback, the service, app and agent sandboxes, a COSMIC
+  # login, and SELinux: log-only as shipped, enforcing where it has to hold agents. minos-boot is
+  # left out: it needs the private UXP source, while these build nothing from it, so an empty
+  # directory stands in for the flake input.
   update-vm:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        check: [minos-update, minos-update-secureboot, service-sandbox, app-sandbox, minos-agent-sandbox]
+        check: [minos-update, minos-update-secureboot, service-sandbox, app-sandbox, minos-agent-sandbox, cosmic-session, minos-agent-sandbox-selinux-enforcing]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
