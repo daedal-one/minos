@@ -399,3 +399,37 @@ This limits damage; it does not confine a hostile agent or command. It can still
 own keys and the rest of `$HOME`, drive the desktop over Wayland, use the other sockets in
 `$XDG_RUNTIME_DIR` (PipeWire, `minosd`, `uxp-mcp-bridge`), and replace a startup file that did not
 exist, or was saved again, since the agent started.
+
+## 10. SELinux (log-only)
+
+`minos.selinux.enable` adds a second barrier around what bubblewrap already confines, for the day a
+sandbox has a hole. The bare-metal image turns it on. It only logs what it would refuse
+(`journalctl -b -g 'avc: +denied'`) until `minos.selinux.enforcing` is set as well; that waits for real
+hardware, real agent sessions and labels inside `systemd-homed` volumes. The policy is our
+own and small (`nixos/modules/selinux/policy.py`); no distribution policy is used.
+
+| Domain | Who | May |
+|---|---|---|
+| `os_t` | everything else, COSMIC and the user's own programs included | do anything |
+| `agent_t` | whatever runs inside an agent sandbox | use its workspace and private home, `/nix/store`, `/etc`, and `minosd-agent.sock` |
+| `app_t` | Firefox and the ArtCraft apps | use files in the home directory that its sandbox shows it, but not `~/.ssh`, `~/.gnupg`, MinOS's own directories or agents' workspaces |
+
+Neither confined domain may trace or signal programs outside it, control services, or hold
+capabilities outside a user namespace of its own. bubblewrap
+enters the domain (`--exec-label`). The store has one label, given as a mount option by the initrd, so
+the EROFS image holds none; `minos-sandbox` labels an agent's directories when it first starts there.
+
+The stock kernel already has SELinux. systemd is nixpkgs' variant built with it, from the binary
+cache. Startup of a COSMIC VM took 23.2 s without and 23.6 to 25.4 s with it (three runs each).
+
+Limits:
+
+- Network sockets, abstract Unix sockets included, are not covered: an agent outside its network
+  namespace reaches the loopback and the LAN.
+- `os_t` is not confined, so this protects nothing from an ordinary program of the user.
+- Flatpak apps run in `os_t`.
+- User accounts live in `systemd-homed` volumes. Labels inside them are untested.
+
+The VM tests run with it in log-only mode, and as `*-selinux-enforcing` flake checks enforcing. They
+fail if anything in `os_t` is refused, or if a program asks for a class the policy does not declare. The enforcing agent test also runs the break-out attempts
+without the sandbox: SELinux alone stops all but the five that use the network.
