@@ -170,13 +170,17 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
     let erofs_rel = format!("images/{root_cid_hex}.erofs");
     atomic_write_bytes(&opts.repo_dir.join(&erofs_rel), &built.erofs_bytes)?;
 
-    // 2. Write UKI (and optional rescue UKI)
+    // 2. Write UKI (and optional rescue UKI, pinning its BLAKE3 digest in ReleaseStatement)
     let uki_rel = format!("ukis/minos-gen{}.efi", opts.generation);
     atomic_write_bytes(&opts.repo_dir.join(&uki_rel), &uki_bytes)?;
-    if let Some(rescue_path) = &opts.rescue_uki_path {
+    let rescue_uki_hash = if let Some(rescue_path) = &opts.rescue_uki_path {
         let rescue_bytes = fs::read(rescue_path).map_err(|e| BootError::io(rescue_path, e))?;
+        let digest = *blake3::hash(&rescue_bytes).as_bytes();
         atomic_write_bytes(&opts.repo_dir.join("ukis/minos-rescue.efi"), &rescue_bytes)?;
-    }
+        Some(digest)
+    } else {
+        None
+    };
 
     // 3. Write GenerationManifest
     let manifest = GenerationManifest {
@@ -201,6 +205,7 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
             generation: opts.generation,
             root_cid: built.root_cid,
             uki_hash,
+            rescue_uki_hash,
             timestamp: opts.timestamp,
         },
         &opts.publisher_seed,
@@ -620,6 +625,17 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
     let uki_rel = format!("ukis/minos-gen{target_gen}.efi");
     let uki_bytes = fetch_from_any_verified(&all_sources, &uki_rel, &release.statement.uki_hash)?;
 
+    // 3b. If the signed statement pins a rescue UKI digest, verify `ukis/minos-rescue.efi` before
+    //     accepting or PE-signing it onto the ESP.
+    let verified_rescue_bytes = match release.statement.rescue_uki_hash {
+        Some(ref expected_rescue_hash) => Some(fetch_from_any_verified(
+            &all_sources,
+            "ukis/minos-rescue.efi",
+            expected_rescue_hash,
+        )?),
+        None => None,
+    };
+
     // 4. Persist verified EROFS, manifest, and release statement locally before staging UKI on ESP
     atomic_write_bytes(
         &opts
@@ -650,6 +666,17 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
         current_generation: opts.current_generation.or(discovered.blessed_generation),
         now: opts.now,
     })?;
+
+    if let Some(rescue_bytes) = verified_rescue_bytes {
+        let signed_rescue = crate::secure_boot::sign_efi_with_device_key_if_available(
+            &opts.state_dir,
+            &rescue_bytes,
+        )?;
+        atomic_write_bytes(
+            &opts.esp_dir.join("EFI/Linux/minos-rescue.efi"),
+            &signed_rescue,
+        )?;
+    }
 
     let status = UpdateStatusSnapshot {
         current_generation: opts.current_generation.or(discovered.blessed_generation),
@@ -1441,5 +1468,86 @@ mod tests {
         assert!(gc_unpinned_store_objects(&state_dir).is_err());
         assert!(cas.blob_path(&orphan2_cid).exists());
         assert!(cas.blob_path(&active_cid).exists());
+    }
+
+    #[test]
+    fn pull_and_stage_update_verifies_signed_rescue_uki_and_rejects_tampering() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("mnt/state");
+        let esp_dir = tmp.path().join("boot");
+
+        let seed = [0x63; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        let pkg = store_root.join("ccc-app-1.0");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("hello.txt"), b"rescue-update-test").unwrap();
+
+        let uki = tmp.path().join("uki1.efi");
+        let rescue_uki = tmp.path().join("rescue.efi");
+        fs::write(&uki, b"signed-uki-gen1").unwrap();
+        fs::write(&rescue_uki, b"authentic-rescue-uki").unwrap();
+
+        publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root,
+            store_paths: vec![pkg],
+            uki_path: uki,
+            rescue_uki_path: Some(rescue_uki),
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 2000,
+        })
+        .unwrap();
+
+        // Tamper with `ukis/minos-rescue.efi` in the published repo -> update MUST be refused
+        // before anything is staged onto the ESP.
+        let repo_rescue_path = repo_dir.join("ukis/minos-rescue.efi");
+        fs::write(&repo_rescue_path, b"evil-tampered-rescue-uki").unwrap();
+
+        let err = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            now: 2001,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, BootError::IntegrityMismatch { .. }),
+            "expected IntegrityMismatch on tampered rescue UKI, got {err:?}"
+        );
+        assert!(!esp_dir.join("EFI/Linux/minos-rescue.efi").exists());
+        assert!(!esp_dir.join("EFI/Linux/minos-gen1.efi").exists());
+
+        // Restore authentic rescue UKI -> update succeeds and installs verified rescue UKI.
+        fs::write(&repo_rescue_path, b"authentic-rescue-uki").unwrap();
+        let res = pull_and_stage_update(&PullUpdateOptions {
+            state_dir,
+            esp_dir: esp_dir.clone(),
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            now: 2002,
+        })
+        .unwrap();
+        assert!(res.staged.is_some());
+        assert_eq!(
+            fs::read(esp_dir.join("EFI/Linux/minos-rescue.efi")).unwrap(),
+            b"authentic-rescue-uki"
+        );
     }
 }

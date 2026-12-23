@@ -139,6 +139,36 @@ pub mod hex32_serde {
     }
 }
 
+/// Serde adapter for optional 32-byte digests.
+pub mod opt_hex32_serde {
+    use super::{decode_hex_32, encode_hex};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(val: &Option<[u8; 32]>, ser: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(d) => ser.serialize_some(&encode_hex(d)),
+            None => ser.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<[u8; 32]>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum HexOrBytes {
+            Str(String),
+            Bytes(Vec<u8>),
+        }
+        match Option::<HexOrBytes>::deserialize(de)? {
+            None => Ok(None),
+            Some(HexOrBytes::Str(s)) => decode_hex_32(&s).map(Some).map_err(de::Error::custom),
+            Some(HexOrBytes::Bytes(b)) => b
+                .try_into()
+                .map(Some)
+                .map_err(|_| de::Error::custom("expected 32-byte digest")),
+        }
+    }
+}
+
 /// Fsync a directory entry table to ensure renames/unlinks are durable.
 pub fn sync_dir(dir: &Path) -> Result<(), BootError> {
     let f = File::open(dir).map_err(|e| BootError::io(dir, e))?;

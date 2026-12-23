@@ -59,15 +59,27 @@ impl Broker {
     /// Only if there is none yet. COSMIC does not say when it is locked, so whoever finds the
     /// device could otherwise replace it. `uxp-approve forget-phrase` makes room for a new one.
     fn set_phrase(&self, uid: u32, phrase: &str) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
         let Some(phrase) = clean_phrase(phrase) else {
             return Ok(());
         };
         if self.phrase(uid).is_some() {
             return Ok(());
         }
-        let new = self.state.join("new-phrase");
-        std::fs::write(&new, phrase)?;
-        std::fs::File::open(&new)?.sync_all()?;
+        let new = self.state.join(format!("new-phrase-{uid}"));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&new)?;
+            f.write_all(phrase.as_bytes())?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.sync_all()?;
+        }
         std::fs::rename(new, self.phrase_path(uid))
     }
 
@@ -96,6 +108,14 @@ impl Broker {
     }
 
     async fn caller(self: Arc<Self>, stream: UnixStream) -> io::Result<()> {
+        let my_uid = unsafe { libc::geteuid() };
+        let caller_uid = stream.peer_cred()?.uid();
+        if my_uid < FIRST_UID && caller_uid >= FIRST_UID {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "only system services may open requests on the approval screen",
+            ));
+        }
         let (input, mut out) = stream.into_split();
         let mut lines = Lines::new(BufReader::new(input));
         let request = match lines.next().await {

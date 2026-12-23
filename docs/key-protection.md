@@ -73,9 +73,11 @@ the flake check `key-service`:
 `minos-update` checks with Secure Boot really on that the service runs on an installed system, and
 that its keys survive an update.
 
-**Not done yet:** the agent keeps its own key file and does not use the service. The membership log
-does not know a separate admin key either, so other devices would not accept its signatures. This
-is why `minos.keyService.enable` is off by default.
+**Status (2026-12-23):** `uxp-agent` now runs as its own system user (`uxp-agent`, `uxp-agent@<uid>.service`)
+paired with a zero-key `session-helper` in the user's session, delegates signing to `uxp-keyd`
+with zero private keys in `agent-state.json`, `MembershipLog` verifies and gossips separate
+`AdminSet.admin_pubkey` keys across peers, and `minos.keyService.enable` is on by default on
+bare-metal MinOS.
 
 ## 3. Storing the keys
 
@@ -320,7 +322,7 @@ add their own key store and approver later.
 | Stop writing `home/.vault`; exclusion list | – | a new pairing leaves no plaintext key in `home/` |
 | Approval screen with its two protections; built, and passes in a VM | – | the tests of section 4 also pass on the tablet |
 | Key service core with TPM storage and PIN; built, off by default, tested in a VM | – | a user program cannot read the key or get a signature |
-| The agent as its own user, using the key service instead of its own key file; separate admin key in the membership log | the above | no readable key in the user's home, and the key service is on by default |
+| The agent as its own user, using the key service instead of its own key file; separate admin key in the membership log; built, on by default on bare-metal MinOS | the above | no readable key in the user's home, and the key service is on by default |
 | Unlock code, then security key, then fingerprint | the key service | each works alone; removing one keeps the others |
 | Vault and recovery key replacement | key service on two devices | a locked tablet is opened with a key from another device |
 | Publisher-approved sealing | offline publisher key | an image re-signed with `db.key` unlocks neither the disk nor the keys |

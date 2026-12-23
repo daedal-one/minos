@@ -13,8 +13,11 @@ in
   options.minos.keyService = {
     enable = lib.mkOption {
       type = lib.types.bool;
-      # Off until the UXP agent uses it: until then its keys would be there for nothing.
-      default = false;
+      default =
+        config.minos.bareMetal.enable
+        && config.minos.approvalScreen.enable
+        && (self.packages.${system} ? uxp-keyd);
+      defaultText = lib.literalExpression "config.minos.bareMetal.enable && config.minos.approvalScreen.enable && (self.packages.<system> ? uxp-keyd)";
       description = "Whether to run the UXP key service. It needs a TPM 2.0 and Secure Boot.";
     };
 
@@ -53,6 +56,9 @@ in
       group = "uxp-key";
       home = stateDir;
     };
+    systemd.tmpfiles.rules = [
+      "d /run/uxp-key 0755 uxp-key uxp-key -"
+    ];
     services.udev.packages = [
       (pkgs.writeTextDir "lib/udev/rules.d/72-minos-tpm.rules" ''
         SUBSYSTEM=="tpmrm", KERNEL=="tpmrm0", GROUP="uxp-key", MODE="0660"
