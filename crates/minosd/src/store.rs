@@ -4012,6 +4012,32 @@ fn seed_default_state(data_dir: &Path) -> PersistedState {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn native_apps_get_only_web_addresses_or_workspace_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(tmp.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("secret"), workspace.join("link")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("absent"), workspace.join("dangling")).unwrap();
+
+        assert!(native_app_argument("pdfcraft", "new.pdf", &workspace).is_ok());
+        assert!(native_app_argument("chromium", "https://example.org", &workspace).is_ok());
+        for (app, target) in [
+            ("chromium", "file:///etc/passwd"),
+            ("chromium", "--no-sandbox"),
+            ("cosmic-edit", "--help"),
+            ("cosmic-edit", "../secret"),
+            ("cosmic-edit", "link"),
+            ("cosmic-edit", "dangling"),
+            ("cosmic-edit", "/etc/passwd"),
+            ("cosmic-term", "new.sh"),
+        ] {
+            assert!(native_app_argument(app, target, &workspace).is_err(), "{app} {target}");
+        }
+    }
+
     #[tokio::test]
     async fn seeds_organic_focus_rooms_and_handles_sediment_overflow_pop_and_undo() {
         let tmp = tempfile::tempdir().unwrap();
