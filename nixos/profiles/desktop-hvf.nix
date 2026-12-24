@@ -45,6 +45,7 @@ in
   };
 
   # Full COSMIC desktop + MinOS UXP + binaries
+  minos.bootSplash.enable = lib.mkDefault true;
   minos.cosmic.enable = true;
   # No Qt/GTK/Python anywhere in the image (see the option for what that turns off).
   minos.cosmic.pureRust = true;

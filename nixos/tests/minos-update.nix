@@ -78,6 +78,7 @@ let
           minos.uxp.voice.enable = false;
           hardware.enableRedistributableFirmware = false;
           hardware.graphics.enable = false;
+          minos.bootSplash.enable = false;
           hardware.bluetooth.enable = false;
           services.pipewire.enable = false;
           services.upower.enable = false;

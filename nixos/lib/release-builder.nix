@@ -57,6 +57,17 @@ let
     ) bareMetalConfig.boot.kernelParams)
   );
 
+  rescueBaseKernelParams = lib.concatStringsSep " " (
+    [ "init=${toplevel}/init" ]
+    ++ (lib.filter (
+      p:
+      !(lib.hasPrefix "minos.gen=" p)
+      && !(lib.hasPrefix "minos.cid=" p)
+      && p != "quiet"
+      && p != "splash"
+    ) bareMetalConfig.boot.kernelParams)
+  );
+
   # 2. Assemble Unified Kernel Image (`minos-gen<N>.efi`) pinning exact `minos.gen` & `minos.cid`
   uki =
     pkgs.runCommand "minos-uki-gen${toString generation}.efi"
@@ -91,7 +102,7 @@ EOF
       }
       ''
         ROOT_CID="$(cat ${erofsBundle}/root-cid)"
-        CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.rescue=1 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none"
+        CMDLINE="${rescueBaseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.rescue=1 plymouth.enable=0 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none"
         cat > "$TMPDIR/os-release-rescue" <<'EOF'
 ID=minos-rescue
 NAME="MinOS Rescue"
