@@ -1,8 +1,9 @@
 //! Native `libcosmic` panel applet for `cosmic-applet-uxp`.
 
 use crate::model::{
-    AppletModel, GuestShareKind, PendingConsent, REQUESTABLE, RefreshSnapshot, default_agent_sock,
-    device_label, request_consent,
+    AppletModel, GuestShareKind, PendingConsent, REQUESTABLE, RefreshSnapshot,
+    decide_consent_blocking, decide_enrol_blocking, default_agent_sock, device_label,
+    request_consent,
 };
 use crate::ui::render_sections;
 use cosmic::Element;
@@ -14,8 +15,18 @@ use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{
     button, column, container, flex_row, list_column, row, settings, text, toggler,
 };
+use minos_launcher::ble_quickstart::{
+    execute_ble_quickstart_join, execute_ble_quickstart_pair,
+    read_active_wifi_credentials_for_quickstart, scan_ble_quickstart_candidates,
+    stop_ble_quickstart_scan,
+};
+use minos_launcher::uxp_identity::{
+    PairingCandidate, clear_ble_nudge_via_socket, detect_local_user_profile, pair_peer_via_socket,
+    quick_start_cancel_via_socket, quick_start_confirm_via_socket,
+    quick_start_host_decide_via_socket, start_pairing_via_socket, stop_pairing_via_socket,
+};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uxp_mcp_bridge::consent::{display_text, service_label};
 use uxp_mcp_bridge::control::{ControlClient, default_control_socket_path};
 use uxp_mcp_bridge::policy::unix_now;
@@ -37,6 +48,10 @@ pub struct UxpApplet {
     grants_open: Option<String>,
     request_open: Option<String>,
     requesting: bool,
+    pairing_joining: bool,
+    ble_scan_inflight: bool,
+    last_ble_scan: Option<Instant>,
+    ble_owned_by_applet: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +64,13 @@ pub enum Message {
     PanicRevokeAll,
     RevokeLease(String),
     DecideEnrol { id: String, approve: bool },
+    DecideQuickStart { session_id: String, approve: bool },
+    ConfirmJoinCode { sas: String, same: bool },
+    TogglePairingMode,
+    PairCandidate(PairingCandidate),
+    PairFinished(Result<String, String>),
+    BleScanFinished,
+    DecisionDone(Option<String>),
     ShareOnPairing { id: String, service: String, share: bool },
     DecideConsent { shown: PendingConsent, approve: bool },
     RevokeConsent(String),
@@ -239,6 +261,10 @@ impl cosmic::Application for UxpApplet {
             grants_open: None,
             request_open: None,
             requesting: false,
+            pairing_joining: false,
+            ble_scan_inflight: false,
+            last_ble_scan: None,
+            ble_owned_by_applet: false,
         };
         let init_refresh = app.spawn_refresh_task();
         (app, init_refresh)
@@ -249,7 +275,17 @@ impl cosmic::Application for UxpApplet {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        cosmic::iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick)
+        let fast = self.model.pairing_active
+            || self.pairing_joining
+            || !self.model.pending_enrols.is_empty()
+            || !self.model.pending_quick_starts.is_empty()
+            || self.model.active_join.is_some();
+        let period = if fast {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_secs(3)
+        };
+        cosmic::iced::time::every(period).map(|_| Message::Tick)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -260,12 +296,238 @@ impl cosmic::Application for UxpApplet {
             }
             Message::RefreshDone(snapshot) => {
                 self.refreshing = false;
+                let was_pairing = self.model.pairing_active;
                 if let Some(snap) = snapshot {
                     self.model.apply_refresh_snapshot(snap);
                 }
                 for request in self.model.take_unannounced() {
                     notify_request(&request);
                 }
+                if was_pairing && !self.model.pairing_active && self.ble_owned_by_applet {
+                    self.ble_owned_by_applet = false;
+                    return cosmic::task::future(async move {
+                        stop_ble_quickstart_scan().await;
+                        cosmic::Action::App(Message::BleScanFinished)
+                    });
+                }
+                if self.model.pairing_active
+                    && !self.pairing_joining
+                    && let Some(nudge) = self.model.ble_nudge.take()
+                {
+                    let sock = default_agent_sock();
+                    let host_id = nudge.host_device_id;
+                    let host_name = if nudge.host_device_name.is_empty() {
+                        "your other device".to_string()
+                    } else {
+                        display_text(&nudge.host_device_name, 40)
+                    };
+                    clear_ble_nudge_via_socket(&sock, &host_id);
+                    self.pairing_joining = true;
+                    self.consent_note = Some(format!(
+                        "Connecting to {host_name} via Bluetooth — compare the 6-digit code…"
+                    ));
+                    return cosmic::task::future(async move {
+                        let res = execute_ble_quickstart_join(&host_id, None, &sock)
+                            .await
+                            .map(|v| {
+                                let peer = v
+                                    .get("joined_peer")
+                                    .and_then(|p| p.as_str())
+                                    .unwrap_or("device");
+                                format!("Paired with {}", display_text(peer, 40))
+                            })
+                            .map_err(|e| display_text(&e.to_string(), 160));
+                        cosmic::Action::App(Message::PairFinished(res))
+                    });
+                }
+                if self.model.pairing_active && !self.pairing_joining && !self.ble_scan_inflight {
+                    let due = self
+                        .last_ble_scan
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(3500));
+                    if due {
+                        self.ble_scan_inflight = true;
+                        self.last_ble_scan = Some(Instant::now());
+                        self.ble_owned_by_applet = true;
+                        let sock = default_agent_sock();
+                        return cosmic::task::future(async move {
+                            let _ = scan_ble_quickstart_candidates(&sock).await;
+                            cosmic::Action::App(Message::BleScanFinished)
+                        });
+                    }
+                }
+            }
+            Message::BleScanFinished => {
+                self.ble_scan_inflight = false;
+            }
+            Message::TogglePairingMode => {
+                let sock = default_agent_sock();
+                if self.model.pairing_active {
+                    self.model.pairing_active = false;
+                    self.model.pairing_candidates.clear();
+                    self.ble_owned_by_applet = false;
+                    self.consent_note = Some("Pairing Mode closed.".into());
+                    return cosmic::task::future(async move {
+                        stop_ble_quickstart_scan().await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = stop_pairing_via_socket(&sock);
+                        })
+                        .await;
+                        cosmic::Action::App(Message::DecisionDone(None))
+                    });
+                } else {
+                    self.ble_owned_by_applet = true;
+                    self.consent_note = Some(
+                        "Pairing Mode open (Wi-Fi & Bluetooth) — select a device on either screen."
+                            .into(),
+                    );
+                    return cosmic::task::future(async move {
+                        let sock_start = sock.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            start_pairing_via_socket(&sock_start, "invite", 120, None)
+                                .map_err(|e| display_text(&e.to_string(), 160))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        if res.is_ok() {
+                            let _ = scan_ble_quickstart_candidates(&sock).await;
+                        }
+                        cosmic::Action::App(Message::DecisionDone(res.err()))
+                    });
+                }
+            }
+            Message::PairCandidate(cand) => {
+                if self.pairing_joining {
+                    return Task::none();
+                }
+                self.pairing_joining = true;
+                let dev_name = display_text(&cand.device_name, 40);
+                self.consent_note = Some(format!(
+                    "Connecting to {dev_name} — compare the 6-digit code on both screens…"
+                ));
+                let sock = default_agent_sock();
+                let is_ble = cand.medium == "ble" && cand.invite_uri.is_none();
+                return cosmic::task::future(async move {
+                    let res = if is_ble {
+                        execute_ble_quickstart_pair(cand, None, &sock).await
+                    } else {
+                        let target_id = cand.device_id;
+                        tokio::task::spawn_blocking(move || {
+                            pair_peer_via_socket(&sock, &target_id)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(minos_launcher::uxp_identity::IdentityError::Invite(
+                                e.to_string(),
+                            ))
+                        })
+                    };
+                    let mapped = res
+                        .map(|v| {
+                            let peer = v
+                                .get("joined_peer")
+                                .and_then(|p| p.as_str())
+                                .unwrap_or("device");
+                            format!("Paired with {}", display_text(peer, 40))
+                        })
+                        .map_err(|e| display_text(&e.to_string(), 160));
+                    cosmic::Action::App(Message::PairFinished(mapped))
+                });
+            }
+            Message::PairFinished(res) => {
+                self.pairing_joining = false;
+                self.ble_owned_by_applet = false;
+                match res {
+                    Ok(msg) => {
+                        self.consent_note = Some(msg);
+                        std::thread::spawn(|| {
+                            let _ = std::process::Command::new("systemctl")
+                                .args(["start", "minos-vault-escrow.service"])
+                                .status();
+                        });
+                    }
+                    Err(err) => {
+                        self.consent_note = Some(format!("Pairing failed: {err}"));
+                    }
+                }
+                return self.spawn_refresh_task();
+            }
+            Message::ConfirmJoinCode { sas, same } => {
+                let sock = default_agent_sock();
+                if same {
+                    if let Some(ref mut j) = self.model.active_join {
+                        j.needs_confirmation = false;
+                    }
+                    self.consent_note =
+                        Some("Code confirmed — waiting for approval on your other device…".into());
+                } else {
+                    self.model.active_join = None;
+                    self.consent_note = Some("Cancelled pairing because codes differed.".into());
+                }
+                return cosmic::task::future(async move {
+                    let err = tokio::task::spawn_blocking(move || {
+                        if same {
+                            quick_start_confirm_via_socket(&sock, &sas)
+                                .err()
+                                .map(|e| display_text(&e.to_string(), 160))
+                        } else {
+                            quick_start_cancel_via_socket(&sock);
+                            None
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    cosmic::Action::App(Message::DecisionDone(err))
+                });
+            }
+            Message::DecideQuickStart {
+                session_id,
+                approve,
+            } => {
+                self.model
+                    .pending_quick_starts
+                    .retain(|q| q.session_id != session_id);
+                self.consent_note = Some(if approve {
+                    "Approved Bluetooth code — sharing invite…".into()
+                } else {
+                    "Declined Bluetooth pairing.".into()
+                });
+                let sock = default_agent_sock();
+                return cosmic::task::future(async move {
+                    let err = tokio::task::spawn_blocking(move || {
+                        let (ssid, psk) = if approve {
+                            read_active_wifi_credentials_for_quickstart()
+                        } else {
+                            (None, None)
+                        };
+                        let (user, full) = if approve {
+                            detect_local_user_profile()
+                        } else {
+                            (None, None)
+                        };
+                        quick_start_host_decide_via_socket(
+                            &sock,
+                            &session_id,
+                            approve,
+                            ssid,
+                            psk,
+                            user,
+                            full,
+                        )
+                        .err()
+                        .map(|e| display_text(&e.to_string(), 160))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    cosmic::Action::App(Message::DecisionDone(err))
+                });
+            }
+            Message::DecisionDone(err_opt) => {
+                if let Some(err) = err_opt {
+                    self.consent_note = Some(err);
+                }
+                return self.spawn_refresh_task();
             }
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
@@ -288,8 +550,24 @@ impl cosmic::Application for UxpApplet {
                 let _ = self.model.revoke_lease(&self.control, &lease_id);
             }
             Message::DecideEnrol { id, approve } => {
+                let consent = if approve {
+                    self.model.enrol_consent_for(&id)
+                } else {
+                    None
+                };
+                self.model.pending_enrols.retain(|p| p.id != id);
                 let sock = default_agent_sock();
-                let _ = self.model.decide_enrol(&sock, &id, approve);
+                return cosmic::task::future(async move {
+                    let err = tokio::task::spawn_blocking(move || {
+                        decide_enrol_blocking(&sock, &id, approve, consent)
+                            .err()
+                            .map(|e| display_text(&e.to_string(), 160))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    cosmic::Action::App(Message::DecisionDone(err))
+                });
             }
             Message::ShareOnPairing { id, service, share } => {
                 self.model.set_enrol_share(&id, &service, share);
@@ -299,13 +577,21 @@ impl cosmic::Application for UxpApplet {
                     self.consent_note = Some("The list just changed. Press Allow again.".into());
                     return Task::none();
                 }
+                self.model
+                    .pending_consents
+                    .retain(|c| !c.id.eq(&shown.id) || c.created_at != shown.created_at);
                 let sock = default_agent_sock();
-                self.consent_note = self
-                    .model
-                    .decide_consent(&sock, &shown, approve)
-                    .err()
-                    .map(|e| display_text(&e.to_string(), 160));
-                return self.spawn_refresh_task();
+                return cosmic::task::future(async move {
+                    let err = tokio::task::spawn_blocking(move || {
+                        decide_consent_blocking(&sock, &shown, approve)
+                            .err()
+                            .map(|e| display_text(&e.to_string(), 160))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    cosmic::Action::App(Message::DecisionDone(err))
+                });
             }
             Message::RevokeConsent(id) => {
                 let sock = default_agent_sock();
@@ -468,7 +754,115 @@ impl cosmic::Application for UxpApplet {
                                     "Emergency Revocation",
                                     button::destructive("Panic Revoke All")
                                         .on_press(Message::PanicRevokeAll),
+                                ))
+                                .add(settings::item(
+                                    if state.model.pairing_active {
+                                        "Pair Device · Open (Wi-Fi & BLE)"
+                                    } else {
+                                        "Pair Device"
+                                    },
+                                    if state.model.pairing_active {
+                                        button::standard("Stop Pairing")
+                                            .on_press(Message::TogglePairingMode)
+                                    } else {
+                                        button::suggested("Open Pairing Mode")
+                                            .on_press(Message::TogglePairingMode)
+                                    },
                                 ));
+
+                            if state.model.pairing_active {
+                                if state.model.pairing_candidates.is_empty() {
+                                    content = content.add(text::caption(
+                                        "Searching for nearby devices in Pairing Mode…",
+                                    ));
+                                } else {
+                                    for cand in &state.model.pairing_candidates {
+                                        let medium_lbl = match cand.medium.as_str() {
+                                            "ble" => "Bluetooth",
+                                            "lan" | "mdns" => "Wi-Fi",
+                                            _ => "Network",
+                                        };
+                                        let can_pair = state.model.can_invite
+                                            || cand.can_invite
+                                            || cand.role == "invite";
+                                        let right_el: Element<'_, Message> = if !can_pair {
+                                            text::caption("Set PIN first").into()
+                                        } else if state.pairing_joining {
+                                            button::standard("Pairing…").into()
+                                        } else {
+                                            button::suggested("Pair")
+                                                .on_press(Message::PairCandidate(cand.clone()))
+                                                .into()
+                                        };
+                                        content = content.add(settings::item(
+                                            format!(
+                                                "{} ({medium_lbl})",
+                                                display_text(&cand.device_name, 36)
+                                            ),
+                                            right_el,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if let Some(ref join_code) = state.model.active_join {
+                                let right_el: Element<'_, Message> = if join_code.needs_confirmation
+                                {
+                                    row::with_capacity(2)
+                                        .spacing(6)
+                                        .push(press_only(
+                                            "Same code",
+                                            cosmic::theme::Button::Suggested,
+                                            Message::ConfirmJoinCode {
+                                                sas: join_code.sas.clone(),
+                                                same: true,
+                                            },
+                                        ))
+                                        .push(button::destructive("Different").on_press(
+                                            Message::ConfirmJoinCode {
+                                                sas: join_code.sas.clone(),
+                                                same: false,
+                                            },
+                                        ))
+                                        .into()
+                                } else {
+                                    text::caption("Waiting for other device…").into()
+                                };
+                                content = content.add(settings::item(
+                                    format!(
+                                        "Verify code · {}",
+                                        display_text(&join_code.sas, 16)
+                                    ),
+                                    right_el,
+                                ));
+                            }
+
+                            for qs in &state.model.pending_quick_starts {
+                                let actions = row::with_capacity(2)
+                                    .spacing(6)
+                                    .push(press_only(
+                                        "Approve",
+                                        cosmic::theme::Button::Suggested,
+                                        Message::DecideQuickStart {
+                                            session_id: qs.session_id.clone(),
+                                            approve: true,
+                                        },
+                                    ))
+                                    .push(button::destructive("Reject").on_press(
+                                        Message::DecideQuickStart {
+                                            session_id: qs.session_id.clone(),
+                                            approve: false,
+                                        },
+                                    ));
+                                content = content.add(settings::item(
+                                    format!(
+                                        "Pair {} (BLE) · SAS {}",
+                                        display_text(&qs.joiner_device_name, 36),
+                                        display_text(&qs.sas, 16)
+                                    ),
+                                    actions,
+                                ));
+                            }
 
                             for enrol in &state.model.pending_enrols {
                                 let actions = row::with_capacity(2)

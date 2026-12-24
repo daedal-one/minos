@@ -378,32 +378,101 @@ in
       systemd.user.services.minos-firstboot-seed-import = {
         description = "Import paired first-boot UXP fabric identity into encrypted systemd-homed profile";
         wantedBy = [ "default.target" "graphical-session-pre.target" ];
-        before = [ "uxp-agent.service" "uxp-fsd.service" "uxp-mcp-bridge.service" "graphical-session.target" ];
+        before = [
+          "uxp-key-login.service"
+          "uxp-agent.service"
+          "uxp-fsd.service"
+          "uxp-mcp-bridge.service"
+          "graphical-session.target"
+        ];
         unitConfig.ConditionUser = "!@system";
-        path = [ pkgs.coreutils ];
+        path = [ pkgs.coreutils ]
+          ++ lib.optional config.minos.keyService.enable config.minos.keyService.package;
         serviceConfig = sandbox.user // {
           Type = "oneshot";
           RemainAfterExit = true;
           PrivateNetwork = true;
-          ReadWritePaths = [ "%h" "-/mnt/state/persist/current/var/lib/minos" ];
+          ReadWritePaths = [ "%h" "-/mnt/state/persist/current/var/lib/minos" ]
+            ++ lib.optional config.minos.keyService.enable "-/run/uxp-key";
         };
         script = ''
           SEED_DIR="/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed/$USER"
           if [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; then
             install -d -m 0700 "$HOME/.config/uxp" "$HOME/.config/minos"
-            for pair in \
-              "agent-state.json:$HOME/.config/uxp/agent-state.json" \
-              "uxp-identity.json:$HOME/.config/minos/uxp-identity.json" \
-              "agent.json:$HOME/.config/minos/agent.json"; do
-              src_name="''${pair%%:*}"
-              dst_path="''${pair#*:}"
-              src_path="$SEED_DIR/$src_name"
-              if [ -f "$src_path" ] && [ ! -L "$src_path" ] && [ ! -e "$dst_path" ]; then
-                install -m 0600 "$src_path" "$dst_path"
+            ${if config.minos.keyService.enable then ''
+              # Must run BEFORE `uxp-key-login.service`: `adopt-firstboot` creates `login-secret`
+              # atomically and seals the paired first-boot `device` seed before `uxp-keyd login`
+              # would otherwise generate a brand-new random `device` key.
+              if [ -f "$SEED_DIR/agent-state.json" ] && [ ! -L "$SEED_DIR/agent-state.json" ]; then
+                for _ in $(seq 1 25); do
+                  [ -S /run/uxp-key/key.sock ] && break
+                  sleep 0.2
+                done
+                if ! uxp-keyd adopt-firstboot "$SEED_DIR/agent-state.json" \
+                  --strip-out "$HOME/.config/uxp/firstboot-adopt.json"; then
+                  echo "minos-firstboot-seed-import: uxp-keyd adopt-firstboot failed" >&2
+                fi
               fi
-            done
+              for pair in \
+                "uxp-identity.json:$HOME/.config/minos/uxp-identity.json" \
+                "agent.json:$HOME/.config/minos/agent.json"; do
+                src_name="''${pair%%:*}"
+                dst_path="''${pair#*:}"
+                src_path="$SEED_DIR/$src_name"
+                if [ -f "$src_path" ] && [ ! -L "$src_path" ] && [ ! -e "$dst_path" ]; then
+                  install -m 0600 "$src_path" "$dst_path"
+                fi
+              done
+            '' else ''
+              for pair in \
+                "agent-state.json:$HOME/.config/uxp/agent-state.json" \
+                "uxp-identity.json:$HOME/.config/minos/uxp-identity.json" \
+                "agent.json:$HOME/.config/minos/agent.json"; do
+                src_name="''${pair%%:*}"
+                dst_path="''${pair#*:}"
+                src_path="$SEED_DIR/$src_name"
+                if [ -f "$src_path" ] && [ ! -L "$src_path" ] && [ ! -e "$dst_path" ]; then
+                  install -m 0600 "$src_path" "$dst_path"
+                fi
+              done
+            ''}
+            # Zeroize any remaining regular files before unlinking.
+            find "$SEED_DIR" -mindepth 1 -type f -exec shred -u {} + 2>/dev/null || true
             # The directory itself stays: its parent belongs to root.
             find "$SEED_DIR" -mindepth 1 -delete
+          fi
+        '';
+      };
+
+      systemd.user.services.minos-firstboot-state-adopt = lib.mkIf (config.minos.keyService.enable && cfg.fabric.agentPackage != null) {
+        description = "Hand seedless paired first-boot UXP membership state to uxp-agent";
+        wantedBy = [ "default.target" ];
+        after = [ "minos-firstboot-seed-import.service" "uxp-key-login.service" "uxp-agent.service" ];
+        wants = [ "uxp-agent.service" ];
+        unitConfig = {
+          ConditionUser = "!@system";
+          ConditionPathExists = "%h/.config/uxp/firstboot-adopt.json";
+        };
+        path = [ pkgs.coreutils cfg.fabric.agentPackage ];
+        serviceConfig = sandbox.user // {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          PrivateNetwork = true;
+          ReadWritePaths = [ "%h" "%t" "-/run/uxp-agent" ];
+        };
+        script = ''
+          ADOPT_FILE="$HOME/.config/uxp/firstboot-adopt.json"
+          if [ ! -f "$ADOPT_FILE" ] || [ -L "$ADOPT_FILE" ]; then
+            exit 0
+          fi
+          for _ in $(seq 1 50); do
+            if [ -S "$XDG_RUNTIME_DIR/uxp-agent.sock" ]; then
+              break
+            fi
+            sleep 0.2
+          done
+          if uxp-agent --socket "$XDG_RUNTIME_DIR/uxp-agent.sock" adopt-firstboot "$ADOPT_FILE"; then
+            rm -f "$ADOPT_FILE"
           fi
         '';
       };

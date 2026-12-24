@@ -967,6 +967,7 @@ name = "cosmic-applet-uxp"
 version = "0.1.0"
 dependencies = [
  "libcosmic",
+ "minos-launcher",
  "serde",
  "serde_json",
  "tokio",

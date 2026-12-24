@@ -16,8 +16,9 @@
 
 use crate::agent::{AgentOutcome, confirm_tool_call, run_intent_with_history};
 use crate::ble_quickstart::{
-    execute_ble_quickstart_join, scan_ble_quickstart_candidates, stop_ble_quickstart_scan,
-    take_latest_ble_owner_hint,
+    execute_ble_quickstart_join, execute_ble_quickstart_pair,
+    read_active_wifi_credentials_for_quickstart, scan_ble_quickstart_candidates,
+    stop_ble_quickstart_scan, take_latest_ble_owner_hint,
 };
 use crate::chat::{ChatRole, ChatStore};
 use crate::firstboot_net::{
@@ -35,11 +36,13 @@ use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{
     AgentStatusSummary, EnrolInvite, FabricMembership, JoinCode, MirroredFabricProfile,
-    PairingCandidate, PairingStatus, UxpIdentity, active_join_code, agent_status_via_socket,
+    PairingAgentSnapshot, PairingCandidate, PairingStatus, PendingEnrolItem, PendingQuickStartItem,
+    UxpIdentity, agent_status_via_socket, clear_ble_nudge_via_socket, decide_enrol_via_socket,
     default_agent_socket, detect_local_user_profile, join_via_agent_socket,
-    mirror_profile_via_socket, pair_peer_via_socket, pairing_status_via_socket,
-    publish_profile_via_socket, quick_start_cancel_via_socket, quick_start_confirm_via_socket,
-    start_pairing_via_socket, stop_pairing_via_socket,
+    mirror_profile_via_socket, pair_peer_via_socket, pairing_snapshot_via_socket,
+    pairing_status_via_socket, publish_profile_via_socket, quick_start_cancel_via_socket,
+    quick_start_confirm_via_socket, quick_start_host_decide_via_socket, start_pairing_via_socket,
+    stop_pairing_via_socket,
 };
 use crate::voice::{
     VoiceConsentReply, VoiceRecorder, VoiceRoute, discover_voice_peers, is_stt_model_cached,
@@ -201,7 +204,11 @@ pub struct MinosApp {
     uxp_joining: bool,
     uxp_join_code: Option<JoinCode>,
     uxp_pairing_active: bool,
+    uxp_local_can_invite: bool,
+    uxp_pairing_baseline_peers: Vec<String>,
     uxp_pairing_candidates: Vec<PairingCandidate>,
+    uxp_pending_enrols: Vec<PendingEnrolItem>,
+    uxp_pending_quick_starts: Vec<PendingQuickStartItem>,
     uxp_ble_scan_inflight: bool,
     uxp_last_ble_scan: Option<Instant>,
     uxp_show_manual_invite: bool,
@@ -284,7 +291,11 @@ pub enum Message {
     UxpBleScanFinished,
     /// The user compared the Bluetooth pairing codes: `true` if they are the same.
     UxpConfirmJoinCode(bool),
+    UxpDecidePendingEnrol(String, bool),
+    UxpDecideQuickStartHost(String, bool),
+    UxpHostDecisionDone(Result<String, String>),
     UxpPollPairing,
+    UxpPollSnapshot(Option<PairingAgentSnapshot>),
     UxpPairCandidate(String),
     UxpToggleManualInvite,
     UxpJoinFinished(Result<(String, String, String, Option<AgentStatusSummary>), String>),
@@ -435,7 +446,11 @@ impl cosmic::Application for MinosApp {
             uxp_joining: false,
             uxp_join_code: None,
             uxp_pairing_active: false,
+            uxp_local_can_invite: true,
+            uxp_pairing_baseline_peers: Vec::new(),
             uxp_pairing_candidates: Vec::new(),
+            uxp_pending_enrols: Vec::new(),
+            uxp_pending_quick_starts: Vec::new(),
             uxp_ble_scan_inflight: false,
             uxp_last_ble_scan: None,
             uxp_show_manual_invite: false,
@@ -543,8 +558,19 @@ impl cosmic::Application for MinosApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
-        if self.uxp_joining || self.uxp_pairing_active {
-            let interval_ms = if self.uxp_joining { 400 } else { 800 };
+        if self.uxp_joining
+            || self.uxp_pairing_active
+            || !self.uxp_pending_enrols.is_empty()
+            || !self.uxp_pending_quick_starts.is_empty()
+        {
+            let interval_ms = if self.uxp_joining
+                || !self.uxp_pending_enrols.is_empty()
+                || !self.uxp_pending_quick_starts.is_empty()
+            {
+                400
+            } else {
+                800
+            };
             subs.push(
                 cosmic::iced::time::every(Duration::from_millis(interval_ms))
                     .map(|_| Message::UxpPollPairing),
@@ -659,14 +685,24 @@ impl cosmic::Application for MinosApp {
                 Ok(status) => {
                     self.uxp_pairing_active = status.active;
                     self.uxp_pairing_candidates = status.candidates;
+                    if let Some(snap) = pairing_snapshot_via_socket(&default_agent_socket()) {
+                        self.uxp_local_can_invite = snap.can_invite;
+                        self.uxp_pairing_baseline_peers =
+                            snap.peers.into_iter().map(|(id, _)| id).collect();
+                        self.uxp_pending_enrols = snap.pending_enrols;
+                        self.uxp_pending_quick_starts = snap.pending_quick_starts;
+                    }
                     if status.active && !self.uxp_joining {
                         self.uxp_status =
-                            "Pairing Mode open — select a device below when it appears.".into();
+                            "Pairing Mode open — select a device on either screen when it appears."
+                                .into();
                     }
                 }
                 Err(err) => {
                     self.uxp_pairing_active = false;
                     self.uxp_pairing_candidates.clear();
+                    self.uxp_pending_enrols.clear();
+                    self.uxp_pending_quick_starts.clear();
                     self.uxp_status = if is_socket_unavailable(&err) {
                         "UXP service isn't reachable yet — you can paste an invite link below.".into()
                     } else {
@@ -681,20 +717,23 @@ impl cosmic::Application for MinosApp {
                 if self.uxp_joining {
                     return Task::none();
                 }
-                let is_ble_quickstart = self
+                let ble_cand = self
                     .uxp_pairing_candidates
                     .iter()
-                    .find(|c| c.device_id == device_id)
-                    .is_some_and(|c| c.medium == "ble" && c.invite_uri.is_none());
+                    .find(|c| c.device_id == device_id && c.medium == "ble" && c.invite_uri.is_none())
+                    .cloned();
                 self.uxp_joining = true;
                 self.uxp_join_code = None;
-                if is_ble_quickstart {
+                if let Some(cand) = ble_cand {
                     self.uxp_status =
-                        "Connecting via Bluetooth Quick Start — check your other device…".into();
+                        "Connecting via Bluetooth — compare the 6-digit code on both screens…"
+                            .into();
                     let joiner_name = self.uxp_device_name.trim().to_string();
-                    return spawn_ble_quickstart_join_task(device_id, joiner_name);
+                    return spawn_ble_quickstart_pair_task(cand, joiner_name);
                 }
-                self.uxp_status = "Connecting to selected device…".into();
+                self.uxp_status =
+                    "Connecting to selected device — compare the 6-digit code on both screens…"
+                        .into();
                 return spawn_join_rpc_task(move || {
                     pair_peer_via_socket(&default_agent_socket(), &device_id)
                 });
@@ -774,16 +813,136 @@ impl cosmic::Application for MinosApp {
                     }
                 }
             }
+            Message::UxpDecidePendingEnrol(id, approve) => {
+                self.uxp_pending_enrols.retain(|e| e.id != id);
+                self.uxp_status = if approve {
+                    "Approving device…".into()
+                } else {
+                    "Declined pairing request.".into()
+                };
+                return cosmic::task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        decide_enrol_via_socket(&default_agent_socket(), &id, approve)
+                            .map(|()| {
+                                if approve {
+                                    "✓ Device approved — completing pairing…".to_string()
+                                } else {
+                                    "Pairing request declined.".to_string()
+                                }
+                            })
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    cosmic::Action::App(Message::UxpHostDecisionDone(res))
+                });
+            }
+            Message::UxpDecideQuickStartHost(session_id, approve) => {
+                self.uxp_pending_quick_starts
+                    .retain(|q| q.session_id != session_id);
+                self.uxp_status = if approve {
+                    "Approving Bluetooth Quick-Start & sharing invite…".into()
+                } else {
+                    "Declined Bluetooth Quick-Start.".into()
+                };
+                return cosmic::task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let (ssid, psk) = if approve {
+                            read_active_wifi_credentials_for_quickstart()
+                        } else {
+                            (None, None)
+                        };
+                        let (user, full) = if approve {
+                            detect_local_user_profile()
+                        } else {
+                            (None, None)
+                        };
+                        quick_start_host_decide_via_socket(
+                            &default_agent_socket(),
+                            &session_id,
+                            approve,
+                            ssid,
+                            psk,
+                            user,
+                            full,
+                        )
+                        .map(|()| {
+                            if approve {
+                                "✓ Bluetooth code approved — waiting for peer to connect over Wi-Fi…"
+                                    .to_string()
+                            } else {
+                                "Bluetooth pairing declined.".to_string()
+                            }
+                        })
+                        .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    cosmic::Action::App(Message::UxpHostDecisionDone(res))
+                });
+            }
+            Message::UxpHostDecisionDone(res) => match res {
+                Ok(msg) => self.uxp_status = msg,
+                Err(err) => self.uxp_status = format!("✗ {err}"),
+            },
             Message::UxpPollPairing => {
-                let sock = default_agent_socket();
-                if self.uxp_pairing_active {
-                    if let Some(status) = pairing_status_via_socket(&sock) {
-                        self.uxp_pairing_active = status.active;
+                return cosmic::task::future(async move {
+                    let snap = tokio::task::spawn_blocking(|| {
+                        pairing_snapshot_via_socket(&default_agent_socket())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    cosmic::Action::App(Message::UxpPollSnapshot(snap))
+                });
+            }
+            Message::UxpPollSnapshot(snap_opt) => {
+                let Some(snap) = snap_opt else {
+                    return Task::none();
+                };
+                self.uxp_local_can_invite = snap.can_invite;
+                self.uxp_pending_enrols = snap.pending_enrols;
+                self.uxp_pending_quick_starts = snap.pending_quick_starts;
+
+                let was_pairing_active = self.uxp_pairing_active;
+                if let Some(status) = snap.pairing {
+                    self.uxp_pairing_active = status.active;
+                    if status.active {
                         self.uxp_pairing_candidates = status.candidates;
+                    } else {
+                        self.uxp_pairing_candidates.clear();
                     }
                 }
+
+                // If a peer just enrolled onto this MinOS device while we hosted Pairing Mode,
+                // complete the UI flow identically to an outbound join!
+                if (was_pairing_active || self.uxp_pairing_active) && !self.uxp_joining {
+                    if let Some((new_id, new_alias)) = snap
+                        .peers
+                        .iter()
+                        .find(|(id, _)| !self.uxp_pairing_baseline_peers.contains(id))
+                        .cloned()
+                    {
+                        self.uxp_pairing_baseline_peers.push(new_id.clone());
+                        let summary = AgentStatusSummary {
+                            device_name: snap.device_name.clone(),
+                            device_id: snap.device_id.clone(),
+                            fabric_id: snap.fabric_id.clone(),
+                            algorithm: "ml-dsa-65".into(),
+                        };
+                        let stop_task = stop_pairing_task();
+                        let finish_task = self.update(Message::UxpJoinFinished(Ok((
+                            new_alias,
+                            new_id,
+                            snap.fabric_id,
+                            Some(summary),
+                        ))));
+                        return Task::batch([stop_task, finish_task]);
+                    }
+                }
+
                 if self.uxp_joining {
-                    if let Some(code) = active_join_code(&sock) {
+                    if let Some(code) = snap.active_join {
                         self.uxp_status = if code.needs_confirmation {
                             "Compare the codes, then confirm on both devices.".into()
                         } else {
@@ -791,11 +950,36 @@ impl cosmic::Application for MinosApp {
                         };
                         self.uxp_join_code = Some(code);
                     }
-                } else if self.uxp_pairing_active && !self.uxp_ble_scan_inflight {
+                    return Task::none();
+                }
+
+                // Handle an incoming reverse BLE nudge from a host that clicked "Pair" on us!
+                if self.uxp_pairing_active
+                    && let Some(nudge) = snap.ble_nudge
+                {
+                    let sock = default_agent_socket();
+                    let host_id = nudge.host_device_id;
+                    let host_name = if nudge.host_device_name.is_empty() {
+                        "your other device".to_string()
+                    } else {
+                        nudge.host_device_name
+                    };
+                    clear_ble_nudge_via_socket(&sock, &host_id);
+                    self.uxp_joining = true;
+                    self.uxp_join_code = None;
+                    self.uxp_status = format!(
+                        "Connecting to {host_name} via Bluetooth — compare the 6-digit code…"
+                    );
+                    let joiner_name = self.uxp_device_name.trim().to_string();
+                    return spawn_ble_quickstart_join_task(host_id, joiner_name);
+                }
+
+                if self.uxp_pairing_active && !self.uxp_ble_scan_inflight {
                     let due = self
                         .uxp_last_ble_scan
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(3500));
                     if due {
+                        let sock = default_agent_socket();
                         self.uxp_ble_scan_inflight = true;
                         self.uxp_last_ble_scan = Some(Instant::now());
                         return cosmic::task::future(async move {
@@ -3107,7 +3291,7 @@ impl MinosApp {
                                 .push(text::body(&cand.device_name))
                                 .push(text::caption(meta)),
                         );
-                    if cand.role == "invite" {
+                    if self.uxp_local_can_invite || cand.can_invite || cand.role == "invite" {
                         let pair_btn = if self.uxp_joining {
                             button::suggested("Pairing…")
                         } else {
@@ -3116,7 +3300,7 @@ impl MinosApp {
                         };
                         cand_row = cand_row.push(pair_btn);
                     } else {
-                        cand_row = cand_row.push(text::caption("Looking to join"));
+                        cand_row = cand_row.push(text::caption("Set a UXP PIN on one device first"));
                     }
                     col = col.push(
                         container(cand_row)
@@ -3126,6 +3310,35 @@ impl MinosApp {
                     );
                 }
             }
+        }
+
+        for qs in &self.uxp_pending_quick_starts {
+            col = col.push(
+                container(host_approval_card_view(
+                    &qs.joiner_device_name,
+                    &qs.sas,
+                    true,
+                    Message::UxpDecideQuickStartHost(qs.session_id.clone(), true),
+                    Message::UxpDecideQuickStartHost(qs.session_id.clone(), false),
+                ))
+                .padding(12)
+                .width(Length::Fill)
+                .class(theme::Container::Card),
+            );
+        }
+        for enrol in &self.uxp_pending_enrols {
+            col = col.push(
+                container(host_approval_card_view(
+                    &enrol.device_name,
+                    &enrol.sas,
+                    false,
+                    Message::UxpDecidePendingEnrol(enrol.id.clone(), true),
+                    Message::UxpDecidePendingEnrol(enrol.id.clone(), false),
+                ))
+                .padding(12)
+                .width(Length::Fill)
+                .class(theme::Container::Card),
+            );
         }
 
         if let Some(code) = &self.uxp_join_code {
@@ -3523,7 +3736,8 @@ impl MinosApp {
                                         .push(text::body(&cand.device_name))
                                         .push(text::caption(meta)),
                                 );
-                            if cand.role == "invite" {
+                            if self.uxp_local_can_invite || cand.can_invite || cand.role == "invite"
+                            {
                                 let pair_btn = if self.uxp_joining {
                                     button::suggested("Pairing…")
                                 } else {
@@ -3532,11 +3746,41 @@ impl MinosApp {
                                 };
                                 cand_row = cand_row.push(pair_btn);
                             } else {
-                                cand_row = cand_row.push(text::caption("Looking to join"));
+                                cand_row = cand_row
+                                    .push(text::caption("Set a UXP PIN on one device first"));
                             }
                             content = content.push(cand_row);
                         }
                     }
+                }
+
+                for qs in &self.uxp_pending_quick_starts {
+                    content = content.push(
+                        container(host_approval_card_view(
+                            &qs.joiner_device_name,
+                            &qs.sas,
+                            true,
+                            Message::UxpDecideQuickStartHost(qs.session_id.clone(), true),
+                            Message::UxpDecideQuickStartHost(qs.session_id.clone(), false),
+                        ))
+                        .padding(12)
+                        .width(Length::Fill)
+                        .class(theme::Container::Card),
+                    );
+                }
+                for enrol in &self.uxp_pending_enrols {
+                    content = content.push(
+                        container(host_approval_card_view(
+                            &enrol.device_name,
+                            &enrol.sas,
+                            false,
+                            Message::UxpDecidePendingEnrol(enrol.id.clone(), true),
+                            Message::UxpDecidePendingEnrol(enrol.id.clone(), false),
+                        ))
+                        .padding(12)
+                        .width(Length::Fill)
+                        .class(theme::Container::Card),
+                    );
                 }
 
                 let link_toggle = if self.uxp_show_manual_invite {
@@ -3628,6 +3872,31 @@ fn join_code_view(code: &JoinCode) -> Element<'_, Message> {
     col.into()
 }
 
+fn host_approval_card_view<'a>(
+    peer_name: &'a str,
+    sas: &'a str,
+    via_ble: bool,
+    on_approve: Message,
+    on_decline: Message,
+) -> Element<'a, Message> {
+    let channel = if via_ble { "Bluetooth" } else { "Wi-Fi" };
+    column::with_capacity(3)
+        .spacing(8)
+        .push(text::title3(format!(
+            "Pair {peer_name} ({channel}) · Code: {sas}"
+        )))
+        .push(text::caption(
+            "Confirm only if your other device displays this exact 6-digit code.",
+        ))
+        .push(
+            row::with_capacity(2)
+                .spacing(8)
+                .push(button::suggested("Same code — Approve").on_press(on_approve))
+                .push(button::destructive("Different — Decline").on_press(on_decline)),
+        )
+        .into()
+}
+
 fn start_pairing_task(device_name: &str) -> Task<Message> {
     let dev_name = device_name.trim().to_string();
     cosmic::task::future(async move {
@@ -3639,7 +3908,7 @@ fn start_pairing_task(device_name: &str) -> Task<Message> {
             } else {
                 Some(dev_name.as_str())
             };
-            start_pairing_via_socket(&sock_for_start, "join", 120, arg)
+            start_pairing_via_socket(&sock_for_start, "invite", 120, arg)
         })
         .await;
         let msg = match res {
@@ -3670,6 +3939,50 @@ fn stop_pairing_task() -> Task<Message> {
             expires_at: None,
             candidates: Vec::new(),
         })))
+    })
+}
+
+fn spawn_ble_quickstart_pair_task(
+    candidate: PairingCandidate,
+    joiner_name: String,
+) -> Task<Message> {
+    cosmic::task::future(async move {
+        let sock = default_agent_socket();
+        let name_opt = if joiner_name.is_empty() {
+            None
+        } else {
+            Some(joiner_name.as_str())
+        };
+        let join_res = execute_ble_quickstart_pair(candidate, name_opt, &sock).await;
+        let msg = match join_res {
+            Ok(val) => {
+                let sock_status = sock.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    agent_status_via_socket(&sock_status).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                let peer = val
+                    .get("joined_peer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("fabric peer")
+                    .to_string();
+                let peer_id = val
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fabric_id = val
+                    .get("fabric_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Message::UxpJoinFinished(Ok((peer, peer_id, fabric_id, summary)))
+            }
+            Err(e) => Message::UxpJoinFinished(Err(e.to_string())),
+        };
+        cosmic::Action::App(msg)
     })
 }
 

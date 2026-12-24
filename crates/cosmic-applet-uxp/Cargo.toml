@@ -15,6 +15,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uxp-mcp-bridge = { path = "../uxp-mcp-bridge" }
+minos-launcher = { path = "../minos-launcher", default-features = false }
 
 [dependencies.cosmic]
 package = "libcosmic"

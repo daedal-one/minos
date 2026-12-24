@@ -666,10 +666,22 @@ in
     };
 
     hardware.bluetooth.powerOnBoot = lib.mkDefault true;
-    # Expose org.bluez.Bearer.LE1 and PreferredBearer="le" so dual-mode peers (macOS / iOS / Linux)
-    # connect strictly over BLE GATT without triggering Classic BR/EDR A2DP/HFP profiles.
+    # Keep 100% of BLE Audio (LC3 / BAP / Auracast / BLE hearing aids) enabled while suppressing
+    # unsolicited internal GATT profile probes and ATT auto-encryption on unbonded UXP Quick-Start
+    # (`a3e9827e-0991-4764-acbe-9d85060a369b`) peers and unbonded incoming LE connections.
+    hardware.bluetooth.package = lib.mkDefault (
+      pkgs.bluez.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          ../patches/bluez-uxp-unbonded-gatt.patch
+        ];
+      })
+    );
+    # Expose org.bluez.Bearer.LE1 / PreferredBearer="le" and enable kernel ISO sockets
+    # (`6fbaf188-...`, required for PipeWire LC3 / BAP / Auracast), simultaneous LE
+    # Central + Peripheral (`671b10b5-...`), LL Privacy (`15c0a148-...`), and Codec Offload.
     hardware.bluetooth.settings.General = {
       Experimental = lib.mkDefault true;
+      KernelExperimental = lib.mkDefault "6fbaf188-05e0-496a-9885-d6ddfdb4e03e,671b10b5-42c0-4696-9227-eb28d1b049d6,15c0a148-c273-11ea-b3de-0242ac130004,a6695ace-ee7f-4fb9-881a-5fac66c629af";
     };
 
     # Ensure greetd / cosmic-greeter authenticates through the full `login` PAM stack so

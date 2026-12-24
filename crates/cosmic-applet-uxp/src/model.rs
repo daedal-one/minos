@@ -3,6 +3,9 @@
 //! Stays in live sync with `uxp-mcp-bridge` over its Unix control socket and reads
 //! fabric peer/OS state from `/uxp`.
 
+use minos_launcher::uxp_identity::{
+    BleNudgeItem, JoinCode, PairingCandidate, PairingStatus, PendingQuickStartItem,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -204,10 +207,15 @@ pub struct AgentPeer {
 /// The parts of `uxp-agent`'s `status` that the applet shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentView {
+    pub can_invite: bool,
     pub pending_enrols: Vec<PendingEnrolNotice>,
+    pub pending_quick_starts: Vec<PendingQuickStartItem>,
     pub pending_consents: Vec<PendingConsent>,
     pub consents: Vec<GrantedConsent>,
     pub peers: Vec<AgentPeer>,
+    pub pairing: Option<PairingStatus>,
+    pub active_join: Option<JoinCode>,
+    pub ble_nudge: Option<BleNudgeItem>,
 }
 
 impl AgentView {
@@ -222,10 +230,24 @@ impl AgentView {
                 .collect()
         }
         Self {
+            can_invite: result
+                .get("can_invite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
             pending_enrols: list(result, "pending_enrols"),
+            pending_quick_starts: list(result, "pending_quick_starts"),
             pending_consents: list(result, "pending_consents"),
             consents: list(result, "consents"),
             peers: list(result, "peers"),
+            pairing: result
+                .get("pairing")
+                .and_then(|p| PairingStatus::deserialize(p).ok()),
+            active_join: result
+                .get("active_join")
+                .and_then(|a| JoinCode::deserialize(a).ok()),
+            ble_nudge: result
+                .get("ble_nudge")
+                .and_then(|n| BleNudgeItem::deserialize(n).ok()),
         }
     }
 }
@@ -316,11 +338,25 @@ pub struct AppletModel {
     #[serde(default)]
     pub pending_enrols: Vec<PendingEnrolNotice>,
     #[serde(default)]
+    pub pending_quick_starts: Vec<PendingQuickStartItem>,
+    #[serde(default)]
     pub pending_consents: Vec<PendingConsent>,
     #[serde(default)]
     pub consents: Vec<GrantedConsent>,
     #[serde(default)]
     pub agent_peers: Vec<AgentPeer>,
+    #[serde(default)]
+    pub can_invite: bool,
+    #[serde(default)]
+    pub pairing_active: bool,
+    #[serde(default)]
+    pub pairing_expires_at: Option<u64>,
+    #[serde(default)]
+    pub pairing_candidates: Vec<PairingCandidate>,
+    #[serde(skip)]
+    pub active_join: Option<JoinCode>,
+    #[serde(skip)]
+    pub ble_nudge: Option<BleNudgeItem>,
     /// `(enrol id, service)` the user unchecked before approving that pairing.
     #[serde(skip)]
     enrol_unchecked: HashSet<(String, String)>,
@@ -345,6 +381,7 @@ impl AppletModel {
     pub fn new() -> Self {
         Self {
             ai_master_enabled: true,
+            can_invite: true,
             default_compute_peer: "local".into(),
             ..Default::default()
         }
@@ -388,15 +425,35 @@ impl AppletModel {
 
     /// Pairings and access requests waiting for the user.
     pub fn attention_count(&self) -> usize {
-        self.pending_enrols.len() + self.pending_consents.len()
+        self.pending_enrols.len()
+            + self.pending_quick_starts.len()
+            + self.pending_consents.len()
+            + usize::from(
+                self.active_join
+                    .as_ref()
+                    .is_some_and(|j| j.needs_confirmation),
+            )
     }
 
     pub fn apply_agent_view(&mut self, view: AgentView, now: u64) {
         let shown = self.request_keys();
+        self.can_invite = view.can_invite;
         self.pending_enrols = view.pending_enrols;
+        self.pending_quick_starts = view.pending_quick_starts;
         self.pending_consents = view.pending_consents;
         self.consents = view.consents;
         self.agent_peers = view.peers;
+        if let Some(p) = view.pairing {
+            self.pairing_active = p.active;
+            self.pairing_expires_at = p.expires_at;
+            self.pairing_candidates = if p.active { p.candidates } else { Vec::new() };
+        } else {
+            self.pairing_active = false;
+            self.pairing_expires_at = None;
+            self.pairing_candidates.clear();
+        }
+        self.active_join = view.active_join;
+        self.ble_nudge = view.ble_nudge;
         self.enrol_unchecked
             .retain(|(id, _)| self.pending_enrols.iter().any(|e| &e.id == id));
         self.prune_expired_consents(now);
@@ -629,27 +686,31 @@ impl AppletModel {
         }
     }
 
+    #[cfg(unix)]
+    pub fn enrol_consent_for(&self, id: &str) -> Option<Vec<String>> {
+        self.enrol_consent(id)
+    }
+
     /// Approve or reject a pending enrolment via `uxp-agent`'s Unix socket after verifying SAS.
     #[cfg(unix)]
     pub fn decide_enrol(&mut self, socket_path: &Path, id: &str, approve: bool) -> std::io::Result<()> {
+        let consent = if approve { self.enrol_consent(id) } else { None };
         let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
-        self.decide_enrol_on_stream(stream, id, approve)
+        decide_enrol_stream_with_consent(stream, id, approve, consent)?;
+        self.pending_enrols.retain(|p| p.id != id);
+        Ok(())
     }
 
     #[cfg(unix)]
+    #[allow(dead_code)]
     fn decide_enrol_on_stream(
         &mut self,
         stream: std::os::unix::net::UnixStream,
         id: &str,
         approve: bool,
     ) -> std::io::Result<()> {
-        let cmd = if approve { "approve_enrol" } else { "reject_enrol" };
-        let mut request = serde_json::json!({ "cmd": cmd, "id": id });
-        if approve && let Some(consent) = self.enrol_consent(id) {
-            request["consent"] = consent.into();
-        }
-        let v = query_agent_stream(stream, &request, AGENT_SOCKET_TIMEOUT)?;
-        require_ok(&v, "uxp-agent rejected enrolment decision")?;
+        let consent = if approve { self.enrol_consent(id) } else { None };
+        decide_enrol_stream_with_consent(stream, id, approve, consent)?;
         self.pending_enrols.retain(|p| p.id != id);
         Ok(())
     }
@@ -662,28 +723,10 @@ impl AppletModel {
         shown: &PendingConsent,
         approve: bool,
     ) -> std::io::Result<()> {
-        // What the user read must still be what this id stands for.
-        let current = query_agent_socket(socket_path, &serde_json::json!({ "cmd": "consent_list" }))?;
-        let still_there = current
-            .get("result")
-            .map(|r| {
-                r.get("pending")
-                    .and_then(|p| p.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| PendingConsent::deserialize(p).ok())
-                    .any(|p| p.same_request(shown))
-            })
-            .unwrap_or(false);
         let before = self.request_keys();
         self.pending_consents.retain(|c| !c.same_request(shown));
         self.note_request_change(&before);
-        if !still_there {
-            return Err(std::io::Error::other("that request is no longer waiting"));
-        }
-        let cmd = if approve { "consent_approve" } else { "consent_deny" };
-        let v = query_agent_socket(socket_path, &serde_json::json!({ "cmd": cmd, "id": shown.id }))?;
-        require_ok(&v, "uxp-agent rejected the decision")
+        decide_consent_blocking(socket_path, shown, approve)
     }
 
     #[cfg(unix)]
@@ -963,8 +1006,83 @@ pub fn default_agent_sock() -> PathBuf {
 
 #[cfg(unix)]
 const AGENT_SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Interactive approvals on `uxp-keyd` wait up to 180s for the user to enter their PIN on `uxp-approve`.
+#[cfg(unix)]
+const INTERACTIVE_DECISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(190);
 #[cfg(unix)]
 const MAX_AGENT_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[cfg(unix)]
+pub fn decide_enrol_blocking(
+    socket_path: &Path,
+    id: &str,
+    approve: bool,
+    consent: Option<Vec<String>>,
+) -> std::io::Result<()> {
+    let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    decide_enrol_stream_with_consent(stream, id, approve, consent)
+}
+
+#[cfg(unix)]
+fn decide_enrol_stream_with_consent(
+    stream: std::os::unix::net::UnixStream,
+    id: &str,
+    approve: bool,
+    consent: Option<Vec<String>>,
+) -> std::io::Result<()> {
+    let cmd = if approve { "approve_enrol" } else { "reject_enrol" };
+    let mut request = serde_json::json!({ "cmd": cmd, "id": id });
+    if approve && let Some(c) = consent {
+        request["consent"] = c.into();
+    }
+    let timeout = if approve {
+        INTERACTIVE_DECISION_TIMEOUT
+    } else {
+        Duration::from_secs(5)
+    };
+    let v = query_agent_stream(stream, &request, timeout)?;
+    require_ok(&v, "uxp-agent rejected enrolment decision")
+}
+
+#[cfg(unix)]
+pub fn decide_consent_blocking(
+    socket_path: &Path,
+    shown: &PendingConsent,
+    approve: bool,
+) -> std::io::Result<()> {
+    let current = query_agent_socket(socket_path, &serde_json::json!({ "cmd": "consent_list" }))?;
+    let still_there = current
+        .get("result")
+        .map(|r| {
+            r.get("pending")
+                .and_then(|p| p.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|p| PendingConsent::deserialize(p).ok())
+                .any(|p| p.same_request(shown))
+        })
+        .unwrap_or(false);
+    if !still_there {
+        return Err(std::io::Error::other("that request is no longer waiting"));
+    }
+    let cmd = if approve {
+        "consent_approve"
+    } else {
+        "consent_deny"
+    };
+    let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    let timeout = if approve {
+        INTERACTIVE_DECISION_TIMEOUT
+    } else {
+        Duration::from_secs(5)
+    };
+    let v = query_agent_stream(
+        stream,
+        &serde_json::json!({ "cmd": cmd, "id": shown.id }),
+        timeout,
+    )?;
+    require_ok(&v, "uxp-agent rejected the decision")
+}
 
 #[cfg(unix)]
 fn query_agent_stream(
