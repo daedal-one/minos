@@ -27,7 +27,7 @@ use uxp_boot::secure_boot::{
 use uxp_boot::stage::{StageUpdateOptions, stage_update};
 use uxp_boot::tpm_seal::{
     EfiVars, SealFailure, SealOptions, SkipReason, SystemLuks, TransitionKey, check_platform,
-    run_tpm2_seal,
+    request_firmware_setup_on_next_boot, run_tpm2_seal,
 };
 use uxp_boot::{BootError, atomic_write_bytes, atomic_write_private_bytes, encode_hex};
 
@@ -48,6 +48,7 @@ BOOT & LIFECYCLE COMMANDS:
   firstboot-setupd  Run one-time graphical first-boot systemd-homed account provisioning socket
   tpm2-seal         Seal the state volume to TPM2 PCR 7 and retire the first-boot key
   check-platform    Fail unless there is a TPM 2.0 and Secure Boot is on
+  prepare-firmware-setup  Set UEFI OsIndications so the next reboot enters UEFI Firmware Settings
   cap-tpm2-pcr      Extend a TPM2 PCR with a rescue-mode cap digest (blocks PCR-sealed unlock)
   gc                Garbage-collect unpinned CAS blobs and EROFS images
 
@@ -133,6 +134,7 @@ fn run_cli(args: &[String]) -> Result<(), BootError> {
         "cap-tpm2-pcr" => cmd_cap_tpm2_pcr(&args[1..]),
         "tpm2-seal" => cmd_tpm2_seal(&args[1..]),
         "check-platform" => cmd_check_platform(&args[1..]),
+        "prepare-firmware-setup" => cmd_prepare_firmware_setup(&args[1..]),
         "gc" => cmd_gc(&args[1..]),
         other => Err(BootError::Cmdline(format!(
             "unknown command {other:?} (run `uxp-boot --help`)"
@@ -1169,6 +1171,32 @@ fn cmd_tpm2_seal(args: &[String]) -> Result<(), BootError> {
         Some(p) => Err(BootError::Command(p.into())),
         None => Ok(()),
     }
+}
+
+fn cmd_prepare_firmware_setup(args: &[String]) -> Result<(), BootError> {
+    let mut efivars = PathBuf::from("/sys/firmware/efi/efivars");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--efivars" => efivars = PathBuf::from(next_arg(args, &mut i, "--efivars")?),
+            "-h" | "--help" => {
+                println!("Usage: uxp-boot prepare-firmware-setup [--efivars DIR]");
+                return Ok(());
+            }
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown prepare-firmware-setup flag {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if !request_firmware_setup_on_next_boot(&efivars)? {
+        return Err(BootError::Command(
+            "UEFI firmware reports OsIndications boot-to-firmware-UI unsupported".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_cap_tpm2_pcr(args: &[String]) -> Result<(), BootError> {

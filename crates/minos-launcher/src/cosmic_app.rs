@@ -974,7 +974,7 @@ impl cosmic::Application for MinosApp {
                     return spawn_ble_quickstart_join_task(host_id, joiner_name);
                 }
 
-                if self.uxp_pairing_active && !self.uxp_ble_scan_inflight {
+                if self.uxp_pairing_active && !self.uxp_joining && !self.uxp_ble_scan_inflight {
                     let due = self
                         .uxp_last_ble_scan
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(3500));

@@ -107,6 +107,12 @@
             freetype
             expat
           ];
+          # Copy COSMIC's default theme RON configs (`com.system76.CosmicTheme.Dark`, `.Light`,
+          # `.Mode`, `CosmicComp`) without pulling the `cosmic-settings` binary into closures.
+          cosmicFallbackThemes = pkgs.runCommand "minos-cosmic-fallback-themes" { } ''
+            mkdir -p "$out/share"
+            cp -rL "${pkgs.cosmic-settings}/share/cosmic" "$out/share/cosmic"
+          '';
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = name;
@@ -128,7 +134,8 @@
           cargoTestFlags = [ "-p" name ];
           postFixup = ''
             wrapProgram "$out/bin/${name}" \
-              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
+              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
+              --suffix XDG_DATA_DIRS : "${cosmicFallbackThemes}/share:${pkgs.cosmic-icons}/share"
           '';
         };
 
