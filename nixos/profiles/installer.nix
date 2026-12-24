@@ -267,8 +267,16 @@ let
     TMP_PASS="$(mktemp /run/minos-luks-XXXXXX)"
     TMP_FIRSTBOOT="$(mktemp /run/minos-fb-XXXXXX)"
     chmod 0600 "$TMP_PASS" "$TMP_FIRSTBOOT"
+    STTY_SAVED=""
+    restore_tty() {
+      if [ -n "$STTY_SAVED" ] && [ -t 0 ]; then
+        stty "$STTY_SAVED" 2>/dev/null || true
+        STTY_SAVED=""
+      fi
+    }
     cleanup() {
       rc=$?
+      restore_tty
       rm -f "$TMP_PASS" "$TMP_FIRSTBOOT"
       umount /mnt/minos-install/esp 2>/dev/null || true
       umount /mnt/minos-install/state 2>/dev/null || true
@@ -307,6 +315,15 @@ let
           exit 0
           ;;
       esac
+    fi
+
+    # Never interrupt an install mid-flight: once we start touching the target disk,
+    # LUKS, and UEFI NVRAM, ignore Ctrl+C / Ctrl+\ / Ctrl+Z / SIGHUP (inherited as
+    # SIG_IGN by child processes) and disable tty signal generation until Step 5 completes.
+    trap "" INT QUIT TSTP HUP
+    if [ -t 0 ]; then
+      STTY_SAVED="$(stty -g 2>/dev/null || true)"
+      stty -isig -echo 2>/dev/null || true
     fi
 
     # 1. Partition target disk: p1 = 1 GiB FAT32 ESP (MINOS-ESP), p2 = remaining LUKS2/XFS (MINOS-STATE)
@@ -404,6 +421,14 @@ let
 
     sync
     step_done "Secure Boot staged & filesystems synced"
+
+    # Install finished safely — re-enable tty signals/echo and drain any stray keystrokes
+    # pressed during the non-interruptible phase before prompting to reboot.
+    restore_tty
+    if [ -t 0 ]; then
+      while read -r -t 0.01 -n 10000 _ 2>/dev/null; do :; done
+    fi
+    trap - INT QUIT TSTP HUP
 
     echo ""
     box_top "$C_GREEN"
