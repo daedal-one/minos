@@ -223,6 +223,7 @@ pub fn parse_gatt_chunk_total(chunk: &[u8], expected_tag: u8) -> Result<u8, Stri
 #[cfg(unix)]
 mod bluez {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Mutex as AsyncMutex;
     use zbus::{
         Array, Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Str, Type, Variant,
@@ -230,6 +231,56 @@ mod bluez {
     };
 
     type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+
+    /// Serializes all BlueZ Central connect/GATT/disconnect operations so a background
+    /// `0992` scan probe can never disconnect or race an active Quick-Start handshake.
+    static BLE_OP_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+    static BLE_PAIR_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LAST_HOST_PROBE_AT: LazyLock<Mutex<Option<Instant>>> =
+        LazyLock::new(|| Mutex::new(None));
+    static LAST_HOST_SESSION_AT: LazyLock<Mutex<Option<Instant>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    struct PairActiveGuard;
+
+    impl PairActiveGuard {
+        fn enter() -> Self {
+            BLE_PAIR_ACTIVE.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for PairActiveGuard {
+        fn drop(&mut self) {
+            BLE_PAIR_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn note_host_probe_activity() {
+        if let Ok(mut g) = LAST_HOST_PROBE_AT.lock() {
+            *g = Some(Instant::now());
+        }
+    }
+
+    fn note_host_session_activity() {
+        if let Ok(mut g) = LAST_HOST_SESSION_AT.lock() {
+            *g = Some(Instant::now());
+        }
+    }
+
+    fn host_peripheral_busy() -> bool {
+        let probe_busy = LAST_HOST_PROBE_AT
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let session_busy = LAST_HOST_SESSION_AT
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+        probe_busy || session_busy
+    }
 
     const UXP_GATT_APP_PATH: &str = "/org/minos/uxp";
     const UXP_GATT_PROFILE_PATH: &str = "/org/minos/uxp/gatt_profile";
@@ -325,6 +376,7 @@ mod bluez {
             &self,
             options: HashMap<String, OwnedVariant>,
         ) -> zbus::fdo::Result<Vec<u8>> {
+            note_host_probe_activity();
             let sock = self.agent_sock.clone();
             let offset = opt_offset(&options);
             let bytes = tokio::time::timeout(
@@ -392,6 +444,7 @@ mod bluez {
             value: Vec<u8>,
             options: HashMap<String, OwnedVariant>,
         ) -> zbus::fdo::Result<()> {
+            note_host_session_activity();
             let sock = self.agent_sock.clone();
             let peer = opt_peer_key(&options);
             let b64 = B64.encode(&value);
@@ -431,6 +484,7 @@ mod bluez {
             value: Vec<u8>,
             options: HashMap<String, OwnedVariant>,
         ) -> zbus::fdo::Result<()> {
+            note_host_session_activity();
             if value.len() < 3 {
                 return Err(zbus::fdo::Error::InvalidArgs(
                     "expected [stage, chunk_idx, session_tag]".into(),
@@ -456,6 +510,7 @@ mod bluez {
             &self,
             options: HashMap<String, OwnedVariant>,
         ) -> zbus::fdo::Result<Vec<u8>> {
+            note_host_session_activity();
             let peer = opt_peer_key(&options);
             let offset = opt_offset(&options);
             let Some((stage, idx, tag, _)) =
@@ -1173,6 +1228,35 @@ mod bluez {
         Err(msg)
     }
 
+    async fn pause_adapter_discovery(conn: &Connection) {
+        let Ok(objects) = get_managed_objects(conn).await else {
+            return;
+        };
+        for (path, ifaces) in &objects {
+            if let Some(props) = ifaces.get("org.bluez.Adapter1")
+                && prop_bool(props, "Discovering") == Some(true)
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        path.as_str(),
+                        Some("org.bluez.Adapter1"),
+                        "StopDiscovery",
+                        &(),
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn resume_adapter_discovery(conn: &Connection) {
+        if let Ok(objects) = get_managed_objects(conn).await {
+            let _ = ensure_adapter_discovering(conn, &objects).await;
+        }
+    }
+
     async fn disconnect_device_best_effort(conn: &Connection, dev_path: &str) {
         let has_le_bearer = get_managed_objects(conn)
             .await
@@ -1185,8 +1269,10 @@ mod bluez {
             .unwrap_or(false);
 
         if has_le_bearer {
+            // BlueZ `Bearer.LE1.Disconnect` uses a 2s internal `DISCONNECT_TIMER`; wait 3.5s
+            // so the disconnect completes before any subsequent connect attempt.
             let _ = tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_millis(3500),
                 conn.call_method(
                     Some("org.bluez"),
                     dev_path,
@@ -1196,33 +1282,47 @@ mod bluez {
                 ),
             )
             .await;
-            return;
-        }
-
-        // Disconnect only the UXP BLE GATT profile so we don't drop unrelated Classic audio links.
-        let res = tokio::time::timeout(
-            Duration::from_secs(2),
-            conn.call_method(
-                Some("org.bluez"),
-                dev_path,
-                Some("org.bluez.Device1"),
-                "DisconnectProfile",
-                &(BLE_QUICKSTART_SERVICE_UUID,),
-            ),
-        )
-        .await;
-        if !matches!(res, Ok(Ok(_))) {
-            let _ = tokio::time::timeout(
+        } else {
+            // Disconnect only the UXP BLE GATT profile so we don't drop unrelated Classic audio links.
+            let res = tokio::time::timeout(
                 Duration::from_secs(2),
                 conn.call_method(
                     Some("org.bluez"),
                     dev_path,
                     Some("org.bluez.Device1"),
-                    "Disconnect",
-                    &(),
+                    "DisconnectProfile",
+                    &(BLE_QUICKSTART_SERVICE_UUID,),
                 ),
             )
             .await;
+            if !matches!(res, Ok(Ok(_))) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        dev_path,
+                        Some("org.bluez.Device1"),
+                        "Disconnect",
+                        &(),
+                    ),
+                )
+                .await;
+            }
+        }
+
+        for _ in 0..4 {
+            let still_connected = get_managed_objects(conn)
+                .await
+                .ok()
+                .is_some_and(|objs| {
+                    objs.iter()
+                        .find(|(p, _)| p.as_str() == dev_path)
+                        .is_some_and(|(_, ifaces)| device_le_connected(ifaces, &objs, dev_path))
+                });
+            if !still_connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -1305,15 +1405,27 @@ mod bluez {
         Ok(())
     }
 
-    /// Exchange the messages up to the code, then wait until the user has confirmed it on both
-    /// devices and return the opened payload.
-    async fn exchange(
+    fn is_transient_ble_link_error(err: &IdentityError) -> bool {
+        let msg = err.to_string();
+        msg.contains("Not connected")
+            || msg.contains("NotConnected")
+            || msg.contains("Disconnected")
+            || msg.contains("Software caused connection abort")
+            || msg.contains("Connection reset")
+            || msg.contains("Input/output error")
+            || msg.contains("Bluetooth GATT write timed out")
+            || msg.contains("Bluetooth GATT read timed out")
+    }
+
+    /// Exchange the pre-SAS handshake messages (`hello`, `reply`, `joiner_nonce`, `host_nonce`) so
+    /// both screens display the 6-digit code. Safe to retry once on transient BLE link drop.
+    async fn handshake_until_sas(
         conn: &Connection,
         kem_req_char: &str,
         transfer_char: &str,
         begin: &QuickStartBeginReply,
         agent_sock: &Path,
-    ) -> Result<QuickStartBootstrapReply, IdentityError> {
+    ) -> Result<(), IdentityError> {
         let read = async |stage| {
             read_staged_chunks(conn, transfer_char, stage, begin.session_tag)
                 .await
@@ -1325,11 +1437,23 @@ mod bluez {
         write_chunks(conn, kem_req_char, &nonce).await?;
         let host_nonce = read(GATT_STAGE_HOST_NONCE).await?;
         quick_start_accept_host_nonce_via_socket(agent_sock, &begin.session_id, &host_nonce)?;
+        Ok(())
+    }
 
+    /// Wait until the user has confirmed the 6-digit code on both devices and return the opened
+    /// encrypted bootstrap payload.
+    async fn poll_bootstrap_payload(
+        conn: &Connection,
+        transfer_char: &str,
+        begin: &QuickStartBeginReply,
+        agent_sock: &Path,
+    ) -> Result<QuickStartBootstrapReply, IdentityError> {
         // `uxp-agent` ends the session after two minutes, or when the user says the codes differ.
         loop {
             tokio::time::sleep(Duration::from_millis(750)).await;
-            let frame = read(GATT_STAGE_PAYLOAD).await?;
+            let frame = read_staged_chunks(conn, transfer_char, GATT_STAGE_PAYLOAD, begin.session_tag)
+                .await
+                .map_err(IdentityError::Invite)?;
             let reply =
                 quick_start_open_bootstrap_via_socket(agent_sock, &begin.session_id, &frame)?;
             match reply.status.as_str() {
@@ -1349,24 +1473,31 @@ mod bluez {
         }
     }
 
-    pub async fn scan_and_submit_candidates(agent_sock: &Path) -> Vec<PairingCandidate> {
-        let Ok(conn) = ensure_scan_session().await else {
+    async fn scan_and_submit_candidates_locked(
+        conn: &Connection,
+        agent_sock: &Path,
+        allow_during_pair_init: bool,
+    ) -> Vec<PairingCandidate> {
+        if !allow_during_pair_init && BLE_PAIR_ACTIVE.load(Ordering::Acquire) {
             return Vec::new();
-        };
-        let Ok(mut objects) = get_managed_objects(&conn).await else {
+        }
+        let Ok(mut objects) = get_managed_objects(conn).await else {
             // Reset cached D-Bus connection if system bus restarted.
             let _ = ACTIVE_SCAN_SESSION.lock().await.take();
             return Vec::new();
         };
-        let Some(adapter_str) = ensure_adapter_discovering(&conn, &objects).await else {
+        let Some(adapter_str) = ensure_adapter_discovering(conn, &objects).await else {
             return Vec::new();
         };
-        ensure_host_peripheral_registered(&conn, &adapter_str, &objects, agent_sock).await;
+        ensure_host_peripheral_registered(conn, &adapter_str, &objects, agent_sock).await;
 
         let mut uxp_devs = find_uxp_device_paths(&objects);
         if uxp_devs.is_empty() {
             tokio::time::sleep(Duration::from_millis(1200)).await;
-            if let Ok(refreshed) = get_managed_objects(&conn).await {
+            if !allow_during_pair_init && BLE_PAIR_ACTIVE.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            if let Ok(refreshed) = get_managed_objects(conn).await {
                 objects = refreshed;
                 uxp_devs = find_uxp_device_paths(&objects);
             }
@@ -1374,24 +1505,42 @@ mod bluez {
 
         let mut found = Vec::new();
         for (dev_path, was_le_connected) in uxp_devs {
+            if !allow_during_pair_init && BLE_PAIR_ACTIVE.load(Ordering::Acquire) {
+                break;
+            }
+            let now = now_unix();
             if let Ok(cache) = BLE_BEACON_CACHE.lock()
                 && let Some((cached_opt, ts)) = cache.get(&dev_path)
-                && ts.elapsed() < Duration::from_secs(10)
             {
-                if let Some(cand) = cached_opt.clone() {
-                    let _ = submit_pairing_candidate_via_socket(agent_sock, &cand);
-                    found.push(cand);
+                let cache_valid = match cached_opt {
+                    // Valid open Pairing Mode beacons stay cached for 45s (up to expiry) so
+                    // background scans don't churn the shared BLE ACL link every 10s.
+                    Some(c) => ts.elapsed() < Duration::from_secs(45) && c.expires_at > now + 2,
+                    None => ts.elapsed() < Duration::from_secs(6),
+                };
+                if cache_valid {
+                    if let Some(mut cand) = cached_opt.clone() {
+                        cand.last_seen = now;
+                        let _ = submit_pairing_candidate_via_socket(agent_sock, &cand);
+                        found.push(cand);
+                    }
+                    continue;
                 }
+            }
+
+            // Avoid colliding on the shared BLE controller link right while a remote peer is
+            // probing or running Quick-Start against our local GATT server.
+            if !allow_during_pair_init && host_peripheral_busy() {
                 continue;
             }
 
-            let Ok(resolved_objs) = connect_and_resolve_gatt(&conn, &dev_path).await else {
+            let Ok(resolved_objs) = connect_and_resolve_gatt(conn, &dev_path).await else {
                 continue;
             };
             let cand_opt = if let Some(beacon_char) =
                 find_gatt_char_path(&resolved_objs, &dev_path, BLE_CHAR_BEACON_INFO_UUID)
             {
-                match gatt_read_value(&conn, &beacon_char).await {
+                match gatt_read_value(conn, &beacon_char).await {
                     Ok(raw) => parse_ble_beacon_candidate(&raw, now_unix()),
                     Err(e) => {
                         eprintln!("[ble-quickstart] {dev_path}: beacon 0992 read failed: {e}");
@@ -1402,10 +1551,9 @@ mod bluez {
                 None
             };
 
-            // Release the BLE link immediately after reading `0992` so both devices remain freely
-            // connectable from either direction when the user clicks "Pair".
-            if !was_le_connected {
-                disconnect_device_best_effort(&conn, &dev_path).await;
+            // Release the BLE link immediately after reading `0992` (unless a pairing join just started).
+            if !was_le_connected && (allow_during_pair_init || !BLE_PAIR_ACTIVE.load(Ordering::Acquire)) {
+                disconnect_device_best_effort(conn, &dev_path).await;
             }
 
             if let Ok(mut cache) = BLE_BEACON_CACHE.lock() {
@@ -1422,72 +1570,156 @@ mod bluez {
         found
     }
 
+    pub async fn scan_and_submit_candidates(agent_sock: &Path) -> Vec<PairingCandidate> {
+        if BLE_PAIR_ACTIVE.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(_op_guard) = BLE_OP_LOCK.try_lock() else {
+            return Vec::new();
+        };
+        let Ok(conn) = ensure_scan_session().await else {
+            return Vec::new();
+        };
+        scan_and_submit_candidates_locked(&conn, agent_sock, false).await
+    }
+
     pub async fn run_join_flow(
         host_device_id: &str,
         joiner_device_name: Option<&str>,
         agent_sock: &Path,
     ) -> Result<serde_json::Value, IdentityError> {
+        let _pair_guard = PairActiveGuard::enter();
         let map_err = |msg: String| IdentityError::Invite(msg);
 
         let conn = match ensure_scan_session().await {
             Ok(c) => c,
             Err(_) => system_bus().await.map_err(map_err)?,
         };
-        let mut dev_path = BLE_DEVICE_PATHS
-            .lock()
-            .ok()
-            .and_then(|m| m.get(host_device_id).cloned());
-        if dev_path.is_none() {
-            let _ = scan_and_submit_candidates(agent_sock).await;
-            dev_path = BLE_DEVICE_PATHS
+
+        // Wait for any in-flight background scan probe + disconnect to finish completely.
+        let bootstrap = {
+            let _op_guard = BLE_OP_LOCK.lock().await;
+
+            let mut dev_path = BLE_DEVICE_PATHS
                 .lock()
                 .ok()
                 .and_then(|m| m.get(host_device_id).cloned());
-        }
-        let dev_path = dev_path.ok_or_else(|| {
-            IdentityError::Invite("Bluetooth device is out of range or closed Pairing Mode.".into())
-        })?;
-
-        let objects = connect_and_resolve_gatt(&conn, &dev_path)
-            .await
-            .map_err(map_err)?;
-
-        let Some(kem_req_char) = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
-        else {
-            disconnect_device_best_effort(&conn, &dev_path).await;
-            return Err(IdentityError::Invite(
-                "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
-            ));
-        };
-        let Some(transfer_char) = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_TRANSFER_UUID)
-        else {
-            disconnect_device_best_effort(&conn, &dev_path).await;
-            return Err(IdentityError::Invite(
-                "Remote device missing Quick-Start transfer characteristic.".into(),
-            ));
-        };
-
-        let begin = match quick_start_begin_via_socket(agent_sock, host_device_id, joiner_device_name)
-        {
-            Ok(b) => b,
-            Err(e) => {
-                disconnect_device_best_effort(&conn, &dev_path).await;
-                return Err(e);
+            if dev_path.is_none() {
+                let _ = scan_and_submit_candidates_locked(&conn, agent_sock, true).await;
+                dev_path = BLE_DEVICE_PATHS
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(host_device_id).cloned());
             }
-        };
+            let Some(dev_path) = dev_path else {
+                resume_adapter_discovery(&conn).await;
+                return Err(IdentityError::Invite(
+                    "Bluetooth device is out of range or closed Pairing Mode.".into(),
+                ));
+            };
 
-        let exchanged = exchange(&conn, &kem_req_char, &transfer_char, &begin, agent_sock).await;
-        let bootstrap = match exchanged {
-            Ok(b) => b,
-            Err(e) => {
-                quick_start_cancel_via_socket(agent_sock);
-                disconnect_device_best_effort(&conn, &dev_path).await;
-                return Err(e);
+            // Pause active LE scanning during GATT connection & chunk writes to eliminate
+            // 2.4 GHz combo-controller scan/connect contention.
+            pause_adapter_discovery(&conn).await;
+
+            let mut active_session: Option<(String, QuickStartBeginReply)> = None;
+            let mut last_handshake_err: Option<IdentityError> = None;
+
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                }
+                let objects = match connect_and_resolve_gatt(&conn, &dev_path).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let err = map_err(e);
+                        if attempt == 0 {
+                            disconnect_device_best_effort(&conn, &dev_path).await;
+                            last_handshake_err = Some(err);
+                            continue;
+                        }
+                        resume_adapter_discovery(&conn).await;
+                        return Err(err);
+                    }
+                };
+
+                let Some(kem_req_char) =
+                    find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
+                else {
+                    disconnect_device_best_effort(&conn, &dev_path).await;
+                    resume_adapter_discovery(&conn).await;
+                    return Err(IdentityError::Invite(
+                        "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
+                    ));
+                };
+                let Some(transfer_char) =
+                    find_gatt_char_path(&objects, &dev_path, BLE_CHAR_TRANSFER_UUID)
+                else {
+                    disconnect_device_best_effort(&conn, &dev_path).await;
+                    resume_adapter_discovery(&conn).await;
+                    return Err(IdentityError::Invite(
+                        "Remote device missing Quick-Start transfer characteristic.".into(),
+                    ));
+                };
+
+                let begin = match quick_start_begin_via_socket(
+                    agent_sock,
+                    host_device_id,
+                    joiner_device_name,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        disconnect_device_best_effort(&conn, &dev_path).await;
+                        resume_adapter_discovery(&conn).await;
+                        return Err(e);
+                    }
+                };
+
+                match handshake_until_sas(&conn, &kem_req_char, &transfer_char, &begin, agent_sock)
+                    .await
+                {
+                    Ok(()) => {
+                        active_session = Some((transfer_char, begin));
+                        break;
+                    }
+                    Err(e) => {
+                        quick_start_cancel_via_socket(agent_sock);
+                        disconnect_device_best_effort(&conn, &dev_path).await;
+                        if attempt == 0 && is_transient_ble_link_error(&e) {
+                            eprintln!(
+                                "[ble-quickstart] {dev_path}: transient link drop during handshake ({e}); retrying once"
+                            );
+                            last_handshake_err = Some(e);
+                            continue;
+                        }
+                        resume_adapter_discovery(&conn).await;
+                        return Err(e);
+                    }
+                }
             }
-        };
 
-        // Release active BLE link + scanning before Wi-Fi association to avoid 2.4 GHz coexistence contention.
-        disconnect_device_best_effort(&conn, &dev_path).await;
+            let Some((transfer_char, begin)) = active_session else {
+                resume_adapter_discovery(&conn).await;
+                return Err(last_handshake_err.unwrap_or_else(|| {
+                    IdentityError::Invite("Bluetooth Quick-Start handshake failed.".into())
+                }));
+            };
+
+            let bootstrap =
+                match poll_bootstrap_payload(&conn, &transfer_char, &begin, agent_sock).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        quick_start_cancel_via_socket(agent_sock);
+                        disconnect_device_best_effort(&conn, &dev_path).await;
+                        resume_adapter_discovery(&conn).await;
+                        return Err(e);
+                    }
+                };
+
+            // Release active BLE link + scanning before Wi-Fi association to avoid 2.4 GHz coexistence contention.
+            disconnect_device_best_effort(&conn, &dev_path).await;
+            bootstrap
+        };
         stop_discovery_best_effort().await;
 
         store_ble_owner_hint(
@@ -1574,48 +1806,89 @@ mod bluez {
             return run_join_flow(&candidate.device_id, joiner_device_name, agent_sock).await;
         }
 
+        let _pair_guard = PairActiveGuard::enter();
         let snap = snap_opt.unwrap();
         let map_err = |msg: String| IdentityError::Invite(msg);
         let conn = match ensure_scan_session().await {
             Ok(c) => c,
             Err(_) => system_bus().await.map_err(map_err)?,
         };
-        let mut dev_path = BLE_DEVICE_PATHS
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&candidate.device_id).cloned());
-        if dev_path.is_none() {
-            let _ = scan_and_submit_candidates(agent_sock).await;
-            dev_path = BLE_DEVICE_PATHS
+
+        {
+            let _op_guard = BLE_OP_LOCK.lock().await;
+            let mut dev_path = BLE_DEVICE_PATHS
                 .lock()
                 .ok()
                 .and_then(|m| m.get(&candidate.device_id).cloned());
+            if dev_path.is_none() {
+                let _ = scan_and_submit_candidates_locked(&conn, agent_sock, true).await;
+                dev_path = BLE_DEVICE_PATHS
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&candidate.device_id).cloned());
+            }
+            let Some(dev_path) = dev_path else {
+                resume_adapter_discovery(&conn).await;
+                return Err(IdentityError::Invite(
+                    "Bluetooth device is out of range or closed Pairing Mode.".into(),
+                ));
+            };
+
+            pause_adapter_discovery(&conn).await;
+
+            let nudge = BleNudgeWire {
+                v: 1,
+                nudge_host_id: snap.device_id.clone(),
+                nudge_host_name: snap.device_name.chars().take(40).collect(),
+            };
+            let nudge_bytes =
+                serde_json::to_vec(&nudge).map_err(|e| IdentityError::Format(e.to_string()))?;
+
+            let mut nudge_err: Option<IdentityError> = None;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                }
+                let objects = match connect_and_resolve_gatt(&conn, &dev_path).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        disconnect_device_best_effort(&conn, &dev_path).await;
+                        nudge_err = Some(map_err(e));
+                        continue;
+                    }
+                };
+                let Some(kem_req_char) =
+                    find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
+                else {
+                    disconnect_device_best_effort(&conn, &dev_path).await;
+                    resume_adapter_discovery(&conn).await;
+                    return Err(IdentityError::Invite(
+                        "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
+                    ));
+                };
+                let write_res = gatt_write_value(&conn, &kem_req_char, &nudge_bytes).await;
+                disconnect_device_best_effort(&conn, &dev_path).await;
+                match write_res {
+                    Ok(()) => {
+                        nudge_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let err = map_err(e);
+                        if attempt == 0 && is_transient_ble_link_error(&err) {
+                            nudge_err = Some(err);
+                            continue;
+                        }
+                        resume_adapter_discovery(&conn).await;
+                        return Err(err);
+                    }
+                }
+            }
+            if let Some(err) = nudge_err {
+                resume_adapter_discovery(&conn).await;
+                return Err(err);
+            }
         }
-        let dev_path = dev_path.ok_or_else(|| {
-            IdentityError::Invite("Bluetooth device is out of range or closed Pairing Mode.".into())
-        })?;
-
-        let objects = connect_and_resolve_gatt(&conn, &dev_path)
-            .await
-            .map_err(map_err)?;
-        let Some(kem_req_char) = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
-        else {
-            disconnect_device_best_effort(&conn, &dev_path).await;
-            return Err(IdentityError::Invite(
-                "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
-            ));
-        };
-
-        let nudge = BleNudgeWire {
-            v: 1,
-            nudge_host_id: snap.device_id.clone(),
-            nudge_host_name: snap.device_name.chars().take(40).collect(),
-        };
-        let nudge_bytes =
-            serde_json::to_vec(&nudge).map_err(|e| IdentityError::Format(e.to_string()))?;
-        let write_res = gatt_write_value(&conn, &kem_req_char, &nudge_bytes).await;
-        disconnect_device_best_effort(&conn, &dev_path).await;
-        write_res.map_err(map_err)?;
 
         // Wait for the nudged peer to connect back to our BLE `QuickStartHost`, confirm the
         // 6-digit SAS code on both screens, and complete Phase-2 QUIC enrolment onto us.

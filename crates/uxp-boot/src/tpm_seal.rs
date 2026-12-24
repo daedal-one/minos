@@ -156,6 +156,99 @@ pub struct SealInputs {
     pub rescue: bool,
 }
 
+/// `EFI_OS_INDICATIONS_BOOT_TO_FW_UI` (`0x0000000000000001`) and standard NVRAM variable
+/// attributes (`NV | BS | RT` = `0x07`).
+const EFI_OS_INDICATIONS_BOOT_TO_FW_UI: u64 = 0x0000_0000_0000_0001;
+const EFI_VAR_NV_BS_RT: u32 = 0x0000_0007;
+
+#[cfg(target_os = "linux")]
+fn clear_efivar_immutable_flag(path: &Path) {
+    use std::os::unix::io::AsRawFd;
+    const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
+    // Linux `FS_IOC_GETFLAGS` (`_IOR('f', 1, long)`) and `FS_IOC_SETFLAGS` (`_IOW('f', 2, long)`)
+    #[cfg(target_pointer_width = "64")]
+    const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+    #[cfg(target_pointer_width = "64")]
+    const FS_IOC_SETFLAGS: libc::c_ulong = 0x4008_6602;
+    #[cfg(target_pointer_width = "32")]
+    const FS_IOC_GETFLAGS: libc::c_ulong = 0x8004_6601;
+    #[cfg(target_pointer_width = "32")]
+    const FS_IOC_SETFLAGS: libc::c_ulong = 0x4004_6602;
+
+    let Ok(file) = fs::OpenOptions::new().read(true).open(path) else {
+        return;
+    };
+    let mut flags: libc::c_long = 0;
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS as _, &mut flags) };
+    if rc == 0 && (flags & FS_IMMUTABLE_FL) != 0 {
+        let mut cleared = flags & !FS_IMMUTABLE_FL;
+        unsafe {
+            let _ = libc::ioctl(file.as_raw_fd(), FS_IOC_SETFLAGS as _, &mut cleared);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear_efivar_immutable_flag(_path: &Path) {}
+
+/// Write `EFI_OS_INDICATIONS_BOOT_TO_FW_UI` (`0x01`) into UEFI `OsIndications` inside `efivars`
+/// so the next reboot opens the UEFI Firmware Setup UI directly, even from `systemd-initrd` where
+/// `systemd-logind` is not running and existing `efivarfs` entries carry `FS_IMMUTABLE_FL`.
+///
+/// Returns `Ok(true)` if `OsIndications` was written, or `Ok(false)` if firmware explicitly reports
+/// `EFI_OS_INDICATIONS_BOOT_TO_FW_UI` unsupported in `OsIndicationsSupported`.
+pub fn request_firmware_setup_on_next_boot(efivars: &Path) -> Result<bool, BootError> {
+    let supported_path = efivars.join(format!("OsIndicationsSupported-{EFI_GLOBAL}"));
+    if let Ok(raw) = fs::read(&supported_path)
+        && raw.len() >= 12
+    {
+        let supported = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        if (supported & EFI_OS_INDICATIONS_BOOT_TO_FW_UI) == 0 {
+            return Ok(false);
+        }
+    }
+
+    let ind_path = efivars.join(format!("OsIndications-{EFI_GLOBAL}"));
+    let mut attrs = EFI_VAR_NV_BS_RT;
+    let mut value: u64 = 0;
+    if ind_path.exists() {
+        if let Ok(existing) = fs::read(&ind_path)
+            && existing.len() >= 12
+        {
+            let prev_attrs = u32::from_le_bytes(existing[0..4].try_into().unwrap());
+            if prev_attrs != 0 {
+                attrs = prev_attrs;
+            }
+            value = u64::from_le_bytes(existing[4..12].try_into().unwrap());
+        }
+        clear_efivar_immutable_flag(&ind_path);
+    }
+    value |= EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
+
+    let mut payload = [0u8; 12];
+    payload[0..4].copy_from_slice(&attrs.to_le_bytes());
+    payload[4..12].copy_from_slice(&value.to_le_bytes());
+
+    // Linux `efivarfs` requires the entire 4-byte attribute header + value in a single `write(2)`.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&ind_path)
+        .map_err(|e| BootError::io(&ind_path, e))?;
+    let written = file
+        .write(&payload)
+        .map_err(|e| BootError::io(&ind_path, e))?;
+    if written != payload.len() {
+        return Err(BootError::Command(format!(
+            "short write to {}: {written}/12 bytes",
+            ind_path.display()
+        )));
+    }
+    let _ = file.sync_all();
+    Ok(true)
+}
+
 /// What the firmware and the TPM offer, checked before the disk is written or unlocked.
 /// `setup_mode`: for the installer, which needs the firmware ready to take new keys.
 pub fn check_platform(vars: &EfiVars, tpm2: bool, setup_mode: bool) -> Result<(), &'static str> {
@@ -823,5 +916,44 @@ mod tests {
         assert_eq!(r.transition_key, TransitionKey::Absent);
         assert!(!f.luks.tpm);
         assert!(f.vault().tpm2_sealed);
+    }
+
+    #[test]
+    fn request_firmware_setup_writes_os_indications_and_preserves_existing_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup_path = dir
+            .path()
+            .join(format!("OsIndicationsSupported-{EFI_GLOBAL}"));
+        let ind_path = dir.path().join(format!("OsIndications-{EFI_GLOBAL}"));
+
+        // Firmware explicitly reports bit 0 unsupported -> returns Ok(false) without writing.
+        let mut sup_zero = [0u8; 12];
+        sup_zero[0..4].copy_from_slice(&EFI_VAR_NV_BS_RT.to_le_bytes());
+        fs::write(&sup_path, sup_zero).unwrap();
+        assert!(!request_firmware_setup_on_next_boot(dir.path()).unwrap());
+        assert!(!ind_path.exists());
+
+        // Firmware supports BOOT_TO_FW_UI (0x01) and already has bit 0x04 set in OsIndications.
+        let mut sup_ok = [0u8; 12];
+        sup_ok[0..4].copy_from_slice(&EFI_VAR_NV_BS_RT.to_le_bytes());
+        sup_ok[4..12].copy_from_slice(&0x05u64.to_le_bytes());
+        fs::write(&sup_path, sup_ok).unwrap();
+
+        let mut prev_ind = [0u8; 12];
+        prev_ind[0..4].copy_from_slice(&EFI_VAR_NV_BS_RT.to_le_bytes());
+        prev_ind[4..12].copy_from_slice(&0x04u64.to_le_bytes());
+        fs::write(&ind_path, prev_ind).unwrap();
+
+        assert!(request_firmware_setup_on_next_boot(dir.path()).unwrap());
+        let written = fs::read(&ind_path).unwrap();
+        assert_eq!(written.len(), 12);
+        assert_eq!(
+            u32::from_le_bytes(written[0..4].try_into().unwrap()),
+            EFI_VAR_NV_BS_RT
+        );
+        assert_eq!(
+            u64::from_le_bytes(written[4..12].try_into().unwrap()),
+            0x05u64
+        );
     }
 }

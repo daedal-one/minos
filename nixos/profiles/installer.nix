@@ -419,8 +419,16 @@ let
     SB_OUT="$(uxp-boot init-device-sb "''${SB_ARGS[@]}" --enroll-nvram 2>&1 | tee -a "$INSTALL_LOG")"
     SB_POSTURE="$(printf '%s\n' "$SB_OUT" | sed -n 's/^secure_boot_posture=\([^ ]*\).*/\1/p' | tail -n1 || true)"
 
+    # Unmount and close the installed NVMe filesystems *before* prompting so the target disk is
+    # 100% flushed and clean even if the user unplugs the USB stick or powers off immediately.
     sync
-    step_done "Secure Boot staged & filesystems synced"
+    umount /mnt/minos-install/esp
+    umount /mnt/minos-install/state
+    cryptsetup close minos-install-state
+    rm -f "$TMP_PASS" "$TMP_FIRSTBOOT"
+    sync
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    step_done "Secure Boot staged & target disk cleanly unmounted"
 
     # Install finished safely — re-enable tty signals/echo and drain any stray keystrokes
     # pressed during the non-interruptible phase before prompting to reboot.
@@ -450,10 +458,23 @@ let
     echo ""
 
     if [ "$AUTO_REBOOT" -eq 1 ] && [ "$ASSUME_YES" -ne 1 ]; then
-      printf "%sUnplug the USB installer stick and press Enter to reboot%s (or type 's' for shell): " "$C_CYAN" "$C_RESET"
+      printf "%sPress Enter to reboot (remove the USB stick once the screen turns off)%s, or type 's' for shell: " "$C_CYAN" "$C_RESET"
       read -r post_action
       if [ "$post_action" != "s" ] && [ "$post_action" != "S" ]; then
-        systemctl reboot
+        # If the USB stick is still attached, perform a normal systemd reboot; if the user already
+        # pulled the live USB stick, reboot directly via kernel sysrq using shell builtins only so
+        # no SquashFS `/nix/store` block reads (-EIO / -5) occur.
+        if [ -r /nix/.ro-store ] && head -c 1 /run/current-system/sw/bin/systemctl >/dev/null 2>&1; then
+          systemctl reboot 2>/dev/null || {
+            printf 's\n' > /proc/sysrq-trigger 2>/dev/null || true
+            printf 'u\n' > /proc/sysrq-trigger 2>/dev/null || true
+            printf 'b\n' > /proc/sysrq-trigger 2>/dev/null || true
+          }
+        else
+          printf 's\n' > /proc/sysrq-trigger 2>/dev/null || true
+          printf 'u\n' > /proc/sysrq-trigger 2>/dev/null || true
+          printf 'b\n' > /proc/sysrq-trigger 2>/dev/null || true
+        fi
       fi
     fi
   '';

@@ -36,9 +36,15 @@ let
     exit "$rc"
   '';
 
+  cosmicFallbackThemes = pkgs.runCommand "minos-firstboot-cosmic-themes" { } ''
+    mkdir -p "$out/share"
+    cp -rL "${pkgs.cosmic-settings}/share/cosmic" "$out/share/cosmic"
+  '';
+
   minosFirstbootSession = pkgs.writeShellScript "minos-firstboot-session" ''
     export XDG_SESSION_TYPE=wayland
     export XCURSOR_THEME="''${XCURSOR_THEME:-Pop}"
+    export XDG_DATA_DIRS="${cosmicFallbackThemes}/share:${pkgs.cosmic-icons}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
     export PATH="${
       lib.makeBinPath (
         [
@@ -57,8 +63,10 @@ let
 
     UXP_DIR="/run/minos-setup/home/uxp"
     SHARE_DIR="/run/minos-setup/home/share"
-    mkdir -p "$UXP_DIR" "$SHARE_DIR" /run/minos-setup/home/.config/minos
-    chmod 0700 "$UXP_DIR" "$SHARE_DIR" /run/minos-setup/home/.config/minos
+    COSMIC_MODE_DIR="/run/minos-setup/home/.config/cosmic/com.system76.CosmicTheme.Mode/v1"
+    mkdir -p "$UXP_DIR" "$SHARE_DIR" /run/minos-setup/home/.config/minos "$COSMIC_MODE_DIR"
+    chmod 0700 "$UXP_DIR" "$SHARE_DIR" /run/minos-setup/home/.config/minos /run/minos-setup/home/.config
+    printf 'true' > "$COSMIC_MODE_DIR/is_dark"
     export UXP_CONFIG_DIR="$UXP_DIR"
     export UXP_SHARE_DIR="$SHARE_DIR"
     export UXP_AGENT_SOCKET="$UXP_DIR/uxp-agent.sock"
@@ -82,7 +90,9 @@ let
       AGENT_PID="$!"
     ''}
 
-    ${pkgs.dbus}/bin/dbus-run-session ${pkgs.cosmic-comp}/bin/cosmic-comp ${minosFirstbootGui}/bin/minos-firstboot-gui
+    # Route compositor & GUI output to the systemd journal instead of `/dev/tty1` so VT1 stays silent.
+    ${pkgs.systemd}/bin/systemd-cat -t minos-firstboot \
+      ${pkgs.dbus}/bin/dbus-run-session ${pkgs.cosmic-comp}/bin/cosmic-comp ${minosFirstbootGui}/bin/minos-firstboot-gui
   '';
 
   # Sealing policy and first-boot key cleanup live in `uxp-boot tpm2-seal` (unit-tested there).
@@ -299,7 +309,11 @@ in
         DefaultDependencies = false;
         ConditionKernelCommandLine = "!minos.rescue=1";
       };
-      path = [ pkgs.util-linux pkgs.coreutils ];
+      path = [
+        pkgs.util-linux
+        pkgs.coreutils
+        config.boot.initrd.systemd.package
+      ] ++ lib.optional config.boot.plymouth.enable config.boot.plymouth.package;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -310,10 +324,21 @@ in
       script = ''
         mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || true
         ${bootBin} check-platform && exit 0
-        /bin/plymouth quit 2>/dev/null || true
-        echo "Your data is safe. The firmware settings open in two minutes."
-        sleep 120
-        /bin/systemctl --force reboot --firmware-setup || /bin/systemctl --force reboot
+        plymouth quit --wait 2>/dev/null || plymouth quit 2>/dev/null || true
+        echo ""
+        if ${bootBin} prepare-firmware-setup 2>/dev/null; then
+          echo "Your data is safe (disk remained locked)."
+          echo "Press Enter to open UEFI Firmware Settings now (restarting automatically in 10s)..."
+        else
+          echo "Your data is safe (disk remained locked)."
+          echo "Press Enter to restart now and enable Secure Boot in UEFI Firmware Settings (restarting in 10s)..."
+        fi
+        rc=0
+        read -r -t 10 </dev/console 2>/dev/null || rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then
+          sleep 10
+        fi
+        systemctl reboot --firmware-setup 2>/dev/null || systemctl reboot 2>/dev/null || systemctl --force reboot
         sleep infinity
       '';
     };
@@ -611,6 +636,10 @@ in
       # System UIDs are reassigned on each boot of a tmpfs root and may move between releases.
       script = ''
         install -d -m 0750 /mnt/state/cosmic-greeter
+        install -d -m 0750 /mnt/state/cosmic-greeter/.config/cosmic/com.system76.CosmicTheme.Mode/v1
+        if [ ! -e /mnt/state/cosmic-greeter/.config/cosmic/com.system76.CosmicTheme.Mode/v1/is_dark ]; then
+          printf 'true' > /mnt/state/cosmic-greeter/.config/cosmic/com.system76.CosmicTheme.Mode/v1/is_dark
+        fi
         chown -R cosmic-greeter:cosmic-greeter /mnt/state/cosmic-greeter
       '';
     };

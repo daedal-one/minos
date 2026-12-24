@@ -187,10 +187,12 @@ index 65d84be..f1155af 100644
  
  	database = btd_adapter_get_database(dev->adapter);
  
-@@ -7210,6 +7335,17 @@ void device_set_paired(struct btd_device *dev, uint8_t bdaddr_type)
- 
- 	state->paired = true;
- 
+@@ -7213,7 +7338,18 @@ void device_set_paired(struct btd_device *dev, uint8_t bdaddr_type)
+ 	if (bdaddr_type == BDADDR_BREDR)
+ 		btd_bearer_paired(dev->bredr);
+ 	else
+ 		btd_bearer_paired(dev->le);
++
 +	if (dev->att)
 +		bt_att_set_auto_security(dev->att, true);
 +	if (dev->uuids) {
@@ -201,10 +203,9 @@ index 65d84be..f1155af 100644
 +	}
 +	if (dev->client && bt_gatt_client_is_ready(dev->client))
 +		device_add_gatt_services(dev);
-+
- 	if (bdaddr_type == BDADDR_BREDR)
- 		btd_bearer_paired(dev->bredr);
- 	else
+ 
+ 	/* If the other bearer state was already true we don't need to
+ 	 * send any property signals.
 diff --git a/src/shared/att.c b/src/shared/att.c
 index 3d3c8cf..03bab87 100644
 --- a/src/shared/att.c
@@ -263,3 +264,50 @@ index ba1f846..a9ab17e 100644
  void bt_att_set_enc_key_size(struct bt_att *att, uint8_t enc_size);
  
  bool bt_att_set_local_key(struct bt_att *att, uint8_t sign_key[16],
+diff --git a/src/bearer.c b/src/bearer.c
+--- a/src/bearer.c
++++ b/src/bearer.c
+@@ -115,6 +115,19 @@ static DBusMessage *bearer_connect(DBusConnection *conn, DBusMessage *msg,
+ 	struct btd_bearer *bearer = user_data;
+ 	struct btd_device *device = bearer->device;
+ 	int err;
++
++	if (bearer->disconn_timer) {
++		timeout_remove(bearer->disconn_timer);
++		bearer->disconn_timer = 0;
++
++		while (!queue_isempty(bearer->disconnects)) {
++			DBusMessage *dmsg = queue_pop_head(bearer->disconnects);
++			DBusMessage *reply = btd_error_failed(dmsg, "Canceled");
++
++			g_dbus_send_message(btd_get_dbus_connection(), reply);
++			dbus_message_unref(dmsg);
++		}
++	}
+ 
+ 	if (btd_device_bdaddr_type_connected(device, bearer->type)) {
+ 		if (msg)
+@@ -315,6 +328,11 @@ void btd_bearer_destroy(struct btd_bearer *bearer)
+ 	if (!bearer)
+ 		return;
+ 
++	if (bearer->disconn_timer) {
++		timeout_remove(bearer->disconn_timer);
++		bearer->disconn_timer = 0;
++	}
++
+ 	if (!bearer->path) {
+ 		bearer_free(bearer);
+ 		return;
+@@ -390,6 +408,11 @@ void btd_bearer_disconnected(struct btd_bearer *bearer, uint8_t reason)
+ 	if (!bearer || !bearer->path)
+ 		return;
+ 
++	if (bearer->disconn_timer) {
++		timeout_remove(bearer->disconn_timer);
++		bearer->disconn_timer = 0;
++	}
++
+ 	if (!btd_device_is_connected(bearer->device))
+ 		device_disconnect_watches_callback(bearer->device);
+ 

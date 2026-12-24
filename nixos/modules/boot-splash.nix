@@ -35,15 +35,29 @@ in
       "quiet"
       "splash"
       "rd.systemd.show_status=auto"
+      "systemd.show_status=auto"
       "rd.udev.log_level=3"
       "udev.log_level=3"
       "vt.global_cursor_default=0"
     ];
 
-    # Ensure Plymouth releases DRM master before greetd launches cosmic-comp.
+    # Retain the final rendered Daedal splash frame in the DRM framebuffer when Plymouth
+    # releases DRM master so `greetd` -> `cosmic-comp` transitions without flashing a text VT.
+    systemd.services.plymouth-quit.serviceConfig.ExecStart = [
+      ""
+      "-${config.boot.plymouth.package}/bin/plymouth quit --retain-splash"
+    ];
+
+    # Ensure Plymouth releases DRM master (with splash pixels retained) before greetd launches cosmic-comp.
     systemd.services.greetd = lib.mkIf config.services.greetd.enable {
-      after = [ "plymouth-quit.service" ];
-      wants = [ "plymouth-quit.service" ];
+      after = [
+        "plymouth-quit.service"
+        "plymouth-quit-wait.service"
+      ];
+      wants = [
+        "plymouth-quit.service"
+        "plymouth-quit-wait.service"
+      ];
     };
   };
 }
