@@ -20,8 +20,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    boot.initrd.systemd.enable = lib.mkDefault true;
-
     boot.plymouth = {
       enable = true;
       theme = daedalTheme.themeName;
@@ -33,7 +31,6 @@ in
     # Silent boot so the UEFI framebuffer stays clean until Plymouth takes over;
     # pressing Esc switches Plymouth to the live console details view.
     boot.consoleLogLevel = lib.mkDefault 3;
-    boot.initrd.verbose = lib.mkDefault false;
     boot.kernelParams = [
       "quiet"
       "splash"
