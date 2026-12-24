@@ -13,6 +13,7 @@ in
   networking.hostName = "minos-desktop";
 
   # Full COSMIC desktop + MinOS UXP + binaries
+  minos.bootSplash.enable = lib.mkDefault true;
   minos.cosmic.enable = true;
   minos.uxp.enable = true;
   minos.uxp.fabric = {

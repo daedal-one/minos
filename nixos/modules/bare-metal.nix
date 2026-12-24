@@ -310,6 +310,7 @@ in
       script = ''
         mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || true
         ${bootBin} check-platform && exit 0
+        /bin/plymouth quit 2>/dev/null || true
         echo "Your data is safe. The firmware settings open in two minutes."
         sleep 120
         /bin/systemctl --force reboot --firmware-setup || /bin/systemctl --force reboot

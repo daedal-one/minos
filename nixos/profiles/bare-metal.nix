@@ -55,6 +55,8 @@ in
     enableRescueUki = lib.mkDefault true;
   };
 
+  minos.bootSplash.enable = lib.mkDefault true;
+
   minos.updates = {
     enable = lib.mkDefault true;
   };
