@@ -14,17 +14,19 @@
 use crate::firstboot_net::{connect_wifi_network, query_network_summary};
 use crate::uxp_identity::{
     IdentityError, PairingCandidate, QuickStartBeginReply, QuickStartBootstrapReply,
-    join_via_agent_socket_preconfirmed, quick_start_accept_host_nonce_via_socket,
-    quick_start_accept_reply_via_socket, quick_start_begin_via_socket,
-    quick_start_cancel_via_socket, quick_start_open_bootstrap_via_socket,
+    join_via_agent_socket_preconfirmed, pairing_snapshot_via_socket,
+    quick_start_accept_host_nonce_via_socket, quick_start_accept_reply_via_socket,
+    quick_start_begin_via_socket, quick_start_cancel_via_socket, quick_start_host_read_via_socket,
+    quick_start_host_write_via_socket, quick_start_open_bootstrap_via_socket,
     sanitize_mirrored_real_name, sanitize_mirrored_username, submit_pairing_candidate_via_socket,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const BLE_QUICKSTART_SERVICE_UUID: &str = "a3e9827e-0991-4764-acbe-9d85060a369b";
@@ -38,18 +40,31 @@ const GATT_STAGE_HOST_NONCE: u8 = 3;
 const GATT_CHUNK_MAGIC: [u8; 2] = *b"UQ";
 const GATT_MAX_CHUNKS: u8 = 32;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct BleBeaconWire {
     v: u8,
     pair: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fab: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     exp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    can_invite: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    online: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BleNudgeWire {
+    v: u8,
+    nudge_host_id: String,
+    nudge_host_name: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,18 +130,78 @@ pub fn parse_ble_beacon_candidate(raw_json: &[u8], now: u64) -> Option<PairingCa
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Nearby UXP Device".into());
     let fabric_id = parsed.fab.unwrap_or_default();
+    let can_invite = parsed.can_invite.unwrap_or(true);
+    let peer_count = parsed.peers.unwrap_or(0);
+    let online = parsed.online.unwrap_or(false);
 
     Some(PairingCandidate {
         device_id,
         device_name,
         fabric_id,
-        role: "invite".into(),
+        role: if can_invite { "invite".into() } else { "join".into() },
         medium: "ble".into(),
         invite_uri: None,
         endpoints: Vec::new(),
         last_seen: now,
         expires_at,
+        peer_count,
+        can_invite,
+        online,
     })
+}
+
+/// Read the active NetworkManager Wi-Fi `(ssid, psk)` on this MinOS device (when available) so
+/// approving an incoming Bluetooth Quick-Start request can bootstrap an offline peer's Wi-Fi.
+pub fn read_active_wifi_credentials_for_quickstart() -> (Option<String>, Option<String>) {
+    let Ok(active_out) = Command::new("nmcli")
+        .args(["-t", "-f", "TYPE,NAME", "connection", "show", "--active"])
+        .output()
+    else {
+        return (None, None);
+    };
+    if !active_out.status.success() {
+        return (None, None);
+    }
+    let stdout = String::from_utf8_lossy(&active_out.stdout);
+    let conn_name = stdout.lines().find_map(|line| {
+        line.strip_prefix("802-11-wireless:")
+            .or_else(|| line.strip_prefix("wifi:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let Some(conn_name) = conn_name else {
+        return (None, None);
+    };
+    let Ok(secret_out) = Command::new("nmcli")
+        .args([
+            "-s",
+            "-g",
+            "802-11-wireless.ssid,802-11-wireless-security.psk",
+            "connection",
+            "show",
+            conn_name,
+        ])
+        .output()
+    else {
+        return (Some(conn_name.to_string()), None);
+    };
+    if !secret_out.status.success() {
+        return (Some(conn_name.to_string()), None);
+    }
+    let text = String::from_utf8_lossy(&secret_out.stdout);
+    let mut lines = text.lines();
+    let ssid = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(conn_name.to_string()));
+    let psk = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (ssid, psk)
 }
 
 pub fn parse_gatt_chunk_total(chunk: &[u8], expected_tag: u8) -> Result<u8, String> {
@@ -158,6 +233,12 @@ mod bluez {
 
     const UXP_GATT_APP_PATH: &str = "/org/minos/uxp";
     const UXP_GATT_PROFILE_PATH: &str = "/org/minos/uxp/gatt_profile";
+    const UXP_HOST_APP_PATH: &str = "/org/minos/uxp_host";
+    const UXP_HOST_SERVICE_PATH: &str = "/org/minos/uxp_host/service0";
+    const UXP_HOST_CHAR_BEACON_PATH: &str = "/org/minos/uxp_host/service0/char0";
+    const UXP_HOST_CHAR_KEM_PATH: &str = "/org/minos/uxp_host/service0/char1";
+    const UXP_HOST_CHAR_XFER_PATH: &str = "/org/minos/uxp_host/service0/char2";
+    const UXP_HOST_ADV_PATH: &str = "/org/minos/uxp_host/adv0";
 
     struct UxpBleGattProfile;
 
@@ -171,10 +252,288 @@ mod bluez {
         }
     }
 
+    struct UxpHostGattService;
+
+    #[interface(name = "org.bluez.GattService1")]
+    impl UxpHostGattService {
+        #[zbus(property, name = "UUID")]
+        fn uuid(&self) -> &'static str {
+            BLE_QUICKSTART_SERVICE_UUID
+        }
+
+        #[zbus(property, name = "Primary")]
+        fn primary(&self) -> bool {
+            true
+        }
+    }
+
+    fn opt_offset(options: &HashMap<String, OwnedVariant>) -> usize {
+        options
+            .get("offset")
+            .and_then(|v| u16::try_from(v.clone()).ok())
+            .map(usize::from)
+            .unwrap_or(0)
+    }
+
+    fn opt_peer_key(options: &HashMap<String, OwnedVariant>) -> String {
+        options
+            .get("device")
+            .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "bluez-central".into())
+    }
+
+    static CACHED_ONLINE_STATE: LazyLock<Mutex<Option<(bool, Instant)>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    fn cached_network_online() -> bool {
+        if let Ok(guard) = CACHED_ONLINE_STATE.lock()
+            && let Some((online, ts)) = *guard
+            && ts.elapsed() < Duration::from_secs(5)
+        {
+            return online;
+        }
+        let online = query_network_summary().online;
+        if let Ok(mut guard) = CACHED_ONLINE_STATE.lock() {
+            *guard = Some((online, Instant::now()));
+        }
+        online
+    }
+
+    struct UxpHostBeaconChar {
+        agent_sock: PathBuf,
+    }
+
+    #[interface(name = "org.bluez.GattCharacteristic1")]
+    impl UxpHostBeaconChar {
+        #[zbus(property, name = "UUID")]
+        fn uuid(&self) -> &'static str {
+            BLE_CHAR_BEACON_INFO_UUID
+        }
+
+        #[zbus(property, name = "Service")]
+        fn service(&self) -> OwnedObjectPath {
+            OwnedObjectPath::try_from(UXP_HOST_SERVICE_PATH).unwrap()
+        }
+
+        #[zbus(property, name = "Flags")]
+        fn flags(&self) -> Vec<String> {
+            vec!["read".into()]
+        }
+
+        async fn read_value(
+            &self,
+            options: HashMap<String, OwnedVariant>,
+        ) -> zbus::fdo::Result<Vec<u8>> {
+            let sock = self.agent_sock.clone();
+            let offset = opt_offset(&options);
+            let bytes = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tokio::task::spawn_blocking(move || {
+                    let now = now_unix();
+                    if let Some(snap) = pairing_snapshot_via_socket(&sock)
+                        && let Some(ref p) = snap.pairing
+                        && p.active
+                        && p.expires_at.unwrap_or(0) > now
+                        && !snap.device_id.is_empty()
+                    {
+                        let online = cached_network_online();
+                        let wire = BleBeaconWire {
+                            v: 1,
+                            pair: true,
+                            id: Some(snap.device_id),
+                            name: Some(snap.device_name),
+                            fab: Some(snap.fabric_id),
+                            exp: p.expires_at,
+                            peers: Some(snap.peer_count),
+                            can_invite: Some(snap.can_invite),
+                            online: Some(online),
+                        };
+                        return serde_json::to_vec(&wire)
+                            .unwrap_or_else(|_| b"{\"v\":1,\"pair\":false}".to_vec());
+                    }
+                    b"{\"v\":1,\"pair\":false}".to_vec()
+                }),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| b"{\"v\":1,\"pair\":false}".to_vec());
+            if offset > bytes.len() {
+                return Err(zbus::fdo::Error::InvalidArgs("invalid read offset".into()));
+            }
+            Ok(bytes[offset..].to_vec())
+        }
+    }
+
+    struct UxpHostKemReqChar {
+        agent_sock: PathBuf,
+    }
+
+    #[interface(name = "org.bluez.GattCharacteristic1")]
+    impl UxpHostKemReqChar {
+        #[zbus(property, name = "UUID")]
+        fn uuid(&self) -> &'static str {
+            BLE_CHAR_KEM_REQUEST_UUID
+        }
+
+        #[zbus(property, name = "Service")]
+        fn service(&self) -> OwnedObjectPath {
+            OwnedObjectPath::try_from(UXP_HOST_SERVICE_PATH).unwrap()
+        }
+
+        #[zbus(property, name = "Flags")]
+        fn flags(&self) -> Vec<String> {
+            vec!["write".into()]
+        }
+
+        async fn write_value(
+            &self,
+            value: Vec<u8>,
+            options: HashMap<String, OwnedVariant>,
+        ) -> zbus::fdo::Result<()> {
+            let sock = self.agent_sock.clone();
+            let peer = opt_peer_key(&options);
+            let b64 = B64.encode(&value);
+            let res = tokio::task::spawn_blocking(move || {
+                quick_start_host_write_via_socket(&sock, &peer, &b64)
+            })
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            res.map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+        }
+    }
+
+    struct UxpHostTransferChar {
+        agent_sock: PathBuf,
+        cursors: Arc<Mutex<HashMap<String, (u8, u8, u8, Instant)>>>,
+    }
+
+    #[interface(name = "org.bluez.GattCharacteristic1")]
+    impl UxpHostTransferChar {
+        #[zbus(property, name = "UUID")]
+        fn uuid(&self) -> &'static str {
+            BLE_CHAR_TRANSFER_UUID
+        }
+
+        #[zbus(property, name = "Service")]
+        fn service(&self) -> OwnedObjectPath {
+            OwnedObjectPath::try_from(UXP_HOST_SERVICE_PATH).unwrap()
+        }
+
+        #[zbus(property, name = "Flags")]
+        fn flags(&self) -> Vec<String> {
+            vec!["read".into(), "write".into()]
+        }
+
+        async fn write_value(
+            &self,
+            value: Vec<u8>,
+            options: HashMap<String, OwnedVariant>,
+        ) -> zbus::fdo::Result<()> {
+            if value.len() < 3 {
+                return Err(zbus::fdo::Error::InvalidArgs(
+                    "expected [stage, chunk_idx, session_tag]".into(),
+                ));
+            }
+            let peer = opt_peer_key(&options);
+            if let Ok(mut map) = self.cursors.lock() {
+                if map.len() >= 32
+                    && !map.contains_key(&peer)
+                    && let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, (_, _, _, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+                map.insert(peer, (value[0], value[1], value[2], Instant::now()));
+            }
+            Ok(())
+        }
+
+        async fn read_value(
+            &self,
+            options: HashMap<String, OwnedVariant>,
+        ) -> zbus::fdo::Result<Vec<u8>> {
+            let peer = opt_peer_key(&options);
+            let offset = opt_offset(&options);
+            let Some((stage, idx, tag, _)) =
+                self.cursors.lock().ok().and_then(|m| m.get(&peer).copied())
+            else {
+                return Ok(Vec::new());
+            };
+            let sock = self.agent_sock.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                quick_start_host_read_via_socket(&sock, tag, stage, idx).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            if offset > bytes.len() {
+                return Err(zbus::fdo::Error::InvalidArgs("invalid read offset".into()));
+            }
+            Ok(bytes[offset..].to_vec())
+        }
+    }
+
+    struct UxpHostLeAdvertisement {
+        local_name: String,
+    }
+
+    #[interface(name = "org.bluez.LEAdvertisement1")]
+    impl UxpHostLeAdvertisement {
+        fn release(&self) {}
+
+        #[zbus(property, name = "Type")]
+        fn adv_type(&self) -> &'static str {
+            "peripheral"
+        }
+
+        #[zbus(property, name = "ServiceUUIDs")]
+        fn service_uuids(&self) -> Vec<String> {
+            vec![BLE_QUICKSTART_SERVICE_UUID.to_string()]
+        }
+
+        #[zbus(property, name = "LocalName")]
+        fn local_name(&self) -> String {
+            self.local_name.clone()
+        }
+    }
+
     struct ActiveScanSession {
         conn: Connection,
         adapter_path: Option<String>,
         gatt_app_registered: bool,
+        host_gatt_registered: bool,
+        host_adv_registered: bool,
+        host_lock_file: Option<std::fs::File>,
+    }
+
+    fn try_acquire_ble_host_lock() -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let lock_path = match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(dir) => PathBuf::from(dir).join("uxp-ble-host.lock"),
+            None => {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/tmp/uxp-ble-host-{uid}.lock"))
+            }
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)
+            .ok()?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Some(file)
+        } else {
+            None
+        }
     }
 
     static ACTIVE_SCAN_SESSION: LazyLock<AsyncMutex<Option<ActiveScanSession>>> =
@@ -242,8 +601,182 @@ mod bluez {
             conn: conn.clone(),
             adapter_path: None,
             gatt_app_registered: false,
+            host_gatt_registered: false,
+            host_adv_registered: false,
+            host_lock_file: None,
         });
         Ok(conn)
+    }
+
+    async fn ensure_host_peripheral_registered(
+        conn: &Connection,
+        adapter_path: &str,
+        objects: &ManagedObjects,
+        agent_sock: &Path,
+    ) {
+        let already_hosted_elsewhere = objects
+            .iter()
+            .find(|(p, _)| p.as_str() == adapter_path)
+            .and_then(|(_, ifaces)| ifaces.get("org.bluez.Adapter1"))
+            .is_some_and(|props| {
+                prop_string_vec(props, "UUIDs")
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(BLE_QUICKSTART_SERVICE_UUID))
+            });
+        let sock_buf = agent_sock.to_path_buf();
+        let snap_opt = tokio::task::spawn_blocking(move || pairing_snapshot_via_socket(&sock_buf))
+            .await
+            .ok()
+            .flatten();
+        let pairing_open = snap_opt
+            .as_ref()
+            .and_then(|s| s.pairing.as_ref())
+            .is_some_and(|p| p.active && p.expires_at.unwrap_or(0) > now_unix());
+        if !pairing_open {
+            return;
+        }
+        let local_name: String = snap_opt
+            .as_ref()
+            .map(|s| s.device_name.trim())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("minos")
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_control())
+            .take(18)
+            .collect();
+        let adv_name = if local_name.is_empty() {
+            "minos".into()
+        } else {
+            local_name
+        };
+
+        let (need_gatt, need_adv) = {
+            let mut guard = ACTIVE_SCAN_SESSION.lock().await;
+            match guard.as_mut() {
+                Some(s) => {
+                    if !s.host_gatt_registered && already_hosted_elsewhere {
+                        return;
+                    }
+                    if s.host_lock_file.is_none() {
+                        s.host_lock_file = try_acquire_ble_host_lock();
+                        if s.host_lock_file.is_none() {
+                            // Another local process (e.g. `minos-launcher` vs `cosmic-applet-uxp`)
+                            // currently owns the UXP BLE Peripheral GATT server & advertisement.
+                            return;
+                        }
+                    }
+                    (!s.host_gatt_registered, !s.host_adv_registered)
+                }
+                None => return,
+            }
+        };
+
+        if need_gatt {
+            let _ = conn
+                .object_server()
+                .at(UXP_HOST_APP_PATH, ObjectManager)
+                .await;
+            let _ = conn
+                .object_server()
+                .at(UXP_HOST_SERVICE_PATH, UxpHostGattService)
+                .await;
+            let _ = conn
+                .object_server()
+                .at(
+                    UXP_HOST_CHAR_BEACON_PATH,
+                    UxpHostBeaconChar {
+                        agent_sock: agent_sock.to_path_buf(),
+                    },
+                )
+                .await;
+            let _ = conn
+                .object_server()
+                .at(
+                    UXP_HOST_CHAR_KEM_PATH,
+                    UxpHostKemReqChar {
+                        agent_sock: agent_sock.to_path_buf(),
+                    },
+                )
+                .await;
+            let _ = conn
+                .object_server()
+                .at(
+                    UXP_HOST_CHAR_XFER_PATH,
+                    UxpHostTransferChar {
+                        agent_sock: agent_sock.to_path_buf(),
+                        cursors: Arc::new(Mutex::new(HashMap::new())),
+                    },
+                )
+                .await;
+            if let Ok(app_obj) = ObjectPath::try_from(UXP_HOST_APP_PATH) {
+                let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+                let reg_ok = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        adapter_path,
+                        Some("org.bluez.GattManager1"),
+                        "RegisterApplication",
+                        &(app_obj, opts),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(e)) if e.to_string().contains("AlreadyExists") => true,
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[ble-quickstart] Host GattManager1.RegisterApplication failed: {e}"
+                        );
+                        false
+                    }
+                    Err(_) => false,
+                };
+                if reg_ok && let Some(s) = ACTIVE_SCAN_SESSION.lock().await.as_mut() {
+                    s.host_gatt_registered = true;
+                }
+            }
+        }
+
+        if need_adv {
+            let _ = conn
+                .object_server()
+                .at(
+                    UXP_HOST_ADV_PATH,
+                    UxpHostLeAdvertisement {
+                        local_name: adv_name,
+                    },
+                )
+                .await;
+            if let Ok(adv_obj) = ObjectPath::try_from(UXP_HOST_ADV_PATH) {
+                let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+                let adv_ok = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        adapter_path,
+                        Some("org.bluez.LEAdvertisingManager1"),
+                        "RegisterAdvertisement",
+                        &(adv_obj, opts),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(e)) if e.to_string().contains("AlreadyExists") => true,
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[ble-quickstart] LEAdvertisingManager1.RegisterAdvertisement failed: {e}"
+                        );
+                        false
+                    }
+                    Err(_) => false,
+                };
+                if adv_ok && let Some(s) = ACTIVE_SCAN_SESSION.lock().await.as_mut() {
+                    s.host_adv_registered = true;
+                }
+            }
+        }
     }
 
     async fn get_managed_objects(conn: &Connection) -> Result<ManagedObjects, String> {
@@ -360,21 +893,52 @@ mod bluez {
         };
         let conn = match prev {
             Some(sess) => {
-                if sess.gatt_app_registered
-                    && let Some(ref adapter_path) = sess.adapter_path
-                    && let Ok(app_obj) = ObjectPath::try_from(UXP_GATT_APP_PATH)
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        sess.conn.call_method(
-                            Some("org.bluez"),
-                            adapter_path.as_str(),
-                            Some("org.bluez.GattManager1"),
-                            "UnregisterApplication",
-                            &(app_obj,),
-                        ),
-                    )
-                    .await;
+                if let Some(ref adapter_path) = sess.adapter_path {
+                    if sess.host_adv_registered
+                        && let Ok(adv_obj) = ObjectPath::try_from(UXP_HOST_ADV_PATH)
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sess.conn.call_method(
+                                Some("org.bluez"),
+                                adapter_path.as_str(),
+                                Some("org.bluez.LEAdvertisingManager1"),
+                                "UnregisterAdvertisement",
+                                &(adv_obj,),
+                            ),
+                        )
+                        .await;
+                    }
+                    if sess.host_gatt_registered
+                        && let Ok(host_obj) = ObjectPath::try_from(UXP_HOST_APP_PATH)
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sess.conn.call_method(
+                                Some("org.bluez"),
+                                adapter_path.as_str(),
+                                Some("org.bluez.GattManager1"),
+                                "UnregisterApplication",
+                                &(host_obj,),
+                            ),
+                        )
+                        .await;
+                    }
+                    if sess.gatt_app_registered
+                        && let Ok(app_obj) = ObjectPath::try_from(UXP_GATT_APP_PATH)
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sess.conn.call_method(
+                                Some("org.bluez"),
+                                adapter_path.as_str(),
+                                Some("org.bluez.GattManager1"),
+                                "UnregisterApplication",
+                                &(app_obj,),
+                            ),
+                        )
+                        .await;
+                    }
                 }
                 sess.conn
             }
@@ -794,9 +1358,10 @@ mod bluez {
             let _ = ACTIVE_SCAN_SESSION.lock().await.take();
             return Vec::new();
         };
-        if ensure_adapter_discovering(&conn, &objects).await.is_none() {
+        let Some(adapter_str) = ensure_adapter_discovering(&conn, &objects).await else {
             return Vec::new();
-        }
+        };
+        ensure_host_peripheral_registered(&conn, &adapter_str, &objects, agent_sock).await;
 
         let mut uxp_devs = find_uxp_device_paths(&objects);
         if uxp_devs.is_empty() {
@@ -837,9 +1402,9 @@ mod bluez {
                 None
             };
 
-            // Only drop the LE link immediately when the peer is NOT in Pairing Mode (`pair: false`).
-            // Keeping the LE GATT link warm for an active Pairing Mode host makes tapping "Pair" instant.
-            if cand_opt.is_none() && !was_le_connected {
+            // Release the BLE link immediately after reading `0992` so both devices remain freely
+            // connectable from either direction when the user clicks "Pair".
+            if !was_le_connected {
                 disconnect_device_best_effort(&conn, &dev_path).await;
             }
 
@@ -984,6 +1549,116 @@ mod bluez {
             IdentityError::Invite("Could not reach peer over Wi-Fi after Bluetooth setup.".into())
         }))
     }
+
+    pub async fn run_bidirectional_pair_flow(
+        candidate: PairingCandidate,
+        joiner_device_name: Option<&str>,
+        agent_sock: &Path,
+    ) -> Result<serde_json::Value, IdentityError> {
+        let sock_snap = agent_sock.to_path_buf();
+        let snap_opt = tokio::task::spawn_blocking(move || pairing_snapshot_via_socket(&sock_snap))
+            .await
+            .ok()
+            .flatten();
+        let local_online = query_network_summary().online;
+
+        let local_should_host = snap_opt.as_ref().is_some_and(|snap| {
+            snap.can_invite
+                && !snap.device_id.is_empty()
+                && (!candidate.can_invite
+                    || (snap.peer_count > 0 && candidate.peer_count == 0)
+                    || (local_online && !candidate.online))
+        });
+
+        if !local_should_host {
+            return run_join_flow(&candidate.device_id, joiner_device_name, agent_sock).await;
+        }
+
+        let snap = snap_opt.unwrap();
+        let map_err = |msg: String| IdentityError::Invite(msg);
+        let conn = match ensure_scan_session().await {
+            Ok(c) => c,
+            Err(_) => system_bus().await.map_err(map_err)?,
+        };
+        let mut dev_path = BLE_DEVICE_PATHS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&candidate.device_id).cloned());
+        if dev_path.is_none() {
+            let _ = scan_and_submit_candidates(agent_sock).await;
+            dev_path = BLE_DEVICE_PATHS
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&candidate.device_id).cloned());
+        }
+        let dev_path = dev_path.ok_or_else(|| {
+            IdentityError::Invite("Bluetooth device is out of range or closed Pairing Mode.".into())
+        })?;
+
+        let objects = connect_and_resolve_gatt(&conn, &dev_path)
+            .await
+            .map_err(map_err)?;
+        let Some(kem_req_char) = find_gatt_char_path(&objects, &dev_path, BLE_CHAR_KEM_REQUEST_UUID)
+        else {
+            disconnect_device_best_effort(&conn, &dev_path).await;
+            return Err(IdentityError::Invite(
+                "Remote device does not expose UXP Bluetooth Quick-Start.".into(),
+            ));
+        };
+
+        let nudge = BleNudgeWire {
+            v: 1,
+            nudge_host_id: snap.device_id.clone(),
+            nudge_host_name: snap.device_name.chars().take(40).collect(),
+        };
+        let nudge_bytes =
+            serde_json::to_vec(&nudge).map_err(|e| IdentityError::Format(e.to_string()))?;
+        let write_res = gatt_write_value(&conn, &kem_req_char, &nudge_bytes).await;
+        disconnect_device_best_effort(&conn, &dev_path).await;
+        write_res.map_err(map_err)?;
+
+        // Wait for the nudged peer to connect back to our BLE `QuickStartHost`, confirm the
+        // 6-digit SAS code on both screens, and complete Phase-2 QUIC enrolment onto us.
+        let deadline = Instant::now() + Duration::from_secs(125);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let s_sock = agent_sock.to_path_buf();
+            let Some(cur) =
+                tokio::task::spawn_blocking(move || pairing_snapshot_via_socket(&s_sock))
+                    .await
+                    .ok()
+                    .flatten()
+            else {
+                continue;
+            };
+            if let Some((pid, alias)) = cur
+                .peers
+                .iter()
+                .find(|(pid, _)| pid == &candidate.device_id)
+            {
+                let alias_out = alias.clone();
+                let pid_out = pid.clone();
+                let fab_out = cur.fabric_id;
+                stop_discovery_best_effort().await;
+                return Ok(serde_json::json!({
+                    "joined_peer": alias_out,
+                    "device_id": pid_out,
+                    "fabric_id": fab_out,
+                }));
+            }
+            if !cur.pairing.as_ref().is_some_and(|p| p.active)
+                && cur.pending_quick_starts.is_empty()
+                && cur.pending_enrols.is_empty()
+            {
+                return Err(IdentityError::Invite(
+                    "Pairing Mode closed before confirmation finished.".into(),
+                ));
+            }
+        }
+        Err(IdentityError::Invite(
+            "Timed out waiting for Bluetooth pairing confirmation.".into(),
+        ))
+    }
 }
 
 #[cfg(unix)]
@@ -1016,6 +1691,26 @@ pub async fn execute_ble_quickstart_join(
 #[cfg(not(unix))]
 pub async fn execute_ble_quickstart_join(
     _host_device_id: &str,
+    _joiner_device_name: Option<&str>,
+    _agent_sock: &Path,
+) -> Result<serde_json::Value, IdentityError> {
+    Err(IdentityError::Invite(
+        "Bluetooth Quick-Start requires Unix D-Bus".into(),
+    ))
+}
+
+#[cfg(unix)]
+pub async fn execute_ble_quickstart_pair(
+    candidate: PairingCandidate,
+    joiner_device_name: Option<&str>,
+    agent_sock: &Path,
+) -> Result<serde_json::Value, IdentityError> {
+    bluez::run_bidirectional_pair_flow(candidate, joiner_device_name, agent_sock).await
+}
+
+#[cfg(not(unix))]
+pub async fn execute_ble_quickstart_pair(
+    _candidate: PairingCandidate,
     _joiner_device_name: Option<&str>,
     _agent_sock: &Path,
 ) -> Result<serde_json::Value, IdentityError> {

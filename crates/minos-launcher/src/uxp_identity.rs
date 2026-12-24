@@ -357,6 +357,50 @@ pub struct PairingCandidate {
     pub last_seen: u64,
     #[serde(default)]
     pub expires_at: u64,
+    #[serde(default)]
+    pub peer_count: u32,
+    #[serde(default)]
+    pub can_invite: bool,
+    #[serde(default)]
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEnrolItem {
+    pub id: String,
+    pub device_name: String,
+    pub device_id: String,
+    pub sas: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuickStartItem {
+    pub session_id: String,
+    pub joiner_device_id: String,
+    pub joiner_device_name: String,
+    pub sas: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleNudgeItem {
+    pub host_device_id: String,
+    #[serde(default)]
+    pub host_device_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairingAgentSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub fabric_id: String,
+    pub can_invite: bool,
+    pub peer_count: u32,
+    pub peers: Vec<(String, String)>,
+    pub pairing: Option<PairingStatus>,
+    pub active_join: Option<JoinCode>,
+    pub pending_enrols: Vec<PendingEnrolItem>,
+    pub pending_quick_starts: Vec<PendingQuickStartItem>,
+    pub ble_nudge: Option<BleNudgeItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -811,6 +855,197 @@ pub fn pairing_status_via_socket(socket_path: &Path) -> Option<PairingStatus> {
     serde_json::from_value(pairing).ok()
 }
 
+/// Fetch a single atomic snapshot of `uxp-agent`'s pairing, peer, SAS, and BLE host/nudge state.
+#[cfg(unix)]
+pub fn pairing_snapshot_via_socket(socket_path: &Path) -> Option<PairingAgentSnapshot> {
+    let val = query_agent_status(socket_path).ok()?;
+    let peers_arr = val.get("peers").and_then(|v| v.as_array());
+    let peers: Vec<(String, String)> = peers_arr
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let id = p.get("device_id")?.as_str()?.to_string();
+            let alias = p
+                .get("alias")
+                .and_then(|a| a.as_str())
+                .unwrap_or("fabric peer")
+                .to_string();
+            Some((id, alias))
+        })
+        .collect();
+    let list = |key: &str| val.get(key).cloned().unwrap_or(serde_json::Value::Null);
+    Some(PairingAgentSnapshot {
+        device_id: val
+            .get("device_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        device_name: val
+            .get("device_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        fabric_id: val
+            .get("fabric_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        can_invite: val
+            .get("can_invite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        peer_count: peers.len() as u32,
+        peers,
+        pairing: val
+            .get("pairing")
+            .and_then(|p| serde_json::from_value(p.clone()).ok()),
+        active_join: val
+            .get("active_join")
+            .and_then(|a| serde_json::from_value(a.clone()).ok()),
+        pending_enrols: serde_json::from_value(list("pending_enrols")).unwrap_or_default(),
+        pending_quick_starts: serde_json::from_value(list("pending_quick_starts"))
+            .unwrap_or_default(),
+        ble_nudge: val
+            .get("ble_nudge")
+            .and_then(|n| serde_json::from_value(n.clone()).ok()),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn pairing_snapshot_via_socket(_socket_path: &Path) -> Option<PairingAgentSnapshot> {
+    None
+}
+
+#[cfg(unix)]
+pub fn decide_enrol_via_socket(
+    socket_path: &Path,
+    id: &str,
+    approve: bool,
+) -> Result<(), IdentityError> {
+    let (cmd, timeout) = if approve {
+        // Match `uxp-keyd` 180s interactive PIN prompt window on `uxp-approve` (+10s slack).
+        ("approve_enrol", Duration::from_secs(190))
+    } else {
+        ("reject_enrol", Duration::from_secs(15))
+    };
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({ "cmd": cmd, "id": id }),
+        "decide_enrol failed",
+        Some(timeout),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn decide_enrol_via_socket(
+    _socket_path: &Path,
+    _id: &str,
+    _approve: bool,
+) -> Result<(), IdentityError> {
+    Err(IdentityError::Invite("Unix sockets required".into()))
+}
+
+#[cfg(unix)]
+pub fn quick_start_host_write_via_socket(
+    socket_path: &Path,
+    peer: &str,
+    chunk_b64: &str,
+) -> Result<(), IdentityError> {
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_host_write",
+            "peer": peer,
+            "chunk_b64": chunk_b64,
+        }),
+        "quick_start_host_write failed",
+        Some(Duration::from_secs(4)),
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn quick_start_host_read_via_socket(
+    socket_path: &Path,
+    session_tag: u8,
+    stage: u8,
+    chunk_idx: u8,
+) -> Option<Vec<u8>> {
+    let val = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_host_read",
+            "session_tag": session_tag,
+            "stage": stage,
+            "chunk_idx": chunk_idx,
+        }),
+        "quick_start_host_read failed",
+        Some(Duration::from_secs(3)),
+    )
+    .ok()?;
+    let b64 = val.get("chunk_b64")?.as_str()?;
+    B64.decode(b64.trim()).ok()
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub fn quick_start_host_decide_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    approved: bool,
+    wifi_ssid: Option<String>,
+    wifi_password: Option<String>,
+    owner_user: Option<String>,
+    owner_full_name: Option<String>,
+) -> Result<(), IdentityError> {
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "quick_start_host_decide",
+            "session_id": session_id,
+            "approved": approved,
+            "wifi_ssid": wifi_ssid,
+            "wifi_password": wifi_password,
+            "owner_user": owner_user,
+            "owner_full_name": owner_full_name,
+        }),
+        "quick_start_host_decide failed",
+        Some(Duration::from_secs(10)),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub fn quick_start_host_decide_via_socket(
+    _socket_path: &Path,
+    _session_id: &str,
+    _approved: bool,
+    _wifi_ssid: Option<String>,
+    _wifi_password: Option<String>,
+    _owner_user: Option<String>,
+    _owner_full_name: Option<String>,
+) -> Result<(), IdentityError> {
+    Err(IdentityError::Invite("Unix sockets required".into()))
+}
+
+#[cfg(unix)]
+pub fn clear_ble_nudge_via_socket(socket_path: &Path, host_device_id: &str) {
+    let _ = agent_socket_rpc_with_timeout(
+        socket_path,
+        &serde_json::json!({
+            "cmd": "clear_ble_nudge",
+            "host_device_id": host_device_id,
+        }),
+        "clear_ble_nudge failed",
+        Some(Duration::from_secs(2)),
+    );
+}
+
+#[cfg(not(unix))]
+pub fn clear_ble_nudge_via_socket(_socket_path: &Path, _host_device_id: &str) {}
+
 /// Connect to a discovered Pairing Mode peer by its `device_id`.
 #[cfg(unix)]
 pub fn pair_peer_via_socket(
@@ -844,6 +1079,9 @@ pub fn submit_pairing_candidate_via_socket(
                 "endpoints": [],
                 "last_seen": 0,
                 "expires_at": candidate.expires_at,
+                "peer_count": candidate.peer_count,
+                "can_invite": candidate.can_invite,
+                "online": candidate.online,
             }
         }),
         "submit_pairing_candidate failed",

@@ -1,0 +1,265 @@
+diff --git a/src/device.c b/src/device.c
+index 65d84be..f1155af 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -977,6 +977,89 @@ bool device_is_bonded(struct btd_device *device, uint8_t bdaddr_type)
+ 	return state->bonded;
+ }
+ 
++#define UXP_BLE_QUICKSTART_UUID "a3e9827e-0991-4764-acbe-9d85060a369b"
++
++static bool device_is_unbonded_le(struct btd_device *dev)
++{
++	if (!dev || dev->bonding)
++		return false;
++
++	if (device_is_paired(dev, dev->bdaddr_type) ||
++			device_is_bonded(dev, dev->bdaddr_type) ||
++			device_is_paired(dev, BDADDR_LE_PUBLIC) ||
++			device_is_bonded(dev, BDADDR_LE_PUBLIC) ||
++			device_is_paired(dev, BDADDR_LE_RANDOM) ||
++			device_is_bonded(dev, BDADDR_LE_RANDOM))
++		return false;
++
++	return true;
++}
++
++static void check_uxp_gatt_service_cb(struct gatt_db_attribute *attr,
++							void *user_data)
++{
++	bool *found = user_data;
++
++	*found = true;
++}
++
++static bool adapter_hosts_uxp_quickstart(struct btd_adapter *adapter)
++{
++	struct btd_gatt_database *database;
++	struct gatt_db *db;
++	bt_uuid_t uxp_uuid;
++	bool found = false;
++
++	if (!adapter)
++		return false;
++
++	database = btd_adapter_get_database(adapter);
++	db = btd_gatt_database_get_db(database);
++	if (!db || bt_string_to_uuid(&uxp_uuid, UXP_BLE_QUICKSTART_UUID) < 0)
++		return false;
++
++	gatt_db_foreach_service(db, &uxp_uuid,
++				check_uxp_gatt_service_cb, &found);
++	return found;
++}
++
++static bool device_has_uxp_quickstart_uuid(struct btd_device *dev,
++							GSList *extra_uuids)
++{
++	bt_uuid_t uxp_uuid;
++	bool found = false;
++
++	if (!dev)
++		return false;
++
++	if (extra_uuids && g_slist_find_custom(extra_uuids,
++			UXP_BLE_QUICKSTART_UUID, bt_uuid_strcmp))
++		return true;
++
++	if (g_slist_find_custom(dev->eir_uuids, UXP_BLE_QUICKSTART_UUID,
++						bt_uuid_strcmp) ||
++			g_slist_find_custom(dev->uuids, UXP_BLE_QUICKSTART_UUID,
++						bt_uuid_strcmp))
++		return true;
++
++	if (dev->db && bt_string_to_uuid(&uxp_uuid,
++					UXP_BLE_QUICKSTART_UUID) == 0) {
++		gatt_db_foreach_service(dev->db, &uxp_uuid,
++					check_uxp_gatt_service_cb, &found);
++		if (found)
++			return true;
++	}
++
++	return false;
++}
++
++static bool device_is_unbonded_uxp_quickstart(struct btd_device *dev,
++							GSList *extra_uuids)
++{
++	return device_is_unbonded_le(dev) &&
++			device_has_uxp_quickstart_uuid(dev, extra_uuids);
++}
++
+ bool btd_device_is_trusted(struct btd_device *device)
+ {
+ 	return device->trusted;
+@@ -3405,6 +3488,8 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 
+ 	device->bonding = bonding;
+ 	bonding->device = device;
++	if (device->att)
++		bt_att_set_auto_security(device->att, true);
+ 
+ 	/* Due to a bug in the kernel we might loose out on ATT commands
+ 	 * that arrive during the SMP procedure, so connect the ATT
+@@ -4718,6 +4803,10 @@ done:
+ 	service = l->data;
+ 	profile = btd_service_get_profile(service);
+ 
++	if (!profile->external &&
++			device_is_unbonded_uxp_quickstart(device, NULL))
++		return;
++
+ 	/* Claim attributes of internal profiles */
+ 	if (!profile->external) {
+ 		/* Mark the service as claimed by the existing profile. */
+@@ -4796,8 +4885,21 @@ static void device_accept_gatt_profiles(struct btd_device *device)
+ 	services = g_slist_copy(device->services);
+ 	services = btd_profile_sort_list(services, get_service_profile, NULL);
+ 
+-	for (l = services; l != NULL; l = g_slist_next(l))
+-		service_accept(l->data, initiator);
++	{
++		bool skip_internal =
++			device_is_unbonded_uxp_quickstart(device, NULL);
++
++		for (l = services; l != NULL; l = g_slist_next(l)) {
++			struct btd_service *service = l->data;
++			struct btd_profile *profile =
++					btd_service_get_profile(service);
++
++			if (skip_internal && !profile->external)
++				continue;
++
++			service_accept(service, initiator);
++		}
++	}
+ 
+ 	g_slist_free(services);
+ }
+@@ -5687,6 +5789,13 @@ static struct btd_service *probe_service(struct btd_device *device,
+ 	if (!device_match_profile(device, profile, uuids))
+ 		return NULL;
+ 
++	if (!profile->external &&
++			device_is_unbonded_uxp_quickstart(device, uuids)) {
++		DBG("Skipping internal profile %s on unbonded UXP peer",
++				profile->name ? profile->name : "");
++		return NULL;
++	}
++
+ 	l = find_service_with_profile(device->services, profile);
+ 	/* If the service already exists, return NULL so that it won't be added
+ 	 * to the device->services.
+@@ -6255,6 +6364,10 @@ static void register_gatt_services(struct btd_device *device)
+ 
+ 	device_register_primaries(device, services, -1);
+ 
++	if (!btd_opts.gatt_seclevel && device->att &&
++			device_is_unbonded_uxp_quickstart(device, NULL))
++		bt_att_set_auto_security(device->att, false);
++
+ 	device_add_gatt_services(device);
+ }
+ 
+@@ -6314,6 +6427,13 @@ static void gatt_client_init(struct btd_device *device)
+ 		return;
+ 	}
+ 
++	if (!btd_device_is_initiator(device) && device_is_unbonded_le(device) &&
++			(device_has_uxp_quickstart_uuid(device, NULL) ||
++			adapter_hosts_uxp_quickstart(device->adapter))) {
++		DBG("Skipping reverse GATT discovery on unbonded UXP LE peer");
++		return;
++	}
++
+ 	features =  BT_GATT_CHRC_CLI_FEAT_ROBUST_CACHING
+ 				| BT_GATT_CHRC_CLI_FEAT_NFY_MULTI;
+ 	if (btd_opts.gatt_channels > 1)
+@@ -6508,6 +6628,11 @@ bool device_attach_att(struct btd_device *dev, GIOChannel *io)
+ 	/* Force security level if it has been set */
+ 	if (btd_opts.gatt_seclevel)
+ 		bt_att_set_security(dev->att, btd_opts.gatt_seclevel);
++	else if (device_is_unbonded_uxp_quickstart(dev, NULL) ||
++			(!btd_device_is_initiator(dev) &&
++			device_is_unbonded_le(dev) &&
++			adapter_hosts_uxp_quickstart(dev->adapter)))
++		bt_att_set_auto_security(dev->att, false);
+ 
+ 	database = btd_adapter_get_database(dev->adapter);
+ 
+@@ -7210,6 +7335,17 @@ void device_set_paired(struct btd_device *dev, uint8_t bdaddr_type)
+ 
+ 	state->paired = true;
+ 
++	if (dev->att)
++		bt_att_set_auto_security(dev->att, true);
++	if (dev->uuids) {
++		GSList *uuids = g_slist_copy(dev->uuids);
++
++		device_probe_profiles(dev, uuids);
++		g_slist_free(uuids);
++	}
++	if (dev->client && bt_gatt_client_is_ready(dev->client))
++		device_add_gatt_services(dev);
++
+ 	if (bdaddr_type == BDADDR_BREDR)
+ 		btd_bearer_paired(dev->bredr);
+ 	else
+diff --git a/src/shared/att.c b/src/shared/att.c
+index 3d3c8cf..03bab87 100644
+--- a/src/shared/att.c
++++ b/src/shared/att.c
+@@ -59,6 +59,7 @@ struct bt_att_chan {
+ struct bt_att {
+ 	int ref_count;
+ 	bool close_on_unref;
++	bool auto_security;
+ 	struct queue *chans;
+ 	uint8_t enc_size;
+ 	uint16_t mtu;			/* Biggest possible MTU */
+@@ -766,7 +767,8 @@ static bool change_security(struct bt_att_chan *chan, uint8_t ecode)
+ {
+ 	int security;
+ 
+-	if (chan->sec_level != BT_ATT_SECURITY_AUTO)
++	if (!chan->att || !chan->att->auto_security ||
++				chan->sec_level != BT_ATT_SECURITY_AUTO)
+ 		return false;
+ 
+ 	security = bt_att_chan_get_security(chan);
+@@ -1309,6 +1311,7 @@ struct bt_att *bt_att_new(int fd, bool ext_signed)
+ 		return NULL;
+ 
+ 	att = new0(struct bt_att, 1);
++	att->auto_security = true;
+ 	att->chans = queue_new();
+ 	att->mtu = chan->mtu;
+ 
+@@ -2103,6 +2106,15 @@ bool bt_att_set_security(struct bt_att *att, int level)
+ 	return bt_att_chan_set_security(chan, level);
+ }
+ 
++bool bt_att_set_auto_security(struct bt_att *att, bool enable)
++{
++	if (!att)
++		return false;
++
++	att->auto_security = enable;
++	return true;
++}
++
+ void bt_att_set_enc_key_size(struct bt_att *att, uint8_t enc_size)
+ {
+ 	if (!att)
+diff --git a/src/shared/att.h b/src/shared/att.h
+index ba1f846..a9ab17e 100644
+--- a/src/shared/att.h
++++ b/src/shared/att.h
+@@ -112,6 +112,7 @@ bool bt_att_unregister_all(struct bt_att *att);
+ 
+ int bt_att_get_security(struct bt_att *att, uint8_t *enc_size);
+ bool bt_att_set_security(struct bt_att *att, int level);
++bool bt_att_set_auto_security(struct bt_att *att, bool enable);
+ void bt_att_set_enc_key_size(struct bt_att *att, uint8_t enc_size);
+ 
+ bool bt_att_set_local_key(struct bt_att *att, uint8_t sign_key[16],
