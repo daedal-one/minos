@@ -69,6 +69,7 @@ in
       enable = lib.mkDefault true;
       agentPackage = lib.mkDefault self.packages.${system}.uxp-agent;
       fsdPackage = lib.mkDefault self.packages.${system}.uxp-fsd;
+      rdsPackage = lib.mkDefault self.packages.${system}.uxp-rds;
     };
     voice.enable = lib.mkDefault true;
   };

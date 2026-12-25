@@ -262,6 +262,7 @@ pub struct MinosApp {
     voice_route: VoiceRoute,
     voice_waveform: String,
     last_input_was_voice: bool,
+    agent_cfg_mtime: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +355,7 @@ pub enum Message {
     DeleteChat(String),
     ChatInputChanged(String),
     SubmitChat,
+    ReloadConfigTick,
 }
 
 impl cosmic::Application for MinosApp {
@@ -508,6 +510,9 @@ impl cosmic::Application for MinosApp {
             voice_route: VoiceRoute::Local,
             voice_waveform: "▂▃▅▃▂▁▂▃".into(),
             last_input_was_voice: false,
+            agent_cfg_mtime: std::fs::metadata(AgentConfig::default_path())
+                .and_then(|m| m.modified())
+                .ok(),
         };
 
         let mut tasks = Vec::new();
@@ -515,10 +520,12 @@ impl cosmic::Application for MinosApp {
             tasks.push(app.open_settings_window());
             return (app, Task::batch(tasks));
         }
-        if app.ai_enabled {
+        if app.ai_enabled && !app.api_key.trim().is_empty() {
             tasks.push(app.show_edge_tab());
         }
-        if flags.settings || !is_configured {
+        // Do not pop up a duplicate Welcome/Settings window on `--background` login;
+        // MinOS AI & UXP settings live inside native `cosmic-settings minos`.
+        if flags.settings {
             tasks.push(app.open_settings_window());
         } else if !flags.background {
             tasks.push(app.show_launcher());
@@ -600,11 +607,20 @@ impl cosmic::Application for MinosApp {
                 _ => None,
             }));
         }
+        if !self.first_boot {
+            subs.push(
+                cosmic::iced::time::every(Duration::from_secs(2))
+                    .map(|_| Message::ReloadConfigTick),
+            );
+        }
         Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::ReloadConfigTick => {
+                return self.reload_agent_config_if_changed();
+            }
             Message::OpenSettings => {
                 self.page = SettingsPage::Uxp;
                 let hide = self.hide_launcher();
@@ -2262,7 +2278,11 @@ impl MinosApp {
     }
 
     fn show_edge_tab(&mut self) -> Task<Message> {
-        if !self.ai_enabled || self.edge_tab_surface.is_some() || self.drawer_surface.is_some() {
+        if !self.ai_enabled
+            || self.api_key.trim().is_empty()
+            || self.edge_tab_surface.is_some()
+            || self.drawer_surface.is_some()
+        {
             return Task::none();
         }
         let id = window::Id::unique();
@@ -2353,7 +2373,46 @@ impl MinosApp {
         destroy_layer_surface(id)
     }
 
+    fn reload_agent_config_if_changed(&mut self) -> Task<Message> {
+        let path = AgentConfig::default_path();
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime == self.agent_cfg_mtime {
+            return Task::none();
+        }
+        self.agent_cfg_mtime = mtime;
+        if let Ok(Some(c)) = AgentConfig::load_from(&path) {
+            self.ai_enabled = c.ai_enabled;
+            self.provider = c.provider;
+            self.api_key = c.api_key;
+            self.model_name = c.model;
+            self.auto_intent = c.intent_mode == IntentMode::Automatic;
+            self.confirm_comms = c.always_confirm_comms;
+            self.voice_offload = c.voice_auto_offload;
+        }
+        if self.ai_enabled && !self.api_key.trim().is_empty() {
+            if self.drawer_surface.is_none() {
+                self.show_edge_tab()
+            } else {
+                Task::none()
+            }
+        } else {
+            Task::batch([self.hide_drawer_without_tab(), self.hide_edge_tab()])
+        }
+    }
+
     fn open_settings_window(&mut self) -> Task<Message> {
+        if !self.first_boot
+            && std::env::var("XDG_SESSION_DESKTOP").as_deref() != Ok("minos-agentshell")
+            && std::process::Command::new("cosmic-settings")
+                .arg("minos")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            return Task::none();
+        }
         if let Some(id) = self.settings_window {
             return window::gain_focus(id);
         }
