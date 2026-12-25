@@ -1329,6 +1329,52 @@ pub async fn dispatch_rpc(
             }))
         }
 
+        "minosd.lease.panic_revoke" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "panic revocation requires TrustedUi role",
+                ));
+            }
+            let store_cl = Arc::clone(store);
+            let count = tokio::task::spawn_blocking(move || store_cl.panic_revoke_all_leases())
+                .await
+                .map_err(|e| RpcError::new(-32000, format!("panic revoke worker failed: {e}")))??;
+            Ok(json!({
+                "ok": true,
+                "revoked_leases": count,
+                "revision": store.current_revision(),
+            }))
+        }
+
+        "minosd.uxp.status" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.uxp.status requires TrustedUi role",
+                ));
+            }
+            let store_cl = Arc::clone(store);
+            let snap = tokio::task::spawn_blocking(move || crate::uxp::uxp_status_snapshot(&store_cl))
+                .await
+                .map_err(|e| RpcError::new(-32000, format!("uxp status worker failed: {e}")))?;
+            Ok(snap)
+        }
+
+        "minosd.uxp.action" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.uxp.action requires TrustedUi role",
+                ));
+            }
+            let store_cl = Arc::clone(store);
+            let params_cl = params.clone();
+            tokio::task::spawn_blocking(move || crate::uxp::uxp_execute_action(&store_cl, &params_cl))
+                .await
+                .map_err(|e| RpcError::new(-32000, format!("uxp action worker failed: {e}")))?
+        }
+
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("unknown minosd RPC method '{other}'"),
@@ -2415,6 +2461,19 @@ async fn handle_websocket_session(
     mut role: PeerRole,
 ) -> io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
+    // A task of its own: dropping a half-read frame in the `select!` below would lose its bytes.
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(16);
+    let mut reader_task = tokio::task::JoinSet::new();
+    reader_task.spawn(async move {
+        loop {
+            let msg = read_ws_message(&mut reader, true).await;
+            let last = !matches!(msg, Ok(Some(_)));
+            if msg_tx.send(msg).await.is_err() || last {
+                break;
+            }
+        }
+    });
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let mut role_locked_to_agent = matches!(role, PeerRole::AgentMcp { .. });
     let mut custom_sub: Option<(String, Vec<String>, tokio::sync::broadcast::Receiver<DaemonEvent>)> =
         None;
@@ -2422,8 +2481,14 @@ async fn handle_websocket_session(
 
     loop {
         tokio::select! {
-            msg_res = read_ws_message(&mut reader, true) => {
-                let Some(msg) = msg_res? else {
+            Some(reply_json) = reply_rx.recv() => {
+                let encoded = serde_json::to_vec(&reply_json).map_err(io::Error::other)?;
+                let frame = encode_server_ws_frame(0x1, &encoded);
+                writer.write_all(&frame).await?;
+                writer.flush().await?;
+            }
+            msg_res = msg_rx.recv() => {
+                let Some(msg) = msg_res.transpose()?.flatten() else {
                     break;
                 };
                 match msg {
@@ -2447,6 +2512,7 @@ async fn handle_websocket_session(
                             &mut role,
                             &mut role_locked_to_agent,
                             &mut custom_sub,
+                            &reply_tx,
                         ).await {
                             let encoded = serde_json::to_vec(&reply_json).map_err(io::Error::other)?;
                             let frame = encode_server_ws_frame(0x1, &encoded);
@@ -2486,6 +2552,7 @@ async fn handle_ws_text_frame(
     role: &mut PeerRole,
     role_locked_to_agent: &mut bool,
     subscription: &mut Option<(String, Vec<String>, tokio::sync::broadcast::Receiver<DaemonEvent>)>,
+    later: &tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> Option<Value> {
     let raw: Value = match serde_json::from_str(text.trim()) {
         Ok(v) => v,
@@ -2544,6 +2611,23 @@ async fn handle_ws_text_frame(
             );
         }
     };
+
+    // These wait for a person, here or on another device, for minutes. The connection must go on
+    // serving the UI meanwhile, Panic Revoke above all, so their replies follow later.
+    if req.jsonrpc == "2.0" && req.method.starts_with("minosd.uxp.") && role.is_trusted_ui() {
+        let id = req.id?;
+        let (store, role, later) = (Arc::clone(store), role.clone(), later.clone());
+        tokio::spawn(async move {
+            let resp = match dispatch_rpc(&req.method, &req.params, &store, &role).await {
+                Ok(res) => RpcResponse::ok(id, res),
+                Err(err) => RpcResponse::from_rpc_error(id, err),
+            };
+            if let Ok(value) = serde_json::to_value(resp) {
+                let _ = later.send(value);
+            }
+        });
+        return None;
+    }
 
     handle_session_rpc(req, store, role, role_locked_to_agent, subscription)
         .await

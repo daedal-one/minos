@@ -25,6 +25,16 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--test-connection") {
+        let code = cli_runtime().block_on(run_cli_test_connection());
+        std::process::exit(code);
+    }
+
+    if args.iter().any(|a| a == "--sync-profile") {
+        run_cli_sync_profile();
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--ask") {
         let query = args[pos + 1..].join(" ");
         cli_runtime().block_on(run_cli_ask(&query));
@@ -36,6 +46,19 @@ fn main() {
         let settings = args.iter().any(|a| a == "--settings");
         let first_boot = args.iter().any(|a| a == "--first-boot")
             || std::env::var("MINOS_FIRST_BOOT").as_deref() == Ok("1");
+        if settings
+            && !first_boot
+            && std::env::var("XDG_SESSION_DESKTOP").as_deref() != Ok("minos-agentshell")
+            && std::process::Command::new("cosmic-settings")
+                .arg("minos")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            return;
+        }
         let flags = minos_launcher::cosmic_app::LaunchFlags {
             background: args.iter().any(|a| a == "--background"),
             settings,
@@ -110,6 +133,70 @@ async fn run_cli_onboarding() {
     match cfg.save_to(&path) {
         Ok(()) => println!("\n✓ Saved securely (0600) to {}", path.display()),
         Err(e) => eprintln!("Failed to save config: {e}"),
+    }
+}
+
+async fn run_cli_test_connection() -> i32 {
+    let path = AgentConfig::default_path();
+    let cfg = match AgentConfig::load_from(&path) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            eprintln!("Save your AI configuration first.");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("Failed reading {}: {e}", path.display());
+            return 1;
+        }
+    };
+    if cfg.api_key.trim().is_empty() {
+        eprintln!("Enter an API key first.");
+        return 1;
+    }
+    let provider_name = cfg.provider.display_name();
+    let model = cfg.model.clone();
+    let client = LlmClient::new(cfg);
+    match client.test_connection().await {
+        Ok(ms) => {
+            println!("✓ Connected to {provider_name} ({model}) in {ms} ms");
+            0
+        }
+        Err(e) => {
+            eprintln!("✗ {e}");
+            1
+        }
+    }
+}
+
+fn run_cli_sync_profile() {
+    #[cfg(unix)]
+    {
+        use minos_launcher::uxp_identity::{
+            MirroredFabricProfile, default_agent_socket, detect_local_user_profile,
+            publish_profile_via_socket,
+        };
+        let Some(cfg) = AgentConfig::load_from(&AgentConfig::default_path()).ok().flatten() else {
+            return;
+        };
+        let (username, real_name) = detect_local_user_profile();
+        if username.is_none() && real_name.is_none() {
+            return;
+        }
+        let profile = MirroredFabricProfile {
+            username: username.clone(),
+            real_name: real_name.or(username),
+            source_peer: None,
+            authoritative_user: true,
+            ai_enabled: Some(cfg.ai_enabled),
+            ai_provider: serde_json::to_value(cfg.provider)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string)),
+            ai_model: Some(cfg.model),
+            auto_intent: Some(cfg.intent_mode == IntentMode::Automatic),
+            confirm_comms: Some(cfg.always_confirm_comms),
+            voice_offload: Some(cfg.voice_auto_offload),
+        };
+        let _ = publish_profile_via_socket(&default_agent_socket(), &profile);
     }
 }
 

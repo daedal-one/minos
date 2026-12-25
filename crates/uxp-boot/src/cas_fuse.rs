@@ -12,10 +12,13 @@
 //!    BLAKE3-verified, and atomically promoted to `CasStore` before serving.
 //! 3. **OverlayFS Compatibility:** `FUSE_GETXATTR` / `FUSE_LISTXATTR` return `-ENODATA` (never
 //!    `-ENOSYS`), and `FUSE_FORGET` / `FUSE_BATCH_FORGET` emit no reply.
-//! 4. **Kernel `FUSE_PASSTHROUGH` + Sealed `memfd`s:** Negotiates `FUSE_PASSTHROUGH` (`max_stack_depth = 1`)
-//!    on Linux >= 6.9, sealing warm files `<= 16 MiB` into immutable `memfd`s (`F_SEAL_WRITE |
-//!    F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) and registering direct XFS backing FDs for larger
-//!    blobs, with automatic `pread` (`FUSE_READ`) fallback on older kernels.
+//! 4. **Zero-Copy On-Disk `FUSE_PASSTHROUGH` + Sealed `memfd` Fallback:** Negotiates
+//!    `FUSE_PASSTHROUGH` (`max_stack_depth = 1`) on Linux >= 6.9 and registers verified read-only
+//!    on-disk XFS backing FDs directly across files of any size (zero anonymous RAM duplication,
+//!    shared XFS page cache, userspace FD closed once registered in the kernel IDR). Automatically
+//!    falls back to write/resize-sealed `memfd`s (`<= 16 MiB`, 256 MiB budget) when the store root
+//!    itself sits on a stacked filesystem (`s_stack_depth >= 1`), and to `pread` (`FUSE_READ`) on
+//!    older kernels.
 
 use crate::initrd::CasStore;
 use crate::{BootError, decode_hex_32, encode_hex};
@@ -31,7 +34,11 @@ pub const ROOT_INO: u64 = 1;
 pub const SHARD_INO_BASE: u64 = 2; // 2..=257 => shards 0x00..=0xff
 pub const FIRST_BLOB_INO: u64 = 258;
 pub const MAX_SEALED_MEMFD_BYTES: u64 = 16 * 1024 * 1024;
-pub const DEFAULT_PASSTHROUGH_CACHE_MAX_ENTRIES: usize = 4096;
+/// Retain up to 32,768 verified kernel `BackingId` registrations across `FUSE_RELEASE`
+/// (covers an entire desktop `/nix/store` + font/icon/library working set with zero `memfd` RAM).
+pub const DEFAULT_PASSTHROUGH_CACHE_MAX_ENTRIES: usize = 32_768;
+/// Anonymous `shmem` budget used ONLY when on-disk passthrough registration fails (e.g. nested
+/// container `OverlayFS` with `s_stack_depth >= 1`) and `@uxp-casd` falls back to sealed `memfd`s.
 pub const DEFAULT_PASSTHROUGH_CACHE_MAX_MEMFD_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
@@ -54,8 +61,11 @@ pub fn encode_empty_listxattr_reply(body: &[u8]) -> &'static [u8] {
 /// Linux `fuse_inode_uncached_io_start` (`fs/fuse/iomode.c`) requires all concurrent opens of the
 /// same FUSE inode to share a single `struct fuse_backing` (`backing_id`), failing with `-EBUSY`
 /// (`-EIO`) if two concurrent opens supply different `backing_id`s.
+///
+/// Once `FUSE_DEV_IOC_BACKING_OPEN` succeeds, the kernel pins its own `struct file` reference inside
+/// `fc->backing_files` until `FUSE_DEV_IOC_BACKING_CLOSE`, so `@uxp-casd` drops its userspace `File`
+/// descriptor immediately instead of holding thousands of open FDs in userspace.
 pub struct SharedPassthroughBacking<C: Fn(i32) + Send + Sync = Box<dyn Fn(i32) + Send + Sync>> {
-    pub file: File,
     pub backing_id: i32,
     on_close: C,
 }
@@ -89,10 +99,10 @@ impl<C: Fn(i32) + Send + Sync> CasOpenMode<C> {
         }
     }
 
-    pub fn backing_file(&self) -> &File {
+    pub fn direct_file(&self) -> Option<&File> {
         match self {
-            Self::Passthrough(b) => &b.file,
-            Self::Direct(f) => f,
+            Self::Passthrough(_) => None,
+            Self::Direct(f) => Some(f),
         }
     }
 }
@@ -282,6 +292,65 @@ impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
         R: FnOnce(&File) -> Option<i32>,
         F: FnOnce(CasOpenMode<C>),
     {
+        let mut reg_once = Some(register_passthrough);
+        self.acquire_or_open_inner(
+            nodeid,
+            memfd_bytes,
+            open_file,
+            || Ok(None),
+            |f| reg_once.take().and_then(|r| r(f)),
+            make_closer,
+            insert_handle,
+        )
+        .map(|(flags, bid, _)| (flags, bid))
+    }
+
+    /// Primary direct on-disk `FUSE_PASSTHROUGH` acquisition (`0` `memfd` RAM budget) with automatic
+    /// fallback to a sealed `memfd` (`memfd_bytes`) when the kernel rejects the on-disk FD (e.g.
+    /// nested container `OverlayFS` with `s_stack_depth >= 1`), and final fallback to `Direct`.
+    pub fn acquire_or_open_with_memfd_fallback<O, M, R, F>(
+        &self,
+        nodeid: u64,
+        open_disk_file: O,
+        open_memfd_fallback: M,
+        register_passthrough: R,
+        make_closer: impl FnOnce() -> C,
+        insert_handle: F,
+    ) -> Result<(u32, i32, bool), BootError>
+    where
+        O: FnOnce() -> Result<File, BootError>,
+        M: FnOnce() -> Result<Option<(File, u64)>, BootError>,
+        R: FnMut(&File) -> Option<i32>,
+        F: FnOnce(CasOpenMode<C>),
+    {
+        self.acquire_or_open_inner(
+            nodeid,
+            0,
+            open_disk_file,
+            open_memfd_fallback,
+            register_passthrough,
+            make_closer,
+            insert_handle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_or_open_inner<O, M, R, F>(
+        &self,
+        nodeid: u64,
+        primary_budget: u64,
+        open_disk_file: O,
+        open_memfd_fallback: M,
+        mut register_passthrough: R,
+        make_closer: impl FnOnce() -> C,
+        insert_handle: F,
+    ) -> Result<(u32, i32, bool), BootError>
+    where
+        O: FnOnce() -> Result<File, BootError>,
+        M: FnOnce() -> Result<Option<(File, u64)>, BootError>,
+        R: FnMut(&File) -> Option<i32>,
+        F: FnOnce(CasOpenMode<C>),
+    {
         let slot = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -301,13 +370,42 @@ impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .touch(nodeid);
-            return Ok((flags, bid));
+            return Ok((flags, bid, false));
         }
 
-        let backing_file = open_file()?;
-        if let Some(bid) = register_passthrough(&backing_file) {
+        let disk_file = open_disk_file()?;
+        if let Some(bid) = register_passthrough(&disk_file) {
+            // Kernel `struct fuse_backing` now pins `disk_file`'s underlying `struct file`;
+            // close our userspace FD immediately so `@uxp-casd` holds zero FDs per cached blob.
+            drop(disk_file);
             let shared = Arc::new(SharedPassthroughBacking {
-                file: backing_file,
+                backing_id: bid,
+                on_close: make_closer(),
+            });
+            *slot_guard = Arc::downgrade(&shared);
+            let cached_ref = Arc::clone(&shared);
+            let mode = CasOpenMode::Passthrough(shared);
+            let flags = mode.open_flags();
+            insert_handle(mode);
+            drop(slot_guard);
+
+            let evicted = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(nodeid, cached_ref, primary_budget);
+            drop(evicted);
+
+            return Ok((flags, bid, false));
+        }
+
+        // On-disk FD rejected (e.g. stacked container filesystem): try depth-0 sealed `memfd`.
+        if let Some((mem_file, memfd_bytes)) = open_memfd_fallback()?
+            && let Some(bid) = register_passthrough(&mem_file)
+        {
+            drop(mem_file);
+            drop(disk_file);
+            let shared = Arc::new(SharedPassthroughBacking {
                 backing_id: bid,
                 on_close: make_closer(),
             });
@@ -325,14 +423,23 @@ impl<C: Fn(i32) + Send + Sync> InodePassthroughPool<C> {
                 .insert(nodeid, cached_ref, memfd_bytes);
             drop(evicted);
 
-            Ok((flags, bid))
-        } else {
-            let mode = CasOpenMode::Direct(backing_file);
-            let flags = mode.open_flags();
-            insert_handle(mode);
-            Ok((flags, 0))
+            return Ok((flags, bid, true));
         }
+
+        let mode = CasOpenMode::Direct(disk_file);
+        let flags = mode.open_flags();
+        insert_handle(mode);
+        Ok((flags, 0, false))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedFileStamp {
+    size: u64,
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    dev: u64,
+    disk_ino: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +458,7 @@ struct ResolverIndex {
     next_ino: u64,
     by_cid: HashMap<[u8; 32], u64>,
     by_ino: HashMap<u64, VerifiedBlobEntry>,
+    verified_stamps: HashMap<u64, VerifiedFileStamp>,
 }
 
 /// Cross-platform CAS resolver backing `@uxp-casd`.
@@ -369,6 +477,7 @@ impl CasResolver {
                 next_ino: FIRST_BLOB_INO,
                 by_cid: HashMap::new(),
                 by_ino: HashMap::new(),
+                verified_stamps: HashMap::new(),
             }),
         }
     }
@@ -515,9 +624,14 @@ impl CasResolver {
             }
         }
 
-        // Stream-verify BLAKE3 digest in 64 KiB chunks outside the lock so large blobs / slow disks
-        // never spike initrd RAM or block warm cached lookups.
-        verify_blob_file_streaming(&path, &cid, &cid_hex)?;
+        // Stream-verify BLAKE3 digest outside the lock so large blobs / slow disks never spike
+        // initrd RAM or block warm cached lookups.
+        let mut verified_file = File::open(&path).map_err(|e| BootError::io(&path, e))?;
+        verify_file_digest_matches(&mut verified_file, &path, &cid, &cid_hex)?;
+        let verified_meta = verified_file
+            .metadata()
+            .map_err(|e| BootError::io(&path, e))?;
+        let stamp = file_stamp(&verified_meta);
 
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let ino = intern_blob_ino_locked(&mut index, cid);
@@ -527,12 +641,40 @@ impl CasResolver {
             cid,
             cid_hex,
             path,
-            size,
-            mtime_sec,
-            mtime_nsec,
+            size: stamp.size,
+            mtime_sec: stamp.mtime_sec,
+            mtime_nsec: stamp.mtime_nsec,
         };
         index.by_ino.insert(ino, entry.clone());
+        index.verified_stamps.insert(ino, stamp);
         Ok(Some(entry))
+    }
+
+    /// Open an on-disk backing `File` for `blob`, hardening permissions to read-only (`0444`) when
+    /// running as `root` and reusing a cached `(dev, disk_ino, size, mtime)` verification stamp when
+    /// the opened FD matches an already-verified inode from this boot session.
+    pub fn open_verified_disk_blob(&self, blob: &VerifiedBlobEntry) -> Result<File, BootError> {
+        let mut file = File::open(&blob.path).map_err(|e| BootError::io(&blob.path, e))?;
+        harden_readonly_if_root(&file);
+        let meta = file.metadata().map_err(|e| BootError::io(&blob.path, e))?;
+        let stamp = file_stamp(&meta);
+
+        {
+            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if index.verified_stamps.get(&blob.ino) == Some(&stamp) {
+                return Ok(file);
+            }
+        }
+
+        verify_file_digest_matches(&mut file, &blob.path, &blob.cid, &blob.cid_hex)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| BootError::io(&blob.path, e))?;
+        let post_meta = file.metadata().map_err(|e| BootError::io(&blob.path, e))?;
+        let post_stamp = file_stamp(&post_meta);
+
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        index.verified_stamps.insert(blob.ino, post_stamp);
+        Ok(file)
     }
 
     fn try_hydrate_from_upstreams(
@@ -577,6 +719,45 @@ fn file_mtime(meta: &fs::Metadata) -> (u64, u32) {
     }
 }
 
+fn file_stamp(meta: &fs::Metadata) -> VerifiedFileStamp {
+    let (mtime_sec, mtime_nsec) = file_mtime(meta);
+    #[cfg(unix)]
+    let (dev, disk_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, disk_ino) = (0, 0);
+    VerifiedFileStamp {
+        size: meta.len(),
+        mtime_sec,
+        mtime_nsec,
+        dev,
+        disk_ino,
+    }
+}
+
+/// When `@uxp-casd` runs as `root` (`euid == 0`), strip any write permission bits on the CAS blob
+/// inode before exposing it via direct `FUSE_PASSTHROUGH` (`atomic_write_bytes` replaces via
+/// `rename()` and GC removes via `unlink()`, neither of which requires write bits on the blob).
+fn harden_readonly_if_root(file: &File) {
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        if libc::geteuid() == 0
+            && let Ok(meta) = file.metadata()
+        {
+            let mode = meta.mode() & 0o7777;
+            if (mode & 0o222) != 0 {
+                let _ = libc::fchmod(file.as_raw_fd(), (mode & !0o222) as libc::mode_t);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
 /// Stream-verify an already-opened file against its expected 32-byte BLAKE3 CID.
 pub fn verify_file_digest_matches(
     file: &mut File,
@@ -584,16 +765,35 @@ pub fn verify_file_digest_matches(
     expected_cid: &[u8; 32],
     cid_hex: &str,
 ) -> Result<u64, BootError> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    }
+
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf).map_err(|e| BootError::io(path, e))?;
-        if n == 0 {
-            break;
+    let hint_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if hint_len > 64 * 1024 {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| BootError::io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
         }
-        hasher.update(&buf[..n]);
-        total += n as u64;
+    } else {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| BootError::io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
     }
     if hasher.finalize().as_bytes() != expected_cid {
         return Err(BootError::IntegrityMismatch {
@@ -826,7 +1026,7 @@ fn fetch_via_uxp_agent_stream(
     use std::io::{BufRead, BufReader, Read, Write};
 
     const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
-    const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+    const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
 
     let read_stream = stream
@@ -856,39 +1056,81 @@ fn fetch_via_uxp_agent_stream(
             }),
         };
 
-        let mut line =
-            serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
-        line.push('\n');
-        stream
-            .write_all(line.as_bytes())
-            .map_err(|e| BootError::io(sock_path, e))?;
-        stream.flush().map_err(|e| BootError::io(sock_path, e))?;
+        let mut chunk_err = None;
+        let mut chunk_reply: Option<serde_json::Value> = None;
+        for attempt in 0..4u32 {
+            let mut line =
+                serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
+            line.push('\n');
+            let io_res: Result<serde_json::Value, BootError> = (|| {
+                stream
+                    .write_all(line.as_bytes())
+                    .map_err(|e| BootError::io(sock_path, e))?;
+                stream.flush().map_err(|e| BootError::io(sock_path, e))?;
 
-        reply.clear();
-        let n = (&mut reader)
-            .take(MAX_AGENT_LINE_BYTES)
-            .read_line(&mut reply)
-            .map_err(|e| BootError::io(sock_path, e))?;
-        if n == 0 {
-            return Err(BootError::Command(format!(
-                "UXP fetch {clean_rel}: uxp-agent closed socket unexpectedly at offset {offset}"
-            )));
-        }
-        if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
-            return Err(BootError::Command(
-                "uxp-agent response exceeded 16 MiB line limit".into(),
-            ));
-        }
+                reply.clear();
+                let n = (&mut reader)
+                    .take(MAX_AGENT_LINE_BYTES)
+                    .read_line(&mut reply)
+                    .map_err(|e| BootError::io(sock_path, e))?;
+                if n == 0 {
+                    return Err(BootError::Command(format!(
+                        "UXP fetch {clean_rel}: uxp-agent closed socket unexpectedly at offset {offset}"
+                    )));
+                }
+                if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
+                    return Err(BootError::Command(
+                        "uxp-agent response exceeded 16 MiB line limit".into(),
+                    ));
+                }
 
-        let parsed: serde_json::Value = serde_json::from_str(reply.trim())
-            .map_err(|e| BootError::Command(format!("invalid uxp-agent JSON reply: {e}")))?;
-        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            let err = parsed
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("uxp-agent read error");
-            return Err(BootError::Command(format!("UXP fetch {clean_rel}: {err}")));
+                let parsed: serde_json::Value = serde_json::from_str(reply.trim()).map_err(|e| {
+                    BootError::Command(format!("invalid uxp-agent JSON reply: {e}"))
+                })?;
+                if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    let err = parsed
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("uxp-agent read error");
+                    return Err(BootError::Command(format!("UXP fetch {clean_rel}: {err}")));
+                }
+                Ok(parsed)
+            })();
+
+            match io_res {
+                Ok(parsed) => {
+                    chunk_reply = Some(parsed);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let permanent = msg.contains("No such file")
+                        || msg.contains("not found")
+                        || msg.contains("capability denied")
+                        || msg.contains("exceeded 16 MiB");
+                    chunk_err = Some(e);
+                    if permanent || attempt == 3 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300 * (1u64 << attempt)));
+                    // Reopen control socket if the previous socket read timed out or closed mid-line.
+                    if sock_path.exists() {
+                        if let Ok(fresh) = std::os::unix::net::UnixStream::connect(sock_path) {
+                            let _ = fresh.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                            let _ = fresh.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                            if let Ok(cloned) = fresh.try_clone() {
+                                *stream = fresh;
+                                reader = BufReader::new(cloned);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        let parsed = match chunk_reply {
+            Some(v) => v,
+            None => return Err(chunk_err.unwrap()),
+        };
         let result = parsed
             .get("result")
             .ok_or_else(|| BootError::Command("missing result in uxp-agent reply".into()))?;
@@ -1164,6 +1406,18 @@ pub mod linux_fuse {
             out_flags2 |= FUSE_PASSTHROUGH_FLAG2;
             max_stack_depth = 1;
             passthrough_enabled.store(true, Ordering::Release);
+            tracing::info!(
+                minor = in_minor,
+                cache_max_entries = DEFAULT_PASSTHROUGH_CACHE_MAX_ENTRIES,
+                "negotiated zero-copy on-disk FUSE_PASSTHROUGH (max_stack_depth=1)"
+            );
+        } else {
+            tracing::warn!(
+                minor = in_minor,
+                in_flags = format_args!("{in_flags:#x}"),
+                in_flags2 = format_args!("{in_flags2:#x}"),
+                "kernel did not advertise FUSE_PASSTHROUGH; falling back to userspace FUSE_READ"
+            );
         }
 
         // fuse_init_out is 64 bytes (total packet 80 bytes with 16-byte header)
@@ -1295,30 +1549,42 @@ pub mod linux_fuse {
                 let fh = next_fh.fetch_add(1, Ordering::Relaxed);
                 let open_res = if passthrough_enabled {
                     let close_dev = Arc::clone(fuse_dev);
-                    let memfd_budget = if blob.size <= MAX_SEALED_MEMFD_BYTES {
-                        blob.size
-                    } else {
-                        0
-                    };
-                    inode_backings.acquire_or_open_with_budget(
-                        nodeid,
-                        memfd_budget,
-                        || open_verified_backing_file(&blob, true),
-                        |f| try_register_passthrough(fuse_dev.as_raw_fd(), f.as_raw_fd()),
-                        move || {
-                            Box::new(move |bid| {
-                                close_passthrough(close_dev.as_raw_fd(), bid);
-                            })
-                        },
-                        |mode| {
-                            handles
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(fh, Arc::new(mode));
-                        },
-                    )
+                    inode_backings
+                        .acquire_or_open_with_memfd_fallback(
+                            nodeid,
+                            || resolver.open_verified_disk_blob(&blob),
+                            || {
+                                if blob.size <= MAX_SEALED_MEMFD_BYTES {
+                                    match create_sealed_memfd(&blob) {
+                                        Ok(mem_file) => Ok(Some((mem_file, blob.size))),
+                                        Err(BootError::Io { path, source })
+                                            if path == Path::new("memfd_create")
+                                                && source.raw_os_error() == Some(libc::ENOSYS) =>
+                                        {
+                                            Ok(None)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    Ok(None)
+                                }
+                            },
+                            |f| try_register_passthrough(fuse_dev.as_raw_fd(), f.as_raw_fd()),
+                            move || {
+                                Box::new(move |bid| {
+                                    close_passthrough(close_dev.as_raw_fd(), bid);
+                                })
+                            },
+                            |mode| {
+                                handles
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(fh, Arc::new(mode));
+                            },
+                        )
+                        .map(|(flags, bid, _used_memfd)| (flags, bid))
                 } else {
-                    open_verified_backing_file(&blob, false).map(|backing_file| {
+                    resolver.open_verified_disk_blob(&blob).map(|backing_file| {
                         let mode = CasOpenMode::Direct(backing_file);
                         let flags = mode.open_flags();
                         handles
@@ -1377,7 +1643,14 @@ pub mod linux_fuse {
 
                 let cap = size.min(1024 * 1024);
                 let mut data = vec![0u8; cap];
-                match read_full_at(handle.backing_file(), &mut data, offset) {
+                let read_res = if let Some(direct) = handle.direct_file() {
+                    read_full_at(direct, &mut data, offset)
+                } else if let Some(blob) = resolver.get_by_ino(nodeid) {
+                    File::open(&blob.path).and_then(|f| read_full_at(&f, &mut data, offset))
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+                };
+                match read_res {
                     Ok(read_n) => {
                         write_reply(fuse_dev, unique, &data[..read_n]);
                     }
@@ -1503,6 +1776,7 @@ pub mod linux_fuse {
     }
 
     fn try_register_passthrough(fuse_fd: RawFd, backing_fd: RawFd) -> Option<i32> {
+        static LOGGED_FAILURE: AtomicBool = AtomicBool::new(false);
         let map = FuseBackingMap {
             fd: backing_fd,
             flags: 0,
@@ -1512,6 +1786,13 @@ pub mod linux_fuse {
         if rc > 0 {
             Some(rc)
         } else {
+            let err = std::io::Error::last_os_error();
+            if !LOGGED_FAILURE.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    error = %err,
+                    "FUSE_DEV_IOC_BACKING_OPEN failed; falling back from direct disk passthrough"
+                );
+            }
             None
         }
     }
@@ -2052,6 +2333,147 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn direct_disk_passthrough_skips_memfd_and_falls_back_to_memfd_or_direct_when_rejected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+        let disk_path = tmp.path().join("disk.bin");
+        let memfd_path = tmp.path().join("memfd-sim.bin");
+        fs::write(&disk_path, [0x11u8; 4096]).unwrap();
+        fs::write(&memfd_path, [0x22u8; 4096]).unwrap();
+
+        type Closer = Box<dyn Fn(i32) + Send + Sync>;
+        // Tiny 2 KiB memfd budget: 4 KiB files would evict immediately if charged as memfd_bytes,
+        // proving direct on-disk registrations consume 0 bytes of memfd budget.
+        let pool: InodePassthroughPool<Closer> = InodePassthroughPool::with_cache_limits(8, 2048);
+        let handles: Mutex<HashMap<u64, Arc<CasOpenMode<Closer>>>> = Mutex::new(HashMap::new());
+        let closed_bids: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+        let memfd_calls = AtomicUsize::new(0);
+
+        // 1. Direct disk passthrough succeeds: memfd builder is NEVER called, and 0 memfd budget
+        //    is charged so a 4 KiB file stays cached inside a 2 KiB memfd-fallback pool.
+        for (fh, ino, bid) in [(1u64, 500u64, 71i32), (2u64, 501u64, 72i32)] {
+            let closed = Arc::clone(&closed_bids);
+            let (flags, got_bid, used_memfd) = pool
+                .acquire_or_open_with_memfd_fallback(
+                    ino,
+                    || File::open(&disk_path).map_err(|e| BootError::io(&disk_path, e)),
+                    || {
+                        memfd_calls.fetch_add(1, Ordering::SeqCst);
+                        let f =
+                            File::open(&memfd_path).map_err(|e| BootError::io(&memfd_path, e))?;
+                        Ok(Some((f, 4096)))
+                    },
+                    |_| Some(bid),
+                    move || Box::new(move |b| closed.lock().unwrap().push(b)),
+                    |mode| {
+                        assert!(mode.direct_file().is_none());
+                        handles.lock().unwrap().insert(fh, Arc::new(mode));
+                    },
+                )
+                .unwrap();
+            assert_eq!(flags, FOPEN_PASSTHROUGH);
+            assert_eq!(got_bid, bid);
+            assert!(!used_memfd);
+            handles.lock().unwrap().remove(&fh);
+        }
+        assert_eq!(memfd_calls.load(Ordering::SeqCst), 0);
+        // Both 4 KiB disk backings remain warm despite max_memfd_bytes == 2048!
+        assert!(closed_bids.lock().unwrap().is_empty());
+
+        // 2. Stacked-FS simulation: reject first FD (disk), accept second FD (sealed memfd).
+        let mut attempt = 0usize;
+        let closed = Arc::clone(&closed_bids);
+        let (flags_fb, bid_fb, used_memfd_fb) = pool
+            .acquire_or_open_with_memfd_fallback(
+                502,
+                || File::open(&disk_path).map_err(|e| BootError::io(&disk_path, e)),
+                || {
+                    memfd_calls.fetch_add(1, Ordering::SeqCst);
+                    let f = File::open(&memfd_path).map_err(|e| BootError::io(&memfd_path, e))?;
+                    Ok(Some((f, 1024)))
+                },
+                |_| {
+                    attempt += 1;
+                    if attempt == 1 { None } else { Some(73) }
+                },
+                move || Box::new(move |b| closed.lock().unwrap().push(b)),
+                |mode| {
+                    handles.lock().unwrap().insert(3, Arc::new(mode));
+                },
+            )
+            .unwrap();
+        assert_eq!(flags_fb, FOPEN_PASSTHROUGH);
+        assert_eq!(bid_fb, 73);
+        assert!(used_memfd_fb);
+        assert_eq!(memfd_calls.load(Ordering::SeqCst), 1);
+        handles.lock().unwrap().remove(&3);
+        assert!(closed_bids.lock().unwrap().is_empty());
+
+        // 3. Total passthrough rejection falls back to Direct (FOPEN_KEEP_CACHE, bid == 0).
+        let (flags_dir, bid_dir, used_memfd_dir) = pool
+            .acquire_or_open_with_memfd_fallback(
+                503,
+                || File::open(&disk_path).map_err(|e| BootError::io(&disk_path, e)),
+                || {
+                    let f = File::open(&memfd_path).map_err(|e| BootError::io(&memfd_path, e))?;
+                    Ok(Some((f, 1024)))
+                },
+                |_| None,
+                || Box::new(|_| {}),
+                |mode| {
+                    assert!(mode.direct_file().is_some());
+                    handles.lock().unwrap().insert(4, Arc::new(mode));
+                },
+            )
+            .unwrap();
+        assert_eq!(flags_dir, FOPEN_KEEP_CACHE);
+        assert_eq!(bid_dir, 0);
+        assert!(!used_memfd_dir);
+    }
+
+    #[test]
+    fn open_verified_disk_blob_caches_verification_stamp_and_detects_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let store = CasStore::new(tmp.path().join("blobs"));
+        let payload = vec![0x7au8; 128 * 1024]; // > 64 KiB exercises 256 KiB streaming buffer
+        let cid = store.write_verified_blob(&payload).unwrap();
+        let hex = encode_hex(&cid);
+
+        let resolver = CasResolver::new(store.clone(), Vec::new());
+        let entry = resolver
+            .lookup_blob_metadata(cid[0], &hex)
+            .unwrap()
+            .expect("metadata lookup should succeed");
+
+        // 1. First open stream-verifies BLAKE3 and caches the file stamp.
+        let mut f1 = resolver.open_verified_disk_blob(&entry).unwrap();
+        let mut got = Vec::new();
+        f1.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+        drop(f1);
+
+        // 2. Warm re-open hits cached verification stamp cleanly.
+        let mut f2 = resolver.open_verified_disk_blob(&entry).unwrap();
+        let mut head = [0u8; 16];
+        f2.read_exact(&mut head).unwrap();
+        assert_eq!(&head, &payload[..16]);
+        drop(f2);
+
+        // 3. Atomic replacement (different inode) or size/mtime change invalidates the stamp
+        //    and fails closed with IntegrityMismatch.
+        let replacement = tmp.path().join("tampered.tmp");
+        let mut bad = payload;
+        bad[0] ^= 0xff;
+        fs::write(&replacement, &bad).unwrap();
+        fs::rename(&replacement, &entry.path).unwrap();
+        assert!(matches!(
+            resolver.open_verified_disk_blob(&entry),
+            Err(BootError::IntegrityMismatch { .. })
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn fetch_via_uxp_agent_socket_reassembles_multi_chunk_large_blob() {
@@ -2119,7 +2541,7 @@ mod tests {
         drop(client_stream);
         let req_count = handle.join().unwrap();
 
-        assert_eq!(req_count, 5);
+        assert_eq!(req_count, 10);
         assert_eq!(fetched.len(), payload.len());
         assert_eq!(fetched, *payload);
     }

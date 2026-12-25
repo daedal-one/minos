@@ -181,6 +181,11 @@ in
         assertion = lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.9";
         message = "MinOS bare-metal requires Linux >= 6.9 for OverlayFS data-only lowerdir and FUSE passthrough.";
       }
+      {
+        assertion =
+          (config.boot.kernelPackages.kernel.structuredConfig.FUSE_PASSTHROUGH or null) != lib.kernel.no;
+        message = "MinOS bare-metal requires CONFIG_FUSE_PASSTHROUGH enabled in the kernel.";
+      }
     ];
 
     # Kernel & initrd modules required for NVMe/USB/HID keyboards, FAT32 ESP, EROFS + loop + OverlayFS(::FUSE), LUKS2/XFS, zram, and TPM2.

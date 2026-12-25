@@ -2034,85 +2034,490 @@ export async function bootAgentShell() {
     });
   }
 
-  function renderDevicesPopover() {
-    if (!devicesPopover) return;
+  let uxpState = {
+    loaded: false,
+    refreshing: false,
+    daemonOffline: false,
+    busyNote: '',
+    announcedIds: new Set(),
+    data: {
+      connected: false,
+      device_name: 'MinOS',
+      device_id: '',
+      fabric_id: '',
+      auto_clip: false,
+      auto_notif: false,
+      ai_master_enabled: true,
+      pairing_active: false,
+      pairing_candidates: [],
+      active_join: null,
+      pending_enrols: [],
+      pending_consents: [],
+      consents: [],
+      peers: [],
+      active_leases: [],
+      hardware_trust: null,
+    },
+  };
+
+  function updateDevicesPip() {
+    const pip = document.getElementById('devices-pip');
+    if (!pip) return;
+    const d = uxpState.data;
+    const attention =
+      (d.pending_consents?.length || 0) +
+      (d.pending_enrols?.length || 0) +
+      (d.active_join?.needs_confirmation ? 1 : 0);
     const activeBubbles = (state.snapshot?.bubbles || []).filter(
       (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
     );
-    const pip = document.getElementById('devices-pip');
-    if (pip) pip.hidden = activeBubbles.length === 0;
+    const leasesCount = Math.max(d.active_leases?.length || 0, activeBubbles.length);
+    pip.hidden = attention === 0 && leasesCount === 0 && !d.pairing_active;
+    pip.classList.toggle('attention', attention > 0 || d.pairing_active);
+  }
+
+  async function refreshUxpStatus() {
+    if (uxpState.refreshing) return;
+    uxpState.refreshing = true;
+    try {
+      const snap = await rpc.call('minosd.uxp.status', {});
+      if (snap && typeof snap === 'object') {
+        uxpState.data = { ...uxpState.data, ...snap };
+        uxpState.loaded = true;
+        for (const req of uxpState.data.pending_consents || []) {
+          const key = `consent:${req.id}:${req.created_at || 0}`;
+          if (!uxpState.announcedIds.has(key)) {
+            uxpState.announcedIds.add(key);
+            showToast(`${req.peer_label} richiede: ${req.service_label}`);
+          }
+        }
+        for (const enr of uxpState.data.pending_enrols || []) {
+          const key = `enrol:${enr.id}`;
+          if (!uxpState.announcedIds.has(key)) {
+            uxpState.announcedIds.add(key);
+            showToast(`Richiesta pairing UXP da ${enr.device_name} (codice ${enr.sas})`);
+          }
+        }
+      }
+      uxpState.daemonOffline = false;
+    } catch {
+      // Nothing is known now: an old "connected" or "Secure Boot" must not stay on screen.
+      uxpState.daemonOffline = true;
+      uxpState.data = {
+        ...uxpState.data,
+        connected: false,
+        pairing_active: false,
+        pairing_candidates: [],
+        active_join: null,
+        pending_enrols: [],
+        pending_consents: [],
+        hardware_trust: null,
+      };
+    } finally {
+      uxpState.refreshing = false;
+      updateDevicesPip();
+      if (devicesPopover?.classList.contains('open')) {
+        renderDevicesPopover();
+      }
+    }
+  }
+
+  async function runUxpAction(params, noteWhileRunning = '', doneToast = '') {
+    if (noteWhileRunning) {
+      uxpState.busyNote = noteWhileRunning;
+      renderDevicesPopover();
+    }
+    try {
+      const res = await rpc.call('minosd.uxp.action', params);
+      uxpState.busyNote = '';
+      if (doneToast) showToast(doneToast);
+      await refreshUxpStatus();
+      return res;
+    } catch (err) {
+      uxpState.busyNote = '';
+      showToast(`UXP: ${err?.message || err}`);
+      await refreshUxpStatus();
+      return null;
+    }
+  }
+
+  setInterval(() => {
+    const fast =
+      devicesPopover?.classList.contains('open') ||
+      uxpState.data.pairing_active ||
+      (uxpState.data.pending_consents?.length || 0) > 0 ||
+      (uxpState.data.pending_enrols?.length || 0) > 0;
+    if (fast || Date.now() % 2 === 0) {
+      refreshUxpStatus();
+    }
+  }, 1800);
+  setTimeout(() => refreshUxpStatus(), 450);
+
+  function renderDevicesPopover() {
+    if (!devicesPopover) return;
+    const d = uxpState.data;
+    const activeBubbles = (state.snapshot?.bubbles || []).filter(
+      (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
+    );
+    updateDevicesPip();
+
+    const onlinePeers = (d.peers || []).filter((p) => p.online).length;
+    const statusRight = uxpState.daemonOffline
+      ? 'minosd offline'
+      : d.connected
+      ? onlinePeers > 0
+        ? `${onlinePeers} online`
+        : 'UXP attivo'
+      : 'Agente offline';
+
+    const pendingConsentsHtml = (d.pending_consents || [])
+      .map(
+        (c) => `
+        <div style="padding:9px 10px;border-radius:12px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.38);display:flex;flex-direction:column;gap:6px;">
+          <div style="font-size:12px;font-weight:580;color:var(--text-primary);">
+            ${escapeHtml(c.peer_label)} chiede: ${escapeHtml(c.service_label)}
+          </div>
+          ${
+            c.reason
+              ? `<div style="font-size:11px;color:var(--text-secondary);">“${escapeHtml(c.reason)}”</div>`
+              : ''
+          }
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="sys-chip active" data-uxp-consent-allow="${escapeHtml(c.id)}" style="flex:1;text-align:center;font-weight:600;">Consenti</button>
+            <button type="button" class="sys-chip" data-uxp-consent-deny="${escapeHtml(c.id)}" style="flex:1;text-align:center;">Rifiuta</button>
+          </div>
+        </div>`
+      )
+      .join('');
+
+    const pendingEnrolsHtml = (d.pending_enrols || [])
+      .map(
+        (e) => `
+        <div style="padding:9px 10px;border-radius:12px;background:rgba(46,242,184,0.12);border:1px solid rgba(46,242,184,0.36);display:flex;flex-direction:column;gap:6px;">
+          <div style="font-size:12px;font-weight:580;">Associa ${escapeHtml(e.device_name)} · Codice ${escapeHtml(e.sas)}</div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="sys-chip active" data-uxp-enrol-allow="${escapeHtml(e.id)}" style="flex:1;text-align:center;font-weight:600;">Approva</button>
+            <button type="button" class="sys-chip" data-uxp-enrol-deny="${escapeHtml(e.id)}" style="flex:1;text-align:center;">Rifiuta</button>
+          </div>
+        </div>`
+      )
+      .join('');
+
+    const activeJoinHtml = d.active_join
+      ? `<div style="padding:9px 10px;border-radius:12px;background:rgba(99,208,223,0.14);border:1px solid rgba(99,208,223,0.38);display:flex;flex-direction:column;gap:6px;">
+          <div style="font-size:12px;font-weight:600;">Verifica codice · ${escapeHtml(d.active_join.sas)}</div>
+          ${
+            d.active_join.needs_confirmation
+              ? `<div style="display:flex;gap:6px;">
+                  <button type="button" class="sys-chip active" data-uxp-sas-confirm="${escapeHtml(d.active_join.sas)}" style="flex:1;text-align:center;font-weight:600;">Stesso codice</button>
+                  <button type="button" class="sys-chip" data-uxp-sas-cancel="1" style="flex:1;text-align:center;">Diverso</button>
+                </div>`
+              : `<div style="font-size:11px;color:var(--text-secondary);">In attesa di conferma sull’altro dispositivo…</div>`
+          }
+        </div>`
+      : '';
+
+    const candidatesHtml = d.pairing_active
+      ? (d.pairing_candidates || []).length
+        ? (d.pairing_candidates || [])
+            .map(
+              (cand) => `
+              <div class="sys-device-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:11px;background:rgba(255,255,255,0.04);">
+                <div>
+                  <div class="sys-row-title" style="font-size:12px;">${escapeHtml(cand.device_name)}</div>
+                  <div class="sys-row-sub" style="font-size:10.5px;color:var(--text-muted);">${escapeHtml(cand.medium === 'ble' ? 'Bluetooth' : 'Wi-Fi')}</div>
+                </div>
+                <button type="button" class="sys-chip active" data-uxp-pair-cand="${escapeHtml(cand.device_id)}" style="padding:4px 10px;">Associa</button>
+              </div>`
+            )
+            .join('')
+        : `<div style="font-size:11px;color:var(--text-secondary);padding:2px 2px;">Ricerca dispositivi vicini in modalità Pairing…</div>`
+      : '';
+
+    const peersHtml = (d.peers || []).length
+      ? (d.peers || [])
+          .map(
+            (p) => `
+          <div class="sys-device-row" style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:12px;background:rgba(255,255,255,0.04);border:1px solid var(--border-subtle);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div>
+                <div class="sys-row-title" style="font-size:12.5px;font-weight:560;">${escapeHtml(p.alias)}</div>
+                <div class="sys-row-sub" style="font-size:10.5px;color:${p.online ? '#7dfce0' : 'var(--text-muted)'};">
+                  ${p.online ? `Online${p.rtt_ms != null ? ` · ${p.rtt_ms} ms` : ''}` : 'Offline'}
+                </div>
+              </div>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="sys-chip" data-uxp-req-screen="${escapeHtml(p.device_id)}" title="Richiedi accesso schermo" style="padding:4px 7px;font-size:10.5px;">Schermo</button>
+                <button type="button" class="sys-chip" data-uxp-handoff="${escapeHtml(p.alias)}" title="Invia link o attività" style="padding:4px 7px;font-size:10.5px;">Handoff</button>
+              </div>
+            </div>
+          </div>`
+          )
+          .join('')
+      : `<div style="font-size:11.5px;color:var(--text-secondary);">Nessun altro dispositivo associato. Premi <b>Associa</b> per collegare Mac, telefono o tablet.</div>`;
+
+    const grantsHtml = (d.consents || []).length
+      ? `
+        <div class="sys-pop-label" style="margin-top:2px;">
+          <span>Permessi remoti concessi</span>
+          <span>${d.consents.length}</span>
+        </div>
+        <div class="sys-row-list">
+          ${d.consents
+            .slice(0, 5)
+            .map(
+              (g) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+              <span>${escapeHtml(g.peer_label)} · ${escapeHtml(g.service_label)}</span>
+              <button type="button" class="sys-chip" data-uxp-revoke-consent="${escapeHtml(g.id)}" style="padding:2px 8px;font-size:10.5px;">Revoca</button>
+            </div>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const leases = d.active_leases || [];
+    const leasesHtml = leases.length
+      ? leases
+          .slice(0, 4)
+          .map(
+            (l) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(l.principal || 'agent')} · ${escapeHtml((l.allowed_tools || []).join(', ') || 'MCP')}</span>
+            <button type="button" class="sys-chip" data-uxp-revoke-lease="${escapeHtml(l.lease_id)}" style="padding:2px 8px;font-size:10.5px;">Revoca</button>
+          </div>`
+          )
+          .join('')
+      : activeBubbles.length
+        ? activeBubbles
+            .slice(0, 3)
+            .map(
+              (b) =>
+                `<div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+                  <span>${escapeHtml(b.title)}</span>
+                  <span style="color:var(--text-muted);font-size:10.5px;">Attivo</span>
+                </div>`
+            )
+            .join('')
+        : '<div style="font-size:11.5px;color:var(--text-secondary);">Nessun lease AI attivo.</div>';
 
     devicesPopover.innerHTML = `
       <div class="sys-pop-label">
-        <span>I tuoi dispositivi</span>
-        <span>Sincronizzati</span>
-      </div>
-      <div class="sys-row-list">
-        <div class="sys-device-row">
-          <div class="sys-row-main">
-            <span class="sys-row-icon" style="color:#7dfce0;background:rgba(46,242,184,0.16);">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2.5"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Questo computer</div>
-              <div class="sys-row-sub">In uso ora</div>
-            </div>
-          </div>
-          <span class="sys-pill-state" style="color:#7dfce0;">Attivo</span>
-        </div>
-        <div class="sys-device-row">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Telefono</div>
-              <div class="sys-row-sub">Note vocali e notifiche condivise</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">Vicino</span>
-        </div>
-        <div class="sys-device-row">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Portatile studio</div>
-              <div class="sys-row-sub">File sincronizzati</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">Standby</span>
-        </div>
+        <span>UXP · ${escapeHtml(d.device_name || 'MinOS')}</span>
+        <span style="color:${d.connected ? '#7dfce0' : 'var(--text-muted)'};">${escapeHtml(statusRight)}</span>
       </div>
 
-      <div class="sys-pop-label" style="margin-top:4px;">
-        <span>Attività con accesso attivo</span>
-        <span>${activeBubbles.length}</span>
-      </div>
       ${
-        activeBubbles.length
-          ? activeBubbles
-              .slice(0, 3)
-              .map(
-                (b) =>
-                  `<div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
-                    <span>${escapeHtml(b.title)}</span>
-                    <span style="color:var(--text-muted);font-size:10.5px;">In esecuzione</span>
-                  </div>`
-              )
-              .join('')
-          : '<div style="font-size:11.5px;color:var(--text-secondary);">Nessun accesso automatico in corso.</div>'
+        uxpState.busyNote
+          ? `<div style="font-size:11.5px;padding:7px 9px;border-radius:10px;background:rgba(99,208,223,0.14);color:var(--text-primary);">${escapeHtml(uxpState.busyNote)}</div>`
+          : ''
+      }
+      ${pendingConsentsHtml}
+      ${activeJoinHtml}
+      ${pendingEnrolsHtml}
+
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="sys-chip ${d.pairing_active ? 'active' : ''}" id="uxp-pair-toggle-btn" style="flex:1;text-align:center;font-weight:560;">
+          ${d.pairing_active ? 'Chiudi Pairing' : '+ Associa dispositivo'}
+        </button>
+        <button type="button" class="sys-chip" id="uxp-invite-btn" title="Copia link uxp-enrol negli appunti" style="padding:7px 10px;">
+          Link invito
+        </button>
+      </div>
+      ${candidatesHtml}
+
+      <div class="sys-pop-label" style="margin-top:2px;">
+        <span>Dispositivi UXP</span>
+        <span>${(d.peers || []).length}</span>
+      </div>
+      <div class="sys-row-list">
+        ${peersHtml}
+      </div>
+
+      <div class="sys-chip-grid" style="margin-top:2px;">
+        <button type="button" class="sys-chip ${d.auto_clip ? 'active' : ''}" id="uxp-clip-toggle">
+          Appunti: ${d.auto_clip ? 'On' : 'Off'}
+        </button>
+        <button type="button" class="sys-chip ${d.auto_notif ? 'active' : ''}" id="uxp-notif-toggle">
+          Notifiche: ${d.auto_notif ? 'On' : 'Off'}
+        </button>
+        <button type="button" class="sys-chip" id="uxp-open-shared">
+          Cartella UXP
+        </button>
+        <button type="button" class="sys-chip" id="uxp-open-home">
+          Home Sync
+        </button>
+      </div>
+
+      ${grantsHtml}
+
+      <div class="sys-pop-label" style="margin-top:2px;">
+        <span>Accessi AI &amp; Trust</span>
+        <button type="button" class="sys-chip ${d.ai_master_enabled && !uxpState.daemonOffline ? 'active' : ''}" id="uxp-ai-master-btn" style="padding:2px 8px;font-size:10px;"${uxpState.daemonOffline ? ' disabled' : ''}>
+          AI ${uxpState.daemonOffline ? 'non verificabile' : d.ai_master_enabled ? 'Abilitata' : 'Sospesa'}
+        </button>
+      </div>
+      ${leasesHtml}
+      ${
+        d.hardware_trust
+          ? `<div style="font-size:10.5px;color:var(--text-muted);text-align:center;">${escapeHtml(d.hardware_trust)}</div>`
+          : ''
       }
       <button type="button" class="btn btn-pop" id="panic-revoke-btn" style="justify-content:center;width:100%;">
-        Sospendi accessi automatici
+        Panic Revoke (revoca tutti i lease AI)
       </button>
     `;
+
+    devicesPopover.querySelector('#uxp-pair-toggle-btn')?.addEventListener('click', () => {
+      if (d.pairing_active) {
+        runUxpAction({ action: 'pairing_stop' }, '', 'Modalità Pairing chiusa');
+      } else {
+        runUxpAction(
+          { action: 'pairing_start', device_name: d.device_name || 'MinOS' },
+          'Apertura Pairing Mode…',
+          'Modalità Pairing aperta per 2 minuti'
+        );
+      }
+    });
+
+    devicesPopover.querySelector('#uxp-invite-btn')?.addEventListener('click', () => {
+      runUxpAction({ action: 'invite' }, 'Generazione invito…').then((res) => {
+        if (!res) return;
+        if (res.copied) {
+          showToast('Link uxp-enrol copiato negli appunti');
+        } else {
+          uxpState.busyNote = `Copia non riuscita. Link: ${res.uri}`;
+          renderDevicesPopover();
+        }
+      });
+    });
+
+    devicesPopover.querySelector('#uxp-clip-toggle')?.addEventListener('click', () => {
+      runUxpAction(
+        { action: 'set_auto_sync', clipboard: !d.auto_clip, notifications: Boolean(d.auto_notif) },
+        '',
+        !d.auto_clip ? 'Sync appunti attivato' : 'Sync appunti disattivato'
+      );
+    });
+
+    devicesPopover.querySelector('#uxp-notif-toggle')?.addEventListener('click', () => {
+      runUxpAction(
+        { action: 'set_auto_sync', clipboard: Boolean(d.auto_clip), notifications: !d.auto_notif },
+        '',
+        !d.auto_notif ? 'Notifiche condivise attivate' : 'Notifiche condivise disattivate'
+      );
+    });
+
+    devicesPopover.querySelector('#uxp-open-shared')?.addEventListener('click', () => {
+      devicesPopover.classList.remove('open');
+      runUxpAction({ action: 'open_folder', folder: 'shared' }, '', 'Aperta ~/UXP-Shared');
+    });
+
+    devicesPopover.querySelector('#uxp-open-home')?.addEventListener('click', () => {
+      devicesPopover.classList.remove('open');
+      runUxpAction({ action: 'open_folder', folder: 'home' }, '', 'Aperta /uxp/home');
+    });
+
+    devicesPopover.querySelector('#uxp-ai-master-btn')?.addEventListener('click', () => {
+      runUxpAction(
+        { action: 'set_ai_master', enabled: !d.ai_master_enabled },
+        '',
+        !d.ai_master_enabled ? 'Accesso AI riattivato' : 'Accesso AI sospeso'
+      );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-pair-cand]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction(
+          { action: 'pair_peer', device_id: el.dataset.uxpPairCand },
+          'Connessione al dispositivo — verifica il codice a 6 cifre…'
+        );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-sas-confirm]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction(
+          { action: 'quick_start_confirm', sas: el.dataset.uxpSasConfirm },
+          'Codice confermato — in attesa dell’altro dispositivo…'
+        );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-sas-cancel]').forEach((el) => {
+      el.onclick = () => runUxpAction({ action: 'quick_start_cancel' }, '', 'Pairing annullato');
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-enrol-allow]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction(
+          { action: 'approve_enrol', id: el.dataset.uxpEnrolAllow },
+          'Approvazione in corso — se richiesto premi Ctrl+Alt+Shift+Esc per il PIN…',
+          'Dispositivo associato'
+        );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-enrol-deny]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction({ action: 'reject_enrol', id: el.dataset.uxpEnrolDeny }, '', 'Richiesta rifiutata');
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-consent-allow]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction(
+          { action: 'consent_approve', id: el.dataset.uxpConsentAllow },
+          'Conferma permesso — se richiesto premi Ctrl+Alt+Shift+Esc per il PIN…',
+          'Accesso consentito'
+        );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-consent-deny]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction({ action: 'consent_deny', id: el.dataset.uxpConsentDeny }, '', 'Accesso rifiutato');
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-revoke-consent]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction(
+          { action: 'consent_revoke', id: el.dataset.uxpRevokeConsent },
+          '',
+          'Permesso remoto revocato'
+        );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-req-screen]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction(
+          { action: 'request_consent', peer: el.dataset.uxpReqScreen, service: 'screen' },
+          'In attesa di approvazione sull’altro dispositivo…',
+          'Accesso schermo approvato'
+        );
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-handoff]').forEach((el) => {
+      el.onclick = () => {
+        const peer = el.dataset.uxpHandoff;
+        const b = getBubble(state.detailBubbleId) || currentRoom().bubbles?.[0];
+        // A workspace path means nothing on the other device; the activity's title does.
+        if (!b?.title) {
+          showToast('Nessuna attività da inviare');
+          return;
+        }
+        runUxpAction(
+          { action: 'plumb_send', peer, kind: 'text', target: b.title },
+          '',
+          `Handoff inviato a ${peer}`
+        );
+      };
+    });
+
+    devicesPopover.querySelectorAll('[data-uxp-revoke-lease]').forEach((el) => {
+      el.onclick = () =>
+        runUxpAction({ action: 'revoke_lease', lease_id: el.dataset.uxpRevokeLease }, '', 'Lease revocato');
+    });
+
     const btn = devicesPopover.querySelector('#panic-revoke-btn');
     if (btn) {
       btn.onclick = () => {
-        devicesPopover.classList.remove('open');
-        showToast('Accessi automatici sospesi');
+        runUxpAction({ action: 'panic_revoke' }, '', 'Tutti i lease AI sono stati revocati');
       };
     }
   }
@@ -3363,6 +3768,7 @@ export async function bootAgentShell() {
     if (!wasOpen) {
       renderDevicesPopover();
       devicesPopover.classList.add('open');
+      refreshUxpStatus();
     }
   };
   document.getElementById('audio-top-btn').onclick = (e) => {

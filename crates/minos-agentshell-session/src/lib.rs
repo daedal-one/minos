@@ -35,9 +35,10 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 75;
 
 pub const COMMON_OZONE_BROWSER_FLAGS: &[&str] = &[
     "--ozone-platform=wayland",
-    "--enable-features=UseOzonePlatform",
+    "--password-store=basic",
     "--no-first-run",
     "--no-default-browser-check",
+    "--disable-session-crashed-bubble",
     "--autoplay-policy=no-user-gesture-required",
 ];
 
@@ -394,16 +395,77 @@ pub fn write_bootstrap_page(
 }
 
 /// Ask the daemon, over its socket and with the UI secret, for a bootstrap code.
-async fn mint_bootstrap_code(socket_path: &Path) -> Result<String, SessionError> {
-    let reply = minosd::MinosdClient::new(socket_path)
-        .call("minosd.ui.bootstrap", serde_json::json!({}))
-        .await
-        .map_err(|e| SessionError::Bootstrap(e.to_string()))?;
-    reply
-        .get("code")
-        .and_then(serde_json::Value::as_str)
-        .map(ToString::to_string)
-        .ok_or_else(|| SessionError::Bootstrap("daemon returned no code".to_string()))
+/// Retries briefly if `minosd` bound its TCP health port moments before finishing
+/// `minosd.sock` / `minosd.ui-token` creation.
+async fn mint_bootstrap_code(
+    socket_path: &Path,
+    ready_timeout: Duration,
+) -> Result<String, SessionError> {
+    let deadline = Instant::now() + ready_timeout.min(Duration::from_secs(5));
+    loop {
+        match minosd::MinosdClient::new(socket_path)
+            .call("minosd.ui.bootstrap", serde_json::json!({}))
+            .await
+        {
+            Ok(reply) => {
+                return reply
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+                    .ok_or_else(|| SessionError::Bootstrap("daemon returned no code".to_string()));
+            }
+            Err(e) if Instant::now() < deadline => {
+                tracing::debug!(
+                    socket = %socket_path.display(),
+                    error = %e,
+                    "waiting for minosd socket / UI token before minting bootstrap code"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(SessionError::Bootstrap(e.to_string())),
+        }
+    }
+}
+
+/// Resolve an isolated Chromium `--user-data-dir` for the AgentShell kiosk surface so an
+/// existing desktop browser profile or stale `SingletonLock` in `~/.config/chromium` never
+/// causes Chromium to delegate and exit immediately (which would tear down `cosmic-comp`).
+pub fn prepare_isolated_browser_profile_dir(
+    data_dir: Option<&Path>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    let base = if let Some(d) = data_dir {
+        d.to_path_buf()
+    } else if let Some(xdg) = xdg_data_home.filter(|s| !s.is_empty()) {
+        PathBuf::from(xdg).join("minos")
+    } else if let Some(h) = home.filter(|s| !s.is_empty()) {
+        PathBuf::from(h).join(".local/share/minos")
+    } else {
+        return None;
+    };
+    let profile_dir = base.join("agentshell-browser");
+    if std::fs::create_dir_all(&profile_dir).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
+        // If a previous crash left a SingletonSocket that nobody is listening on, remove the
+        // stale Singleton* links so Chromium starts cleanly instead of bailing out.
+        let singleton_sock = profile_dir.join("SingletonSocket");
+        let is_dead = match std::os::unix::net::UnixStream::connect(&singleton_sock) {
+            Ok(_) => false,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionRefused || !singleton_sock.exists(),
+        };
+        if is_dead {
+            for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+                let _ = std::fs::remove_file(profile_dir.join(name));
+            }
+        }
+    }
+    Some(profile_dir)
 }
 
 /// Build the `cosmic-comp` Wayland compositor command line.
@@ -624,7 +686,31 @@ async fn propagate_systemd_session_env(env: &BTreeMap<String, String>) {
         .await;
 }
 
-/// Enumerate `wayland-*` socket names inside `xdg_runtime_dir` (excluding `.lock` files).
+/// Check whether a `wayland-*` entry in `xdg_runtime_dir` is a live listening Unix socket
+/// (or a regular test placeholder file), ignoring dead Unix sockets left behind when a
+/// previous Wayland compositor exited without unlinking `wayland-1`.
+pub fn is_active_wayland_entry(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            return match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => true,
+                Err(e) => !matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ),
+            };
+        }
+    }
+    meta.is_file()
+}
+
+/// Enumerate active `wayland-*` socket names inside `xdg_runtime_dir` (excluding `.lock` files
+/// and stale unreferenced sockets from a previous session).
 pub fn list_wayland_sockets(xdg_runtime_dir: &Path) -> BTreeSet<String> {
     let Ok(rd) = std::fs::read_dir(xdg_runtime_dir) else {
         return BTreeSet::new();
@@ -632,7 +718,10 @@ pub fn list_wayland_sockets(xdg_runtime_dir: &Path) -> BTreeSet<String> {
     rd.flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("wayland-") && !name.ends_with(".lock") {
+            if name.starts_with("wayland-")
+                && !name.ends_with(".lock")
+                && is_active_wayland_entry(&entry.path())
+            {
                 Some(name)
             } else {
                 None
@@ -743,16 +832,33 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
                     source,
                 })?;
 
-            let report =
-                wait_for_minosd_health(addr, ready_timeout, poll_interval, Some(&mut child))
-                    .await?;
-            tracing::info!(
-                addr = %addr,
-                protocol = ?report.protocol,
-                revision = ?report.revision,
-                "minosd healthy; launching cosmic-comp"
-            );
-            owned_minosd = Some(child);
+            match wait_for_minosd_health(addr, ready_timeout, poll_interval, Some(&mut child)).await
+            {
+                Ok(report) => {
+                    tracing::info!(
+                        addr = %addr,
+                        protocol = ?report.protocol,
+                        revision = ?report.revision,
+                        "minosd healthy; launching cosmic-comp"
+                    );
+                    owned_minosd = Some(child);
+                }
+                Err(SessionError::MinosdExitedEarly(code)) => {
+                    // An external `systemd --user` `minosd.service` may have won the bind race.
+                    if let Ok(report) =
+                        probe_minosd_health_once(addr, Duration::from_millis(800)).await
+                    {
+                        tracing::info!(
+                            addr = %addr,
+                            protocol = ?report.protocol,
+                            "spawned minosd exited ({code:?}), attached to concurrent systemd minosd"
+                        );
+                    } else {
+                        return Err(SessionError::MinosdExitedEarly(code));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
         Err(_) => {
             tracing::info!(addr = %addr, "waiting for external minosd daemon to become healthy");
@@ -800,7 +906,7 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
         .get("MINOSD_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| plan.runtime_dir.join("minosd.sock"));
-    let code = mint_bootstrap_code(&socket_path).await?;
+    let code = mint_bootstrap_code(&socket_path, ready_timeout).await?;
     let boot_page = write_bootstrap_page(
         &plan.runtime_dir,
         &plan.app_url,
@@ -808,6 +914,22 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
         &mut plan.browser_command,
     )
     .map_err(|e| SessionError::Bootstrap(e.to_string()))?;
+
+    if !plan
+        .browser_command
+        .args
+        .iter()
+        .any(|a| a.starts_with("--user-data-dir="))
+        && let Some(profile_dir) = prepare_isolated_browser_profile_dir(
+            config.data_dir.as_deref(),
+            non_empty_env("XDG_DATA_HOME").as_deref(),
+            non_empty_env("HOME").as_deref(),
+        )
+    {
+        plan.browser_command
+            .args
+            .push(format!("--user-data-dir={}", profile_dir.display()));
+    }
 
     let mut browser_child = Command::new(&plan.browser_command.program)
         .args(&plan.browser_command.args)
@@ -1952,9 +2074,10 @@ mod tests {
                 "--app=http://127.0.0.1:4319",
                 "--start-fullscreen",
                 "--ozone-platform=wayland",
-                "--enable-features=UseOzonePlatform",
+                "--password-store=basic",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-session-crashed-bubble",
                 "--autoplay-policy=no-user-gesture-required",
             ]
         );
@@ -1982,6 +2105,40 @@ mod tests {
         .await
         .expect("discovered new wayland-1 socket");
         assert_eq!(found, "wayland-1");
+
+        #[cfg(unix)]
+        {
+            // A dead Unix socket left behind by an exited COSMIC session must NOT be treated
+            // as a live preexisting socket when cosmic-comp re-binds the same `wayland-1` name.
+            let stale_dir = tempfile::Builder::new()
+                .prefix("minos-wl-")
+                .tempdir_in("/tmp")
+                .expect("stale_dir");
+            let sock_path = stale_dir.path().join("wayland-1");
+            if let Ok(listener) = std::os::unix::net::UnixListener::bind(&sock_path) {
+                assert_eq!(
+                    list_wayland_sockets(stale_dir.path()),
+                    BTreeSet::from(["wayland-1".to_string()])
+                );
+                drop(listener);
+                // File still exists on disk, but nobody is listening anymore (ECONNREFUSED):
+                assert!(sock_path.exists());
+                if std::os::unix::net::UnixStream::connect(&sock_path)
+                    .err()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+                {
+                    assert!(list_wayland_sockets(stale_dir.path()).is_empty());
+                }
+            }
+
+            // Isolated browser profile dir cleans stale Singleton* files while preserving live ones.
+            let profile = prepare_isolated_browser_profile_dir(Some(stale_dir.path()), None, None)
+                .expect("profile dir");
+            let dead_lock = profile.join("SingletonLock");
+            std::fs::write(&dead_lock, b"stale").unwrap();
+            let _ = prepare_isolated_browser_profile_dir(Some(stale_dir.path()), None, None);
+            assert!(!dead_lock.exists());
+        }
     }
 
     #[test]

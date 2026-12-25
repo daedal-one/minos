@@ -73,15 +73,15 @@ User / App Process
                             ├── Lower 0 (metadata): EROFS (/run/uxp/os.erofs — inodes, modes, symlinks, redirect xattrs)
                             └── Lower 1 (data-only `::`): FUSE (@uxp-casd, max_stack_depth=1, FUSE_PASSTHROUGH)
                                   ├── Cold reads: authenticated UXP-STORE / distd QUIC GET → BLAKE3 verify → promote to CAS
-                                  └── Warm reads: FUSE_PASSTHROUGH backing FD (or sealed memfd ≤16 MiB) → XFS (depth 0)
+                                  └── Warm reads: zero-copy on-disk FUSE_PASSTHROUGH backing FD → XFS (depth 0; sealed memfd fallback only on stacked FS)
 ```
 
 ### Critical Kernel Invariants
 
 1. **Data-Only Lower Layer (`::`):** OverlayFS must mount with `lowerdir=<erofs>::<cas>` (Linux 6.5+). Using a single `:` exposes the `00/`..`ff/` CAS shard directories in `/nix/store`.
 2. **Maximum Stack Depth = 2:** `OverlayFS` (2) over `FUSE_PASSTHROUGH` (1) requires a depth-0 backing filesystem (`XFS`/`ext4`). Never place `/mnt/state/cache/uxp` on another stacked filesystem.
-3. **No `fs-verity` on FUSE:** OverlayFS `verity=require` cannot be used over FUSE-backed data files. Integrity is enforced by `@uxp-casd` verifying every chunk's BLAKE3 digest against its authenticated Merkle tree node before serving bytes (`EIO` on mismatch).
-4. **Sealed `memfd`s for Warm Snapshots:** In `distd_client::mount`, warm resident files up to 16 MiB are copied into write/resize/seal-locked Linux `memfd`s (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) before registering `FUSE_PASSTHROUGH` backing IDs, preventing local mutation of CAS bytes behind an open FD.
+3. **No `fs-verity` on FUSE:** OverlayFS `verity=require` cannot be used over FUSE-backed data files. Integrity is enforced by `@uxp-casd` verifying every blob's BLAKE3 digest against its authenticated Merkle tree CID before serving bytes (`EIO` on mismatch).
+4. **Zero-Copy On-Disk Passthrough (Sealed `memfd` Fallback Only):** `@uxp-casd` and `distd_store::mount` register verified read-only (`0444`) on-disk CAS blob FDs directly via `FUSE_DEV_IOC_BACKING_OPEN` (retaining up to 32,768 kernel `BackingId`s in `@uxp-casd` with zero anonymous RAM duplication and zero open userspace FDs per cached blob, sharing XFS's page cache for lazy `mmap` demand paging). Sealed `memfd`s (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, up to 16 MiB / 256 MiB total budget) are used strictly as an automatic fallback when the CAS root sits on a stacked container `OverlayFS` (`s_stack_depth >= 1`).
 5. **Root-Storage Daemon Survival (`@argv[0]`):** `systemd` terminates initrd processes at `switch-root` unless their `argv[0]` begins with `@`. `@uxp-casd` uses this convention so it remains alive for the lifetime of the booted OS.
 6. **Required Kernel Configs:** Linux ≥ 6.9 with `CONFIG_EROFS_FS`, `CONFIG_OVERLAY_FS`, `CONFIG_FUSE_FS`, `CONFIG_FUSE_PASSTHROUGH`, `CONFIG_DM_CRYPT`, `CONFIG_XFS_FS`, and `CONFIG_ZRAM`.
 

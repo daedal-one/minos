@@ -54,6 +54,7 @@ in
     enable = true;
     agentPackage = self.packages.${system}.uxp-agent;
     fsdPackage = self.packages.${system}.uxp-fsd;
+    rdsPackage = self.packages.${system}.uxp-rds;
   };
   # Host <-> VM clipboard over UXP ipc/clip/current (start `uxp-clipd host` on macOS;
   # scripts/run-desktop-vm.sh does it and passes the token via fw_cfg).
