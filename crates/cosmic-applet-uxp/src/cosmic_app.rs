@@ -83,6 +83,8 @@ pub enum Message {
     RevokeGuest(String),
     CheckOsUpdate,
     OsUpdateDone(Result<String, String>),
+    OpenPath(PathBuf),
+    OpenSettings,
 }
 
 impl UxpApplet {
@@ -671,6 +673,38 @@ impl cosmic::Application for UxpApplet {
                 }
                 return self.spawn_refresh_task();
             }
+            Message::OpenPath(path) => {
+                let _ = std::fs::create_dir_all(&path);
+                let _ = std::process::Command::new("cosmic-files")
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                if let Some(id) = self.popup.take() {
+                    return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)));
+                }
+            }
+            Message::OpenSettings => {
+                let launched = std::process::Command::new("cosmic-settings")
+                    .arg("minos")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok();
+                if !launched {
+                    let _ = std::process::Command::new("minos-launcher")
+                        .arg("--settings")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                if let Some(id) = self.popup.take() {
+                    return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)));
+                }
+            }
         }
         Task::none()
     }
@@ -965,6 +999,25 @@ impl cosmic::Application for UxpApplet {
                                 content = content
                                     .add(settings::item("Hardware Security", text::body(hw)));
                             }
+
+                            let home_dir =
+                                std::env::var("HOME").unwrap_or_else(|_| "/home".into());
+                            let quick_actions = row::with_capacity(3)
+                                .spacing(6)
+                                .push(
+                                    button::standard("Shared Folder").on_press(Message::OpenPath(
+                                        PathBuf::from(format!("{home_dir}/UXP-Shared")),
+                                    )),
+                                )
+                                .push(
+                                    button::standard("Synced Home")
+                                        .on_press(Message::OpenPath(PathBuf::from("/uxp/home"))),
+                                )
+                                .push(
+                                    button::suggested("MinOS & UXP Settings…")
+                                        .on_press(Message::OpenSettings),
+                                );
+                            content = content.add(quick_actions);
 
                             Element::from(state.core.applet.popup_container(content))
                                 .map(cosmic::Action::App)

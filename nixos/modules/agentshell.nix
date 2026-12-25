@@ -24,26 +24,76 @@ let
     while kill -0 "$PPID" 2>/dev/null; do ${pkgs.coreutils}/bin/sleep 2; done
   '';
 
+  compositorFlags = lib.optionalString (
+    !(config.services.desktopManager.cosmic.xwayland.enable or false)
+  ) "--no-xwayland";
+
   compositor = pkgs.writeShellScript "minos-agentshell-compositor" ''
-    exec ${pkgs.cosmic-comp}/bin/cosmic-comp "$@" ${sessionUnits}
+    exec ${pkgs.cosmic-comp}/bin/cosmic-comp ${compositorFlags} "$@" ${sessionUnits}
   '';
 
   sessionLauncher = pkgs.writeShellScriptBin "minos-agentshell-launch" ''
+    # Acquire the full login-shell environment (/etc/profile -> XDG_DATA_DIRS, PATH,
+    # /run/wrappers/bin, fonts, cursors, XKB rules) just like upstream `start-cosmic`.
+    if [ -n "''${SHELL:-}" ] && [ "''${1:-}" != "--in-login-shell" ]; then
+      exec "$SHELL" -l -c "exec ${lib.escapeShellArg (placeholder "out")}/bin/minos-agentshell-launch --in-login-shell"
+    fi
+    if [ "''${1:-}" = "--in-login-shell" ]; then
+      shift
+    fi
+
+    export PATH="/run/wrappers/bin:/run/current-system/sw/bin:${
+      lib.makeBinPath [
+        config.systemd.package
+        pkgs.dbus
+        pkgs.coreutils
+      ]
+    }''${PATH:+:$PATH}"
+    export XDG_CURRENT_DESKTOP="COSMIC"
+    export XDG_SESSION_DESKTOP="minos-agentshell"
+    export XDG_SESSION_TYPE="wayland"
+    export XCURSOR_THEME="''${XCURSOR_THEME:-Cosmic}"
+
+    # Reset any failed graphical user units left over from a previous session.
+    for unit in $(${systemctl} --user --no-legend --state=failed --plain list-units 2>/dev/null | ${pkgs.coreutils}/bin/cut -f1 -d' '); do
+      partof="$(${systemctl} --user show -p PartOf --value "$unit" 2>/dev/null || true)"
+      case "$partof" in
+        cosmic-session.target|graphical-session.target|${sessionTarget})
+          ${systemctl} --user reset-failed "$unit" 2>/dev/null || true
+          ;;
+      esac
+    done
+
+    if [ -z "''${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+      if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+      else
+        exec ${pkgs.dbus}/bin/dbus-run-session -- "$0" --in-login-shell "$@"
+      fi
+    fi
+
     # Stop the units however the session ends, so that the next session starts them afresh.
     stop_units() {
-      ${systemctl} --user stop ${sessionTarget}
-      ${systemctl} --user unset-environment WAYLAND_DISPLAY XDG_SESSION_DESKTOP
+      ${systemctl} --user stop ${sessionTarget} 2>/dev/null || true
+      ${systemctl} --user unset-environment WAYLAND_DISPLAY XDG_SESSION_DESKTOP 2>/dev/null || true
     }
     trap stop_units EXIT
     trap 'kill "$!" 2>/dev/null; exit 143' HUP INT TERM
 
-    ${lib.escapeShellArg "${cfg.sessionPackage}/bin/minos-agentshell-session"} \
-      --cosmic-comp-bin ${compositor} \
-      --http-port ${toString cfg.httpPort} \
-      --browser ${lib.escapeShellArg browserBin} \
-      --minosd-bin ${lib.escapeShellArg "${config.minos.daemon.package}/bin/minosd"} \
-      --web-dir ${lib.escapeShellArg (toString cfg.webPackage)} \
-      "$@" &
+    ${lib.optionalString config.minos.daemon.enable ''
+      # Ensure systemd --user's shared minosd.service is started rather than racing a second copy.
+      ${systemctl} --user start minosd.service 2>/dev/null || true
+    ''}
+
+    ${pkgs.systemd}/bin/systemd-cat -t minos-agentshell \
+      ${lib.escapeShellArg "${cfg.sessionPackage}/bin/minos-agentshell-session"} \
+        --cosmic-comp-bin ${compositor} \
+        --http-port ${toString cfg.httpPort} \
+        --browser ${lib.escapeShellArg browserBin} \
+        --minosd-bin ${lib.escapeShellArg "${config.minos.daemon.package}/bin/minosd"} \
+        --web-dir ${lib.escapeShellArg (toString cfg.webPackage)} \
+        ${lib.optionalString config.minos.daemon.enable "--no-spawn-minosd"} \
+        "$@" &
     wait $!
   '';
 

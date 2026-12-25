@@ -10,6 +10,7 @@ pub mod pty;
 pub mod server;
 pub mod store;
 pub mod ui_guardrails;
+pub mod uxp;
 
 pub use auth::{Authority, TokenClaim, UI_TOKEN_FILE_NAME, read_ui_secret, ui_token_path};
 pub use client::{ClientError, MinosdClient, UnixEventSubscription, default_minosd_socket_path};

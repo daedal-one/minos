@@ -185,10 +185,14 @@ impl ToolProvider for CosmicProvider {
                 set_cosmic_theme_mode(mode)
             }
             "cosmic.settings.open" => {
-                let page = args.get("page").and_then(Value::as_str).unwrap_or("").trim();
-                if page.starts_with('-') {
+                let raw_page = args.get("page").and_then(Value::as_str).unwrap_or("").trim();
+                if raw_page.starts_with('-') {
                     return Err(ProviderError::InvalidArgs("invalid 'page'".into()));
                 }
+                let page = match raw_page {
+                    "uxp" | "ai" | "minos-ai" => "minos",
+                    other => other,
+                };
                 let mut cmd = Command::new("cosmic-settings");
                 if !page.is_empty() {
                     cmd.arg(page);

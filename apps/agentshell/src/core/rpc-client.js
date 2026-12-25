@@ -1677,6 +1677,72 @@ export class OfflineMinosdSimulator {
         return { ok: true, revoked_leases: count, revision: this.state.revision };
       }
 
+      case 'minosd.uxp.status': {
+        if (!this._uxpSim) {
+          this._uxpSim = {
+            connected: true,
+            device_id: 'd-localminos000000',
+            device_name: 'MinOS',
+            fabric_id: 'f-personaluxp000',
+            share_dir: '/home/minos/UXP-Shared',
+            can_invite: true,
+            auto_clip: true,
+            auto_notif: true,
+            pairing_active: false,
+            pairing_candidates: [],
+            active_join: null,
+            pending_enrols: [],
+            pending_consents: [],
+            consents: [],
+            peers: [],
+            ai_master_enabled: true,
+            hardware_trust: null,
+          };
+        }
+        return {
+          ...this._uxpSim,
+          active_leases: structuredClone(this.state.active_leases || []),
+        };
+      }
+
+      case 'minosd.uxp.action': {
+        if (!this._uxpSim) {
+          await this.dispatch('minosd.uxp.status', {});
+        }
+        const act = params?.action;
+        if (act === 'pairing_start') {
+          this._uxpSim.pairing_active = true;
+          return { ok: true };
+        }
+        if (act === 'pairing_stop') {
+          this._uxpSim.pairing_active = false;
+          this._uxpSim.pairing_candidates = [];
+          return { ok: true };
+        }
+        if (act === 'set_auto_sync') {
+          this._uxpSim.auto_clip = Boolean(params?.clipboard);
+          this._uxpSim.auto_notif = Boolean(params?.notifications);
+          return { ok: true };
+        }
+        if (act === 'set_ai_master') {
+          this._uxpSim.ai_master_enabled = Boolean(params?.enabled);
+          return { ok: true, ai_master_enabled: this._uxpSim.ai_master_enabled };
+        }
+        if (act === 'invite') {
+          return { ok: true, uri: 'uxp-enrol:simulated-invite' };
+        }
+        if (act === 'revoke_lease') {
+          this.state.active_leases = (this.state.active_leases || []).filter(
+            (l) => l.lease_id !== params?.lease_id
+          );
+          return { ok: true, revoked: true };
+        }
+        if (act === 'panic_revoke') {
+          return this.dispatch('minosd.lease.panic_revoke', {});
+        }
+        return { ok: true };
+      }
+
       default:
         throw this._rpcErr(-32601, `unknown minosd RPC method '${method}'`);
     }
@@ -1707,6 +1773,13 @@ export class OfflineMinosdSimulator {
 // ============================================================================
 // Dual-Mode Live `minosd` WebSocket / HTTP Client + Seamless Offline Fallback
 // ============================================================================
+
+/** Security controls: only the daemon's own answer counts, so they are simulated in demos alone. */
+const LIVE_ONLY_METHODS = new Set([
+  'minosd.uxp.status',
+  'minosd.uxp.action',
+  'minosd.lease.panic_revoke',
+]);
 
 export class MinosdRpcClient {
   constructor({
@@ -2051,12 +2124,19 @@ export class MinosdRpcClient {
         method,
         params: this._normalizeOutgoingParams(method, params),
       });
+      const timeoutMs =
+        method === 'minosd.uxp.action' &&
+        ['consent_approve', 'approve_enrol', 'request_consent', 'pair_peer', 'join', 'quick_start_confirm'].includes(
+          params?.action
+        )
+          ? 255000
+          : 15000;
       const timer = setTimeout(() => {
         if (this._pending.has(id)) {
           this._pending.delete(id);
           reject(new Error(`RPC timeout for ${method}`));
         }
-      }, 15000);
+      }, timeoutMs);
       this._pending.set(id, { resolve, reject, timer });
       this.ws.send(payload);
     });
@@ -2132,7 +2212,11 @@ export class MinosdRpcClient {
           focus_pct: params.focus_pct,
         });
       }
-      if (method !== 'minosd.state.get' && method !== 'minosd.pty.input') {
+      if (
+        method !== 'minosd.state.get' &&
+        method !== 'minosd.pty.input' &&
+        method !== 'minosd.uxp.status'
+      ) {
         await this.refreshState().catch(() => {});
       }
       return res;
@@ -2147,13 +2231,20 @@ export class MinosdRpcClient {
             focus_pct: params.focus_pct,
           });
         }
-        if (method !== 'minosd.state.get') {
+        if (method !== 'minosd.state.get' && method !== 'minosd.uxp.status') {
           await this.refreshState().catch(() => {});
         }
         return res;
-      } catch {
+      } catch (err) {
+        // An answer from the daemon, though an error: it is there, and it said no.
+        if (err?.code !== undefined) throw err;
         this.mode = 'offline';
+        this._scheduleReconnect();
       }
+    }
+
+    if (LIVE_ONLY_METHODS.has(method) && !this.forceOffline && !this.isFileProtocol) {
+      throw new Error('minosd non raggiungibile');
     }
 
     // Offline simulator fallback
