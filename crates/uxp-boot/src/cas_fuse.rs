@@ -1025,8 +1025,8 @@ fn fetch_via_uxp_agent_stream(
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use std::io::{BufRead, BufReader, Read, Write};
 
-    const MAX_AGENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
-    const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_AGENT_LINE_BYTES: u64 = 32 * 1024 * 1024;
+    const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
 
     let read_stream = stream
@@ -1080,7 +1080,7 @@ fn fetch_via_uxp_agent_stream(
                 }
                 if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
                     return Err(BootError::Command(
-                        "uxp-agent response exceeded 16 MiB line limit".into(),
+                        "uxp-agent response exceeded 32 MiB line limit".into(),
                     ));
                 }
 
@@ -1107,7 +1107,7 @@ fn fetch_via_uxp_agent_stream(
                     let permanent = msg.contains("No such file")
                         || msg.contains("not found")
                         || msg.contains("capability denied")
-                        || msg.contains("exceeded 16 MiB");
+                        || msg.contains("exceeded ");
                     chunk_err = Some(e);
                     if permanent || attempt == 3 {
                         break;
@@ -2521,8 +2521,8 @@ mod tests {
                 let mut out = serde_json::to_string(&resp).unwrap();
                 out.push('\n');
                 assert!(
-                    out.len() < 16 * 1024 * 1024,
-                    "each chunk JSON line must stay well under 16 MiB"
+                    out.len() < 32 * 1024 * 1024,
+                    "each chunk JSON line must stay well under 32 MiB"
                 );
                 server_stream.write_all(out.as_bytes()).unwrap();
                 server_stream.flush().unwrap();
@@ -2541,7 +2541,7 @@ mod tests {
         drop(client_stream);
         let req_count = handle.join().unwrap();
 
-        assert_eq!(req_count, 10);
+        assert_eq!(req_count, 3);
         assert_eq!(fetched.len(), payload.len());
         assert_eq!(fetched, *payload);
     }
