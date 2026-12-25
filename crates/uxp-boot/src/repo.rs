@@ -806,8 +806,10 @@ fn hydrate_manifest_blobs(
 ) -> Result<HydrateStats, BootError> {
     let total_blobs = blobs.len();
     let total_bytes: u64 = blobs.iter().map(|b| b.size).sum();
-    let is_tty = std::io::stderr().is_terminal();
-    let show_progress = (is_tty && total_blobs >= 16) || total_blobs >= 256;
+    let progress_json = std::env::var_os("UXP_BOOT_PROGRESS_JSON")
+        .is_some_and(|v| v == "1" || v == "true");
+    let is_tty = !progress_json && std::io::stderr().is_terminal();
+    let show_progress = !progress_json && ((is_tty && total_blobs >= 16) || total_blobs >= 256);
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
@@ -985,7 +987,37 @@ fn hydrate_manifest_blobs(
     let dl_start = Instant::now();
 
     std::thread::scope(|s| {
-        if show_progress {
+        if progress_json {
+            let done_blobs_ref = &done_blobs;
+            let done_bytes_ref = &done_bytes;
+            let finished_ref = &finished;
+            s.spawn(move || {
+                let mut stderr = std::io::stderr();
+                let emit = |stderr: &mut std::io::Stderr, db: usize, dbytes: u64| {
+                    let secs = dl_start.elapsed().as_secs_f64().max(0.001);
+                    let rate_bps = (dbytes as f64 / secs) as u64;
+                    let _ = writeln!(
+                        stderr,
+                        "{{\"phase\":\"hydrate\",\"done_blobs\":{db},\"total_blobs\":{missing_count},\"done_bytes\":{dbytes},\"total_bytes\":{missing_bytes},\"rate_bps\":{rate_bps}}}"
+                    );
+                    let _ = stderr.flush();
+                };
+                emit(&mut stderr, 0, 0);
+                while !finished_ref.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    emit(
+                        &mut stderr,
+                        done_blobs_ref.load(Ordering::Relaxed),
+                        done_bytes_ref.load(Ordering::Relaxed),
+                    );
+                }
+                emit(
+                    &mut stderr,
+                    done_blobs_ref.load(Ordering::Relaxed),
+                    done_bytes_ref.load(Ordering::Relaxed),
+                );
+            });
+        } else if show_progress {
             let done_blobs_ref = &done_blobs;
             let done_bytes_ref = &done_bytes;
             let finished_ref = &finished;

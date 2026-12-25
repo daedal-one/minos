@@ -11,6 +11,7 @@ members = [
     "crates/minosd",
     "crates/minos-agentshell-session",
     "crates/uxp-approve",
+    "crates/minos-installer",
 ]
 
 [workspace.package]
