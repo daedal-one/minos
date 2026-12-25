@@ -36,6 +36,19 @@
   background: var(--cosmic-accent);
 }
 
+#devices-popover {
+  width: 336px;
+  max-height: min(78vh, 560px);
+  overflow-y: auto;
+}
+
+.status-lease-pip.attention {
+  background: #fbbf24;
+  box-shadow: 0 0 8px #fbbf24;
+  width: 6.5px;
+  height: 6.5px;
+}
+
 .bubble-summary {
   display: none;
 }

@@ -20,6 +20,7 @@ in
     enable = true;
     agentPackage = self.packages.${system}.uxp-agent;
     fsdPackage = self.packages.${system}.uxp-fsd;
+    rdsPackage = self.packages.${system}.uxp-rds;
   };
   # Toggle to true when building with Craft apps included (adds Rust build time on first build)
   minos.craftApps.enable = lib.mkDefault false;

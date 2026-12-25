@@ -94,38 +94,75 @@ impl MirroredBridgeControl {
     }
 }
 
-impl ControlTransport for MirroredBridgeControl {
-    fn send(&self, req: &ControlRequest) -> std::io::Result<ControlResponse> {
+impl MirroredBridgeControl {
+    /// Apply `req` locally and to the bridge daemon. The second value says why the daemon, which
+    /// enforces leases for sandboxed agents, did not confirm it; `None` if it did or is not running.
+    fn send_both(
+        &self,
+        req: &ControlRequest,
+    ) -> std::io::Result<(ControlResponse, Option<String>)> {
         let local_resp = self.local.send(req)?;
-        if let Some(client) = self.client() {
-            match client.send(req) {
-                Ok(_) => {
-                    if let Ok(mut set) = self.synced_leases.lock() {
-                        match req {
-                            ControlRequest::GrantLease { lease } => {
-                                set.insert(lease.lease_id.clone());
-                            }
-                            ControlRequest::RevokeLease { lease_id } => {
-                                set.remove(lease_id);
-                            }
-                            ControlRequest::PanicRevokeAll => {
-                                set.clear();
-                            }
-                            ControlRequest::GetStatus | ControlRequest::SetMasterEnabled { .. } => {
-                            }
+        let Some(client) = self.client() else {
+            return Ok((local_resp, None));
+        };
+        let problem = match client.send(req) {
+            Ok(ControlResponse::Error { message }) => Some(message),
+            Ok(_) => {
+                if let Ok(mut set) = self.synced_leases.lock() {
+                    match req {
+                        ControlRequest::GrantLease { lease } => {
+                            set.insert(lease.lease_id.clone());
                         }
+                        ControlRequest::RevokeLease { lease_id } => {
+                            set.remove(lease_id);
+                        }
+                        ControlRequest::PanicRevokeAll => {
+                            set.clear();
+                        }
+                        ControlRequest::GetStatus | ControlRequest::SetMasterEnabled { .. } => {}
                     }
                 }
-                Err(e) => {
-                    tracing::debug!(
-                        error = %e,
-                        "uxp-mcp-bridge daemon socket unavailable during lease sync"
-                    );
-                }
+                None
             }
+            // A socket file nobody listens on: there is no daemon left to enforce anything.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = &problem {
+            tracing::warn!(error = %why, "uxp-mcp-bridge daemon did not confirm a lease change");
         }
-        Ok(local_resp)
+        Ok((local_resp, problem))
     }
+
+    /// As `send`, but fails unless a running daemon confirmed the change too.
+    fn send_confirmed(&self, req: &ControlRequest) -> Result<ControlResponse, String> {
+        match self.send_both(req) {
+            Ok((resp, None)) => Ok(resp),
+            Ok((_, Some(why))) => Err(why),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+impl ControlTransport for MirroredBridgeControl {
+    fn send(&self, req: &ControlRequest) -> std::io::Result<ControlResponse> {
+        self.send_both(req).map(|(resp, _)| resp)
+    }
+}
+
+/// The error for a revocation or switch-off that the bridge daemon did not confirm.
+fn bridge_unconfirmed(what: &str, why: &str) -> RpcError {
+    RpcError::new(
+        -32011,
+        format!("{what} was not confirmed by the AI bridge, so agents may still have access: {why}"),
+    )
 }
 
 /// Write a bubble's `0600` `mcp_config.json`, handing its MCP servers the agent token.
@@ -1318,6 +1355,105 @@ impl MinosStateStore {
             return remote_leases;
         }
         self.policy_engine.active_leases()
+    }
+
+    pub fn current_active_leases(&self) -> Vec<uxp_mcp_bridge::policy::CapabilityLease> {
+        self.synced_active_leases()
+    }
+
+    pub fn bridge_ai_master_enabled(&self) -> bool {
+        let bridge_ctrl = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
+        if let Some(client) = bridge_ctrl.client()
+            && let Ok(st) = client.status()
+        {
+            self.policy_engine.set_master_enabled(st.ai_master_enabled);
+            return st.ai_master_enabled;
+        }
+        self.policy_engine.is_master_enabled()
+    }
+
+    pub fn set_bridge_ai_master_enabled(&self, enabled: bool) -> Result<bool, RpcError> {
+        let bridge_ctrl = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
+        let sent = bridge_ctrl.send_confirmed(&ControlRequest::SetMasterEnabled { enabled });
+        let rev = {
+            let mut guard = self.inner.lock().expect("store mutex poisoned");
+            bump_and_persist(&self.data_dir, &mut guard.state)
+        };
+        self.emit_state_updated(rev);
+        sent.map_err(|why| bridge_unconfirmed("the AI access change", &why))?;
+        Ok(self.policy_engine.is_master_enabled())
+    }
+
+    pub fn revoke_single_lease(&self, lease_id: &str) -> Result<bool, RpcError> {
+        let bridge_ctrl = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
+        let resp = bridge_ctrl.send_confirmed(&ControlRequest::RevokeLease {
+            lease_id: lease_id.to_string(),
+        });
+        let mut removed_from_bubble = false;
+        let rev = {
+            let mut guard = self.inner.lock().expect("store mutex poisoned");
+            for b in &mut guard.state.bubbles {
+                let before = b.lease_ids.len();
+                b.lease_ids.retain(|id| id != lease_id);
+                if b.lease_ids.len() != before {
+                    removed_from_bubble = true;
+                }
+            }
+            bump_and_persist(&self.data_dir, &mut guard.state)
+        };
+        self.emit_state_updated(rev);
+        let resp = resp.map_err(|why| bridge_unconfirmed("the revocation", &why))?;
+        let removed_from_policy =
+            matches!(resp, ControlResponse::RevokedCount { count } if count > 0);
+        Ok(removed_from_policy || removed_from_bubble)
+    }
+
+    /// Everything is revoked here either way; the error says that the bridge daemon did not confirm.
+    pub fn panic_revoke_all_leases(&self) -> Result<usize, RpcError> {
+        let before = self.synced_active_leases().len();
+        let bridge_ctrl = MirroredBridgeControl::new(
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.daemon_synced_leases),
+        );
+        let sent = bridge_ctrl.send_confirmed(&ControlRequest::PanicRevokeAll);
+        let rev = {
+            let mut guard = self.inner.lock().expect("store mutex poisoned");
+            for b in &mut guard.state.bubbles {
+                b.lease_ids.clear();
+                if matches!(b.status, BubbleStatus::Running | BubbleStatus::AwaitingApproval) {
+                    b.status = BubbleStatus::Idle;
+                }
+            }
+            let mut denied_ids = Vec::new();
+            for gate in &mut guard.state.approvals {
+                if gate.status == ApprovalStatus::Pending {
+                    gate.status = ApprovalStatus::Denied;
+                    denied_ids.push(gate.approval_id.clone());
+                }
+            }
+            for id in denied_ids {
+                guard.private_confirm_tokens.remove(&id);
+            }
+            bump_and_persist(&self.data_dir, &mut guard.state)
+        };
+        self.emit(
+            "state",
+            "leases.panic_revoked",
+            rev,
+            json!({ "revoked_leases": before }),
+        );
+        self.emit_state_updated(rev);
+        sent.map_err(|why| bridge_unconfirmed("Panic Revoke", &why))?;
+        Ok(before)
     }
 
     // ========================================================================
@@ -4156,6 +4292,30 @@ fn seed_default_state(data_dir: &Path) -> PersistedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revocation_the_bridge_does_not_confirm_is_an_error() {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("bridge.sock");
+        let policy = Arc::new(PolicyEngine::default());
+        let control = MirroredBridgeControl {
+            local: InProcessControl::new(Arc::clone(&policy)),
+            daemon_socket: Some(sock.clone()),
+            synced_leases: Arc::default(),
+        };
+        let off = ControlRequest::SetMasterEnabled { enabled: false };
+
+        // Listening, but it never answers. The change still applies here.
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert!(control.send_confirmed(&off).is_err());
+        assert!(!policy.is_master_enabled());
+        assert!(control.send_confirmed(&ControlRequest::PanicRevokeAll).is_err());
+
+        // Gone, its socket file left behind: nobody else holds leases.
+        drop(listener);
+        assert!(control.send_confirmed(&off).is_ok());
+    }
 
     #[cfg(unix)]
     #[test]

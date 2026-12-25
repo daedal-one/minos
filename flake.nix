@@ -247,7 +247,7 @@
           '';
         in
         {
-          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-guest-gateway uxp-keyd;
+          inherit (uxpPkgs) uxp-agent uxp-fsd uxp-rds uxp-guest-gateway uxp-keyd;
           uxp-boot = (mkCrate pkgs "uxp-boot").overrideAttrs (old: {
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.openssl
@@ -493,6 +493,10 @@
         service-sandbox = import ./nixos/tests/service-sandbox.nix {
           inherit pkgs self;
         };
+        login-scripts = pkgs.runCommand "minos-login-scripts" { } ''
+          bash ${./nixos}/tests/login-scripts.sh
+          touch $out
+        '';
         cosmic-session = import ./nixos/tests/cosmic-session.nix { inherit pkgs; };
         cosmic-session-selinux-enforcing = import ./nixos/tests/cosmic-session.nix {
           inherit pkgs;

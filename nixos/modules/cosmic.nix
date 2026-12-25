@@ -3,6 +3,7 @@
 let
   cfg = config.minos.cosmic;
   system = pkgs.stdenv.hostPlatform.system;
+  sandbox = import ../lib/sandbox.nix;
 
   # Copy of a cached store path minus `paths` (relative to the output), with its
   # self-references rewritten to the copy. Same name, so it can stand in for the original
@@ -36,8 +37,18 @@ let
       $defaults_src > $out/${shortcutsDir}/defaults
   '';
 
-  # COSMIC's first-run panel layouts with the UXP applet added: access requests from paired
-  # devices are answered there, so it has to be on the panel without the user adding it.
+  # COSMIC panel's runtime fallback schema (`share/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings`)
+  # AND cosmic-initial-setup layouts, both with `com.minos.CosmicAppletUxp` inserted next to Notifications
+  # so paired-device access requests and Pairing Mode are always reachable on the panel out of the box.
+  minosPanelDefaults = pkgs.runCommand "minos-cosmic-panel-defaults" { } ''
+    mkdir -p "$out/share/cosmic"
+    cp -a ${pkgs.cosmic-panel.src}/data/default_schema/. "$out/share/cosmic/"
+    chmod -R u+w "$out/share/cosmic"
+    wings="$out/share/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings"
+    grep -q '"com.system76.CosmicAppletNotifications",' "$wings"
+    sed -i 's|"com.system76.CosmicAppletNotifications",|"com.minos.CosmicAppletUxp", "com.system76.CosmicAppletNotifications",|' "$wings"
+  '';
+
   minosPanelLayouts = pkgs.runCommand "minos-cosmic-panel-layouts" { } ''
     cd ${pkgs.cosmic-initial-setup}/share/cosmic-layouts
     for f in */com.system76.CosmicPanel.Panel/v1/plugins_wings; do
@@ -48,6 +59,16 @@ let
     done
   '';
 
+  # Preserve default COSMIC theme presets without installing `cosmic-initial-setup`'s duplicate wizard.
+  minosCosmicThemes = pkgs.runCommand "minos-cosmic-themes" { } ''
+    if [ -d ${pkgs.cosmic-initial-setup}/share/cosmic-themes ]; then
+      mkdir -p "$out/share"
+      cp -a ${pkgs.cosmic-initial-setup}/share/cosmic-themes "$out/share/cosmic-themes"
+    else
+      mkdir -p "$out"
+    fi
+  '';
+
   # Pure-Rust libcosmic desktop entries — zero Python, GTK, or Qt dependencies
   minosLauncherDesktop = pkgs.makeDesktopItem {
     name = "com.minos.Launcher";
@@ -56,15 +77,6 @@ let
     exec = "${self.packages.${system}.minos-launcher}/bin/minos-launcher";
     icon = "system-search-symbolic";
     categories = [ "System" "Utility" ];
-  };
-
-  minosSettingsDesktop = pkgs.makeDesktopItem {
-    name = "com.minos.Settings";
-    desktopName = "MinOS AI & UXP Settings";
-    comment = "Configure AI provider, API key, trust defaults, and UXP device identity";
-    exec = "${self.packages.${system}.minos-launcher}/bin/minos-launcher --settings";
-    icon = "preferences-system-symbolic";
-    categories = [ "Settings" "System" ];
   };
 
   # Zero-patch COSMIC panel applet discovery via standard XDG desktop entry
@@ -81,10 +93,10 @@ let
     };
   };
 
-  # Tier B HUD seam + shared Cargo target dir: build all 4 interactive COSMIC GUI apps
-  # (cosmic-files, cosmic-edit, cosmic-term, cosmic-player) in a single derivation with a
-  # shared CARGO_TARGET_DIR so libcosmic/iced/wgpu/naga/zbus/image compile ONCE instead of 4x,
-  # while also stripping unused X11 features (MinOS is Wayland-only).
+  # Tier B HUD seam + native `MinOS & UXP` page in `cosmic-settings` + shared Cargo target dir:
+  # build all 5 interactive COSMIC GUI apps (cosmic-files, cosmic-edit, cosmic-term, cosmic-player,
+  # cosmic-settings) in a single derivation with a shared CARGO_TARGET_DIR so libcosmic/iced/wgpu
+  # compile ONCE instead of 5x, while stripping unused X11 features (MinOS is Wayland-only).
   cosmicHudBundle =
     let
       apps = [
@@ -108,6 +120,11 @@ let
           pkg = pkgs.cosmic-player;
           packages = "";
         }
+        {
+          name = "cosmic-settings";
+          pkg = pkgs.cosmic-settings;
+          packages = "";
+        }
       ];
       targetTriple = pkgs.stdenv.hostPlatform.rust.rustcTargetSpec;
     in
@@ -116,6 +133,7 @@ let
       version = pkgs.cosmic-files.version;
       dontUnpack = true;
       dontConfigure = true;
+      dontUseCmakeConfigure = true;
       dontUseJustBuild = true;
       dontUseJustInstall = true;
       dontUseJustCheck = true;
@@ -124,6 +142,8 @@ let
       nativeBuildInputs = with pkgs; [
         rustc
         cargo
+        cmake
+        desktop-file-utils
         just
         pkg-config
         python3
@@ -131,7 +151,16 @@ let
         libcosmicAppHook
       ];
 
-      buildInputs = lib.concatMap (a: a.pkg.buildInputs or [ ]) apps;
+      buildInputs = lib.unique (lib.concatMap (a: a.pkg.buildInputs or [ ]) apps);
+
+      preFixup = ''
+        libcosmicAppWrapperArgs+=(
+          --prefix PATH : ${lib.makeBinPath [ pkgs.cosmic-randr ]}
+          --prefix XDG_DATA_DIRS : ${lib.makeSearchPathOutput "bin" "share" [ pkgs.isocodes ]}
+          --set-default X11_BASE_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/base.xml
+          --set-default X11_BASE_EXTRA_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/extra.xml
+        )
+      '';
 
       env =
         {
@@ -171,6 +200,9 @@ let
           done
 
           python3 ${../patches/apply-libcosmic-hud.py} "$vendor_dir" ${../patches/libcosmic_hud_bridge.rs}
+          if [ "$name" = "cosmic-settings" ]; then
+            python3 ${../patches/apply-cosmic-settings-minos.py} "$app_dir" ${../patches/cosmic_settings_minos_page.rs}
+          fi
           mkdir -p "$app_dir/.cargo"
           sed "s|@vendor@|$vendor_dir|g" "$vendor_dir/.cargo/config.toml" > "$app_dir/.cargo/config.toml"
 
@@ -181,6 +213,23 @@ let
             done
           else
             cargo build -j "$NIX_BUILD_CORES" --target "$CARGO_BUILD_TARGET" --offline --profile release
+          fi
+          if [ "$name" = "cosmic-settings" ]; then
+            mkdir -p "$app_dir/target/xdgen"
+            cat > "$app_dir/target/xdgen/com.system76.CosmicSettings.Minos.desktop" <<'EOF'
+[Desktop Entry]
+Name=MinOS & UXP
+Comment=UXP paired devices, Continuity permissions, and MinOS AI assistant.
+Type=Application
+Exec=cosmic-settings minos
+Terminal=false
+Categories=COSMIC
+Keywords=COSMIC;MinOS;UXP;AI;Pairing;Continuity;Gemini;Claude;Trust;
+NoDisplay=true
+OnlyShowIn=COSMIC
+Icon=network-workgroup-symbolic
+StartupNotify=true
+EOF
           fi
           just --set prefix "$out" --set cargo-target-dir "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET" install
           popd >/dev/null
@@ -303,9 +352,10 @@ in
   })
   {
     services.desktopManager.cosmic.enable = true;
+    services.desktopManager.cosmic.showExcludedPkgsWarning = lib.mkDefault false;
     services.displayManager.cosmic-greeter.enable = true;
 
-    # Auto-open MinOS AI (onboarding on first run) on COSMIC login
+    # Start MinOS Launcher silently in background on COSMIC login (no duplicate onboarding popup).
     environment.etc."xdg/autostart/com.minos.Launcher.desktop".text = ''
       [Desktop Entry]
       Type=Application
@@ -315,12 +365,35 @@ in
       X-GNOME-Autostart-enabled=true
     '';
 
+    # Suppress duplicate COSMIC initial-setup welcome wizard and ensure existing accounts
+    # get `com.minos.CosmicAppletUxp` seeded onto the COSMIC panel once.
+    systemd.user.services.minos-cosmic-user-init = {
+      description = "Initialize MinOS COSMIC user session defaults and UXP panel applet";
+      wantedBy = [ "graphical-session-pre.target" "default.target" ];
+      before = [ "graphical-session.target" ];
+      unitConfig.ConditionUser = "!@system";
+      path = [ pkgs.coreutils pkgs.gnugrep pkgs.gnused ];
+      serviceConfig = sandbox.user // {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        PrivateNetwork = true;
+        ReadWritePaths = "%h";
+      };
+      script = ''
+        . ${../lib/cosmic-user-init.sh}
+      '';
+    };
+
     environment.cosmic.excludePackages =
-      lib.optionals cfg.hudBridge (with pkgs; [
+      [
+        pkgs.cosmic-initial-setup
+      ]
+      ++ lib.optionals cfg.hudBridge (with pkgs; [
         cosmic-files
         cosmic-edit
         cosmic-term
         cosmic-player
+        cosmic-settings
       ]);
 
     environment.systemPackages =
@@ -329,7 +402,9 @@ in
         pop-launcher
         self.packages.${system}.cosmic-applet-uxp
         uxpAppletDesktop
+        (lib.hiPrio minosPanelDefaults)
         (lib.hiPrio minosPanelLayouts)
+        minosCosmicThemes
         libnotify # notify-send, for the applet and launcher
       ]
       ++ lib.optionals cfg.hudBridge [
@@ -338,7 +413,6 @@ in
       ++ lib.optionals cfg.replaceLauncher [
         self.packages.${system}.minos-launcher
         minosLauncherDesktop
-        minosSettingsDesktop
         (lib.hiPrio minosSystemActions)
       ];
   }

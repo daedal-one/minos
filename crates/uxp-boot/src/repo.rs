@@ -330,6 +330,14 @@ fn discover_live_uxp_socket_sources() -> Vec<String> {
             sockets.push(p);
         }
     }
+    if let Ok(entries) = fs::read_dir("/run/uxp-agent") {
+        for entry in entries.flatten() {
+            let p = entry.path().join("ctl.sock");
+            if is_unix_socket(&p) && !sockets.contains(&p) {
+                sockets.push(p);
+            }
+        }
+    }
     if let Ok(entries) = fs::read_dir("/run/user") {
         for entry in entries.flatten() {
             let p = entry.path().join("uxp-agent.sock");
@@ -733,6 +741,7 @@ fn format_eta(secs: u64) -> String {
 }
 
 fn render_progress_bar(
+    label: &str,
     done_blobs: usize,
     total_blobs: usize,
     done_bytes: u64,
@@ -771,14 +780,14 @@ fn render_progress_bar(
     let empty_bar = "░".repeat(empty);
     if use_color {
         format!(
-            "  \x1b[1;36m[\x1b[0;36m{filled_bar}\x1b[90m{empty_bar}\x1b[1;36m]\x1b[0m \x1b[1m{:5.1}%\x1b[0m  {done_blobs}/{total_blobs}  {}/{}  {rate_mib:.0} MiB/s  {eta_str}",
+            "  {label} \x1b[1;36m[\x1b[0;36m{filled_bar}\x1b[90m{empty_bar}\x1b[1;36m]\x1b[0m \x1b[1m{:5.1}%\x1b[0m  {done_blobs}/{total_blobs}  {}/{}  {rate_mib:.1} MiB/s  {eta_str}",
             frac * 100.0,
             format_bytes_human(done_bytes),
             format_bytes_human(total_bytes),
         )
     } else {
         format!(
-            "  [{filled_bar}{empty_bar}] {:5.1}%  {done_blobs}/{total_blobs}  {}/{}  {rate_mib:.0} MiB/s  {eta_str}",
+            "  {label} [{filled_bar}{empty_bar}] {:5.1}%  {done_blobs}/{total_blobs}  {}/{}  {rate_mib:.1} MiB/s  {eta_str}",
             frac * 100.0,
             format_bytes_human(done_bytes),
             format_bytes_human(total_bytes),
@@ -786,8 +795,10 @@ fn render_progress_bar(
     }
 }
 
-/// Parallel, single-hash bulk hydration of CAS blobs with a live progress bar and a single
-/// filesystem sync at the end instead of per-blob `fsync()`.
+/// Two-phase parallel CAS hydration:
+/// 1. Verify existing local CAS blobs so SSD hash checks do not skew network transfer rate/ETA.
+/// 2. Download only missing delta blobs (scheduled largest-first so a single large blob never stalls
+///    at 99% on one worker thread), followed by a single store sync at the end.
 fn hydrate_manifest_blobs(
     cas: &CasStore,
     sources: &[String],
@@ -803,16 +814,175 @@ fn hydrate_manifest_blobs(
         .unwrap_or(4)
         .min(total_blobs.max(1));
 
+    // Phase 1: Parallel local cache verification.
+    let verify_next = AtomicUsize::new(0);
+    let verify_done_blobs = AtomicUsize::new(0);
+    let verify_done_bytes = AtomicU64::new(0);
+    let reused_blobs = AtomicUsize::new(0);
+    let reused_bytes = AtomicU64::new(0);
+    let verify_abort = AtomicBool::new(false);
+    let verify_finished = AtomicBool::new(false);
+    let verify_err: Mutex<Option<BootError>> = Mutex::new(None);
+    let missing_indices: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let verify_start = Instant::now();
+
+    std::thread::scope(|s| {
+        if show_progress {
+            let db_ref = &verify_done_blobs;
+            let dbytes_ref = &verify_done_bytes;
+            let fin_ref = &verify_finished;
+            s.spawn(move || {
+                let mut stderr = std::io::stderr();
+                let mut last_pct_step = 0usize;
+                while !fin_ref.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let db = db_ref.load(Ordering::Relaxed);
+                    let dbytes = dbytes_ref.load(Ordering::Relaxed);
+                    if is_tty {
+                        let line = render_progress_bar(
+                            "Verifying cache",
+                            db,
+                            total_blobs,
+                            dbytes,
+                            total_bytes,
+                            verify_start.elapsed(),
+                            true,
+                        );
+                        let _ = write!(stderr, "\r{line}\x1b[K");
+                        let _ = stderr.flush();
+                    } else {
+                        let pct = if total_blobs > 0 {
+                            (db * 100) / total_blobs
+                        } else {
+                            100
+                        };
+                        if pct >= last_pct_step + 25 {
+                            last_pct_step = (pct / 25) * 25;
+                            let line = render_progress_bar(
+                                "Verifying cache",
+                                db,
+                                total_blobs,
+                                dbytes,
+                                total_bytes,
+                                verify_start.elapsed(),
+                                false,
+                            );
+                            let _ = writeln!(stderr, "{line}");
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_ref = &verify_next;
+            let db_ref = &verify_done_blobs;
+            let dbytes_ref = &verify_done_bytes;
+            let rb_ref = &reused_blobs;
+            let rbytes_ref = &reused_bytes;
+            let abort_ref = &verify_abort;
+            let err_ref = &verify_err;
+            let missing_ref = &missing_indices;
+
+            handles.push(s.spawn(move || {
+                let mut local_missing = Vec::new();
+                loop {
+                    if abort_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_blobs {
+                        break;
+                    }
+                    let blob = &blobs[idx];
+                    match decode_hex_32(&blob.cid) {
+                        Ok(expected_cid) => {
+                            let local_path = cas.blob_path(&blob.cid);
+                            if local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok() {
+                                rb_ref.fetch_add(1, Ordering::Relaxed);
+                                rbytes_ref.fetch_add(blob.size, Ordering::Relaxed);
+                            } else {
+                                local_missing.push(idx);
+                            }
+                            dbytes_ref.fetch_add(blob.size, Ordering::Relaxed);
+                            db_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            let mut guard = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !local_missing.is_empty() {
+                    missing_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local_missing);
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        verify_finished.store(true, Ordering::Relaxed);
+    });
+
+    if let Some(err) = verify_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        if show_progress && is_tty {
+            let _ = writeln!(std::io::stderr());
+        }
+        return Err(err);
+    }
+
+    let rb = reused_blobs.load(Ordering::Relaxed);
+    let rbytes = reused_bytes.load(Ordering::Relaxed);
+    let mut missing = missing_indices
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    // Schedule largest delta blobs first to eliminate long single-thread tail stalls at 98-99%.
+    missing.sort_by(|&a, &b| blobs[b].size.cmp(&blobs[a].size));
+
+    let missing_count = missing.len();
+    let missing_bytes: u64 = missing.iter().map(|&i| blobs[i].size).sum();
+
+    if show_progress {
+        let mut stderr = std::io::stderr();
+        let summary = format!(
+            "{rb}/{total_blobs} blobs reused locally ({}), {missing_count} delta blobs to fetch ({})",
+            format_bytes_human(rbytes),
+            format_bytes_human(missing_bytes),
+        );
+        if is_tty {
+            let _ = writeln!(stderr, "\r  \x1b[1;32m[OK]\x1b[0m Cache check: {summary}\x1b[K");
+        } else {
+            let _ = writeln!(stderr, "  Cache check: {summary}");
+        }
+    }
+
+    if missing.is_empty() {
+        return Ok(HydrateStats {
+            fetched_blobs: 0,
+            reused_blobs: rb,
+            fetched_bytes: 0,
+        });
+    }
+
+    // Phase 2: Parallel network download of missing delta blobs only.
+    let dl_workers = worker_count.min(missing_count.max(1));
     let next_idx = AtomicUsize::new(0);
     let done_blobs = AtomicUsize::new(0);
     let done_bytes = AtomicU64::new(0);
     let fetched_blobs = AtomicUsize::new(0);
-    let reused_blobs = AtomicUsize::new(0);
     let fetched_bytes = AtomicU64::new(0);
     let abort = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
     let first_err: Mutex<Option<BootError>> = Mutex::new(None);
-    let start = Instant::now();
+    let dl_start = Instant::now();
 
     std::thread::scope(|s| {
         if show_progress {
@@ -828,29 +998,31 @@ fn hydrate_manifest_blobs(
                     let dbytes = done_bytes_ref.load(Ordering::Relaxed);
                     if is_tty {
                         let line = render_progress_bar(
+                            "Fetching delta ",
                             db,
-                            total_blobs,
+                            missing_count,
                             dbytes,
-                            total_bytes,
-                            start.elapsed(),
+                            missing_bytes,
+                            dl_start.elapsed(),
                             true,
                         );
                         let _ = write!(stderr, "\r{line}\x1b[K");
                         let _ = stderr.flush();
                     } else {
-                        let pct = if total_blobs > 0 {
-                            (db * 100) / total_blobs
+                        let pct = if missing_count > 0 {
+                            (db * 100) / missing_count
                         } else {
                             100
                         };
                         if pct >= last_pct_step + 10 {
                             last_pct_step = (pct / 10) * 10;
                             let line = render_progress_bar(
+                                "Fetching delta",
                                 db,
-                                total_blobs,
+                                missing_count,
                                 dbytes,
-                                total_bytes,
-                                start.elapsed(),
+                                missing_bytes,
+                                dl_start.elapsed(),
                                 false,
                             );
                             let _ = writeln!(stderr, "{line}");
@@ -860,13 +1032,13 @@ fn hydrate_manifest_blobs(
             });
         }
 
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        let missing_slice = missing.as_slice();
+        let mut handles = Vec::with_capacity(dl_workers);
+        for _ in 0..dl_workers {
             let next_idx_ref = &next_idx;
             let done_blobs_ref = &done_blobs;
             let done_bytes_ref = &done_bytes;
             let fetched_blobs_ref = &fetched_blobs;
-            let reused_blobs_ref = &reused_blobs;
             let fetched_bytes_ref = &fetched_bytes;
             let abort_ref = &abort;
             let first_err_ref = &first_err;
@@ -876,20 +1048,13 @@ fn hydrate_manifest_blobs(
                     if abort_ref.load(Ordering::Relaxed) {
                         break;
                     }
-                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total_blobs {
+                    let pos = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= missing_slice.len() {
                         break;
                     }
-                    let blob = &blobs[idx];
+                    let blob = &blobs[missing_slice[pos]];
                     let res: Result<(), BootError> = (|| {
                         let expected_cid = decode_hex_32(&blob.cid)?;
-                        let local_path = cas.blob_path(&blob.cid);
-                        if local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok() {
-                            reused_blobs_ref.fetch_add(1, Ordering::Relaxed);
-                            done_bytes_ref.fetch_add(blob.size, Ordering::Relaxed);
-                            done_blobs_ref.fetch_add(1, Ordering::Relaxed);
-                            return Ok(());
-                        }
                         let blob_rel = format!("blobs/{}/{}", &blob.cid[..2], blob.cid);
                         let bytes = fetch_from_any_verified(sources, &blob_rel, &expected_cid)?;
                         let len = bytes.len() as u64;
@@ -926,7 +1091,6 @@ fn hydrate_manifest_blobs(
     }
 
     let fb = fetched_blobs.load(Ordering::Relaxed);
-    let rb = reused_blobs.load(Ordering::Relaxed);
     let fbytes = fetched_bytes.load(Ordering::Relaxed);
 
     if fb > 0 {
@@ -934,7 +1098,7 @@ fn hydrate_manifest_blobs(
             let mut stderr = std::io::stderr();
             let _ = write!(
                 stderr,
-                "\r  \x1b[1;36m[\x1b[0;36m{}\x1b[1;36m]\x1b[0m \x1b[1m100.0%\x1b[0m  Flushing to disk...\x1b[K",
+                "\r  Fetching delta  \x1b[1;36m[\x1b[0;36m{}\x1b[1;36m]\x1b[0m \x1b[1m100.0%\x1b[0m  Flushing to disk...\x1b[K",
                 "█".repeat(20)
             );
             let _ = stderr.flush();
@@ -943,21 +1107,21 @@ fn hydrate_manifest_blobs(
     }
 
     if show_progress {
-        let elapsed = start.elapsed();
+        let elapsed = dl_start.elapsed();
         let secs = elapsed.as_secs_f64().max(0.001);
         let rate_mib = (fbytes as f64 / (1024.0 * 1024.0)) / secs;
         let mut stderr = std::io::stderr();
         if is_tty {
             let _ = writeln!(
                 stderr,
-                "\r  \x1b[1;32m[OK]\x1b[0m Verified & wrote {fb} blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)\x1b[K",
+                "\r  \x1b[1;32m[OK]\x1b[0m Downloaded & verified {fb} delta blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)\x1b[K",
                 format_bytes_human(fbytes),
                 elapsed.as_secs_f64(),
             );
         } else {
             let _ = writeln!(
                 stderr,
-                "  Verified & wrote {fb} blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)",
+                "  Downloaded & verified {fb} delta blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)",
                 format_bytes_human(fbytes),
                 elapsed.as_secs_f64(),
             );
@@ -972,16 +1136,20 @@ fn hydrate_manifest_blobs(
 }
 
 fn fetch_first_available(sources: &[String], rel_path: &str) -> Result<Vec<u8>, BootError> {
-    let mut last_err = None;
+    let mut errs = Vec::new();
     for src in sources {
         match fetch_upstream_object(src, rel_path) {
             Ok(bytes) => return Ok(bytes),
-            Err(e) => last_err = Some(e),
+            Err(e) => errs.push(format!("{src}: {e}")),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        BootError::Command(format!("unable to fetch {rel_path} from any source"))
-    }))
+    if errs.len() == 1 {
+        return Err(BootError::Command(errs.remove(0)));
+    }
+    Err(BootError::Command(format!(
+        "unable to fetch {rel_path} from any source ({})",
+        errs.join("; ")
+    )))
 }
 
 fn fetch_from_any_verified(
@@ -990,21 +1158,30 @@ fn fetch_from_any_verified(
     expected_cid: &[u8; 32],
 ) -> Result<Vec<u8>, BootError> {
     let expected_hex = encode_hex(expected_cid);
-    let mut last_err = None;
+    let mut last_integrity = false;
+    let mut errs = Vec::new();
     for src in sources {
         match fetch_upstream_object(src, rel_path) {
             Ok(bytes) => {
                 if blake3::hash(&bytes).as_bytes() == expected_cid {
                     return Ok(bytes);
                 }
-                last_err = Some(BootError::IntegrityMismatch {
-                    cid: expected_hex.clone(),
-                });
+                last_integrity = true;
+                errs.push(format!("{src}: BLAKE3 mismatch (expected {expected_hex})"));
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => errs.push(format!("{src}: {e}")),
         }
     }
-    Err(last_err.unwrap_or(BootError::IntegrityMismatch { cid: expected_hex }))
+    if last_integrity {
+        return Err(BootError::IntegrityMismatch { cid: expected_hex });
+    }
+    if errs.is_empty() {
+        return Err(BootError::IntegrityMismatch { cid: expected_hex });
+    }
+    Err(BootError::Command(format!(
+        "failed fetching verified {rel_path}: {}",
+        errs.join(" | ")
+    )))
 }
 
 /// Garbage-collect unreferenced CAS blobs, EROFS images, and manifests not pinned in `watermark.json`.

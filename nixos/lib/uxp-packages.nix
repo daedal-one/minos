@@ -109,6 +109,36 @@ in
     '';
   };
 
+  uxp-rds = pkgs.rustPlatform.buildRustPackage {
+    pname = "uxp-rds";
+    version = "0.1.0";
+    src = cleanUxpSrc;
+    sourceRoot = "${cleanUxpSrc.name or "source"}/uxp-desktop";
+    cargoLock = {
+      lockFile = "${uxp}/uxp-desktop/Cargo.lock";
+      allowBuiltinFetchGit = true;
+    };
+    nativeBuildInputs = with pkgs; [
+      cmake
+      pkg-config
+      perl
+    ];
+    cargoBuildFlags = [
+      "-p"
+      "uxp-desktop-rds"
+    ];
+    cargoTestFlags = [
+      "-p"
+      "uxp-desktop-rds"
+    ];
+    postPatch = ''
+      rm -rf target ../uxp-core/target
+    '';
+    preBuild = ''
+      unset AWS_LC_SYS_USE_SYSTEM
+    '';
+  };
+
   uxp-guest-gateway = pkgs.rustPlatform.buildRustPackage {
     pname = "uxp-guest-gateway";
     version = "0.1.0";

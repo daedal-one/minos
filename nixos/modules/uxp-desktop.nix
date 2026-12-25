@@ -123,6 +123,11 @@ in
         default = null;
         description = "Package providing bin/uxp-fsd built with --features fuse (from UXP/uxp-desktop).";
       };
+      rdsPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "Package providing bin/uxp-rds for on-demand UXP-WAY Wayland screen sharing.";
+      };
       guestGatewayPackage = lib.mkOption {
         type = lib.types.nullOr lib.types.package;
         default = self.packages.${system}.uxp-guest-gateway or null;
@@ -355,6 +360,7 @@ in
       environment.systemPackages =
         lib.optional (cfg.fabric.agentPackage != null) cfg.fabric.agentPackage
         ++ lib.optional (cfg.fabric.fsdPackage != null) cfg.fabric.fsdPackage
+        ++ lib.optional (cfg.fabric.rdsPackage != null) cfg.fabric.rdsPackage
         ++ lib.optional (cfg.fabric.guestGatewayPackage != null) cfg.fabric.guestGatewayPackage;
 
       systemd.services.uxp-pairing-peers = {
@@ -396,52 +402,17 @@ in
             ++ lib.optional config.minos.keyService.enable "-/run/uxp-key";
         };
         script = ''
-          SEED_DIR="/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed/$USER"
-          if [ -d "$SEED_DIR" ] && [ ! -L "$SEED_DIR" ]; then
-            install -d -m 0700 "$HOME/.config/uxp" "$HOME/.config/minos"
-            ${if config.minos.keyService.enable then ''
-              # Must run BEFORE `uxp-key-login.service`: `adopt-firstboot` creates `login-secret`
-              # atomically and seals the paired first-boot `device` seed before `uxp-keyd login`
-              # would otherwise generate a brand-new random `device` key.
-              if [ -f "$SEED_DIR/agent-state.json" ] && [ ! -L "$SEED_DIR/agent-state.json" ]; then
-                for _ in $(seq 1 25); do
-                  [ -S /run/uxp-key/key.sock ] && break
-                  sleep 0.2
-                done
-                if ! uxp-keyd adopt-firstboot "$SEED_DIR/agent-state.json" \
-                  --strip-out "$HOME/.config/uxp/firstboot-adopt.json"; then
-                  echo "minos-firstboot-seed-import: uxp-keyd adopt-firstboot failed" >&2
-                fi
-              fi
-              for pair in \
-                "uxp-identity.json:$HOME/.config/minos/uxp-identity.json" \
-                "agent.json:$HOME/.config/minos/agent.json"; do
-                src_name="''${pair%%:*}"
-                dst_path="''${pair#*:}"
-                src_path="$SEED_DIR/$src_name"
-                if [ -f "$src_path" ] && [ ! -L "$src_path" ] && [ ! -e "$dst_path" ]; then
-                  install -m 0600 "$src_path" "$dst_path"
-                fi
-              done
-            '' else ''
-              for pair in \
-                "agent-state.json:$HOME/.config/uxp/agent-state.json" \
-                "uxp-identity.json:$HOME/.config/minos/uxp-identity.json" \
-                "agent.json:$HOME/.config/minos/agent.json"; do
-                src_name="''${pair%%:*}"
-                dst_path="''${pair#*:}"
-                src_path="$SEED_DIR/$src_name"
-                if [ -f "$src_path" ] && [ ! -L "$src_path" ] && [ ! -e "$dst_path" ]; then
-                  install -m 0600 "$src_path" "$dst_path"
-                fi
-              done
-            ''}
-            # Zeroize any remaining regular files before unlinking.
-            find "$SEED_DIR" -mindepth 1 -type f -exec shred -u {} + 2>/dev/null || true
-            # The directory itself stays: its parent belongs to root.
-            find "$SEED_DIR" -mindepth 1 -delete
-          fi
+          exec ${pkgs.runtimeShell} ${../lib/firstboot-seed-import.sh} \
+            ${if config.minos.keyService.enable then "keyd" else "plain"} \
+            "/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed/$USER"
         '';
+      };
+
+      # A first-boot identity that could not be adopted yet: a login now would make another device
+      # key, and the paired one would then be refused for good.
+      systemd.user.services.uxp-key-login = lib.mkIf config.minos.keyService.enable {
+        unitConfig.ConditionPathExists =
+          "!/mnt/state/persist/current/var/lib/minos/firstboot-uxp-seed/%u/agent-state.json";
       };
 
       systemd.user.services.minos-firstboot-state-adopt = lib.mkIf (config.minos.keyService.enable && cfg.fabric.agentPackage != null) {
@@ -603,6 +574,25 @@ in
         environment.FUSERMOUNT_PATH = "/run/wrappers/bin/fusermount3";
         serviceConfig = {
           ExecStart = "${cfg.fabric.fsdPackage}/bin/uxp-fsd --mount ${cfg.mountPoint} --socket %t/uxp-agent.sock";
+          Restart = "on-failure";
+          RestartSec = 3;
+        };
+      };
+
+      # On-demand UXP-WAY Remote Display publisher: sleeps idle (0% CPU, zero screenshots) unless a
+      # consented peer currently has an active `wayland_display` stream open in `uxp-agent`.
+      systemd.user.services.uxp-rds = lib.mkIf (cfg.fabric.rdsPackage != null) {
+        description = "UXP-WAY on-demand Wayland screen capture bridge";
+        wantedBy = [ "graphical-session.target" "minos-agentshell-session.target" ];
+        partOf = [ "graphical-session.target" ];
+        after = [ "uxp-agent.service" "graphical-session.target" ];
+        unitConfig.ConditionUser = "!@system";
+        path = [ pkgs.grim ];
+        serviceConfig = sandbox.user // {
+          PrivateNetwork = true;
+          ProtectHome = "read-only";
+          ReadWritePaths = [ "%t" ];
+          ExecStart = "${cfg.fabric.rdsPackage}/bin/uxp-rds serve-screen 15";
           Restart = "on-failure";
           RestartSec = 3;
         };
