@@ -255,6 +255,7 @@
               pkgs.sbsigntool
             ];
           });
+          minos-installer = mkCrate pkgs "minos-installer";
           bare-metal-erofs = release.erofsBundle;
           bare-metal-uki = release.uki;
           bare-metal-rescue-uki = release.rescueUki;
