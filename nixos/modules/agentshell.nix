@@ -103,7 +103,7 @@ let
     Comment=MinOS spatial Wayland session powered by cosmic-comp
     Exec=${sessionLauncher}/bin/minos-agentshell-launch
     Type=Application
-    DesktopNames=COSMIC;MinOS-AgentShell
+    DesktopNames=COSMIC
   '';
 
   waylandSessionPkg =

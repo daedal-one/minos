@@ -2,18 +2,19 @@
 
 use crate::model::{
     AppletModel, GuestShareKind, PendingConsent, REQUESTABLE, RefreshSnapshot,
-    decide_consent_blocking, decide_enrol_blocking, default_agent_sock, device_label,
-    request_consent,
+    decide_consent_blocking, decide_enrol_blocking, default_agent_sock, request_consent,
 };
-use crate::ui::render_sections;
+use crate::ui::{PopupSections, UnifiedDeviceView, render_sections};
 use cosmic::Element;
 use cosmic::app::{Core, Task};
+use cosmic::applet::{menu_button, padded_control};
+use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::core::window;
 use cosmic::iced::window::Id;
-use cosmic::iced::{Rectangle, Subscription};
+use cosmic::iced::{Alignment, Length, Limits, Rectangle, Subscription};
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{
-    button, column, container, flex_row, list_column, row, settings, text, toggler,
+    button, checkbox, column, container, divider, flex_row, icon, row, scrollable, text, toggler,
 };
 use minos_launcher::ble_quickstart::{
     execute_ble_quickstart_join, execute_ble_quickstart_pair,
@@ -32,8 +33,10 @@ use uxp_mcp_bridge::control::{ControlClient, default_control_socket_path};
 use uxp_mcp_bridge::policy::unix_now;
 
 const APP_ID: &str = "com.minos.CosmicAppletUxp";
-/// Keeps the popup on screen; the rest follow as these are answered.
+/// Keeps the popup scannable; remaining requests appear as current ones are answered.
 const MAX_SHOWN_REQUESTS: usize = 3;
+const POPUP_WIDTH: f32 = 420.0;
+const POPUP_MAX_HEIGHT: f32 = 660.0;
 
 pub struct UxpApplet {
     core: Core,
@@ -44,9 +47,11 @@ pub struct UxpApplet {
     updating_os: bool,
     refreshing: bool,
     consent_note: Option<String>,
-    /// Device whose "Allowed access" or "Request access" section is open.
+    /// Device key whose "Shared" or "Request…" drawer is open.
     grants_open: Option<String>,
     request_open: Option<String>,
+    /// Whether the active AI session leases list is expanded.
+    leases_open: bool,
     requesting: bool,
     pairing_joining: bool,
     ble_scan_inflight: bool,
@@ -61,22 +66,43 @@ pub enum Message {
     PopupClosed(Id),
     Surface(cosmic::surface::Action<Message>),
     ToggleMaster(bool),
+    ToggleLeases,
     PanicRevokeAll,
     RevokeLease(String),
-    DecideEnrol { id: String, approve: bool },
-    DecideQuickStart { session_id: String, approve: bool },
-    ConfirmJoinCode { sas: String, same: bool },
+    DecideEnrol {
+        id: String,
+        approve: bool,
+    },
+    DecideQuickStart {
+        session_id: String,
+        approve: bool,
+    },
+    ConfirmJoinCode {
+        sas: String,
+        same: bool,
+    },
     TogglePairingMode,
     PairCandidate(PairingCandidate),
     PairFinished(Result<String, String>),
     BleScanFinished,
     DecisionDone(Option<String>),
-    ShareOnPairing { id: String, service: String, share: bool },
-    DecideConsent { shown: PendingConsent, approve: bool },
+    ShareOnPairing {
+        id: String,
+        service: String,
+        share: bool,
+    },
+    DecideConsent {
+        shown: PendingConsent,
+        approve: bool,
+    },
     RevokeConsent(String),
     ToggleGrants(String),
     ToggleRequest(String),
-    RequestAccess { peer_id: String, peer_name: String, service: &'static str },
+    RequestAccess {
+        peer_id: String,
+        peer_name: String,
+        service: &'static str,
+    },
     RequestDone(String),
     CreateDropBox,
     CreatePublicReadOnly,
@@ -107,120 +133,597 @@ impl UxpApplet {
     }
 }
 
-/// A button that only a pointer or finger press activates: it has no `on_press`, so Enter
-/// aimed at something else can never approve.
+fn popup_limits() -> Limits {
+    Limits::NONE
+        .min_width(POPUP_WIDTH)
+        .max_width(POPUP_WIDTH)
+        .min_height(1.0)
+        .max_height(POPUP_MAX_HEIGHT)
+}
+
+/// Two-column row where the trailing `Length::Shrink` controls are measured first at full width
+/// and the leading `Length::Fill` column wraps cleanly into the remaining space—preventing long
+/// identifiers from ever squishing or clipping trailing buttons.
+fn split_row<'a>(
+    left: impl Into<Element<'a, Message>>,
+    right: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row::with_capacity(2)
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(container(left).width(Length::Fill))
+        .push(container(right).width(Length::Shrink))
+        .into()
+}
+
+fn title_with_caption<'a>(title: String, caption: String) -> Element<'a, Message> {
+    column::with_capacity(2)
+        .spacing(2)
+        .width(Length::Fill)
+        .push(text::body(title).wrapping(Wrapping::WordOrGlyph))
+        .push(text::caption(caption).wrapping(Wrapping::WordOrGlyph))
+        .into()
+}
+
+fn card_box<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .class(cosmic::theme::Container::List)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .into()
+}
+
+fn section_heading<'a>(label: &'a str) -> Element<'a, Message> {
+    container(text::caption_heading(label))
+        .padding([6, 4, 2, 4])
+        .width(Length::Fill)
+        .into()
+}
+
+/// A button that only a pointer or touch press activates: it has no `on_press`, so `Enter`
+/// aimed elsewhere can never approve a pairing or permission request.
 fn press_only<'a>(
     label: &'a str,
     class: cosmic::theme::Button,
     message: Message,
 ) -> Element<'a, Message> {
     button::custom(text::body(label))
-        .padding([4, 16])
+        .padding([6, 14])
         .class(class)
         .on_press_down(message)
         .into()
 }
 
 fn request_card(request: &PendingConsent) -> Element<'_, Message> {
-    let mut card = column::with_capacity(3)
-        .spacing(6)
-        .push(text::body(request.title()));
+    let mut inner = column::with_capacity(3)
+        .spacing(8)
+        .width(Length::Fill)
+        .push(text::heading(request.title()).wrapping(Wrapping::WordOrGlyph));
     if let Some(reason) = request.reason_line() {
-        card = card.push(text::caption(reason));
+        inner = inner.push(text::caption(reason).wrapping(Wrapping::WordOrGlyph));
     }
     let decide = |approve| Message::DecideConsent {
         shown: request.clone(),
         approve,
     };
-    card.push(
+    inner = inner.push(
         row::with_capacity(2)
-            .spacing(24)
+            .spacing(8)
             .push(button::standard("Deny").on_press(decide(false)))
             .push(press_only(
                 "Allow",
-                cosmic::theme::Button::Standard,
+                cosmic::theme::Button::Suggested,
                 decide(true),
             )),
-    )
-    .into()
+    );
+    card_box(inner)
 }
 
-/// What each device may use here, one collapsible group per device.
-fn add_grants<'a>(
-    mut content: cosmic::widget::ListColumn<'a, Message>,
+fn render_device_card<'a>(
+    dev: &UnifiedDeviceView,
     state: &'a UxpApplet,
-) -> cosmic::widget::ListColumn<'a, Message> {
-    let mut devices: Vec<&str> = state
-        .model
-        .consents
-        .iter()
-        .map(|c| c.peer_device_id.as_str())
-        .collect();
-    devices.sort_unstable();
-    devices.dedup();
-    for device in devices {
-        let grants: Vec<_> = state
-            .model
-            .consents
+) -> Element<'a, Message> {
+    let icon_name = if dev.online {
+        "network-transmit-receive-symbolic"
+    } else {
+        "computer-symbolic"
+    };
+    let lead = row::with_capacity(2)
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(icon::from_name(icon_name).size(16).symbolic(true))
+        .push(
+            column::with_capacity(2)
+                .spacing(2)
+                .width(Length::Fill)
+                .push(text::heading(dev.title.clone()).wrapping(Wrapping::WordOrGlyph))
+                .push(text::caption(dev.subtitle.clone()).wrapping(Wrapping::WordOrGlyph)),
+        );
+
+    let grants_open = state.grants_open.as_deref() == Some(dev.key.as_str());
+    let req_open = state.request_open.as_deref() == Some(dev.key.as_str());
+
+    let mut actions = row::with_capacity(2).spacing(6).align_y(Alignment::Center);
+    if !dev.grants.is_empty() {
+        let lbl = if grants_open {
+            "Hide".to_string()
+        } else {
+            format!("Shared ({})", dev.grants.len())
+        };
+        actions = actions.push(
+            button::standard(lbl).on_press(Message::ToggleGrants(dev.key.clone())),
+        );
+    }
+    if dev.can_request_access {
+        let req_lbl = if req_open { "Close" } else { "Request…" };
+        let mut btn = button::standard(req_lbl);
+        if !state.requesting {
+            btn = btn.on_press(Message::ToggleRequest(dev.key.clone()));
+        }
+        actions = actions.push(btn);
+    }
+
+    let mut card_col = column::with_capacity(5)
+        .spacing(8)
+        .width(Length::Fill)
+        .push(split_row(lead, actions));
+
+    if grants_open && !dev.grants.is_empty() {
+        card_col = card_col.push(divider::horizontal::light());
+        let mut grant_list = column::with_capacity(dev.grants.len() + 1)
+            .spacing(6)
+            .width(Length::Fill)
+            .push(text::caption("Allowed on this MinOS device:"));
+        for grant in &dev.grants {
+            grant_list = grant_list.push(split_row(
+                text::body(service_label(&grant.service)).wrapping(Wrapping::WordOrGlyph),
+                button::standard("Revoke").on_press(Message::RevokeConsent(grant.id.clone())),
+            ));
+        }
+        card_col = card_col.push(grant_list);
+    }
+
+    if req_open
+        && !state.requesting
+        && let Some(ref peer_id) = dev.peer_device_id
+    {
+        card_col = card_col.push(divider::horizontal::light());
+        let peer_name = dev.title.clone();
+        let choices: Vec<Element<'_, Message>> = REQUESTABLE
             .iter()
-            .filter(|c| c.peer_device_id == device)
+            .map(|(service, label)| {
+                button::standard(*label)
+                    .on_press(Message::RequestAccess {
+                        peer_id: peer_id.clone(),
+                        peer_name: peer_name.clone(),
+                        service,
+                    })
+                    .into()
+            })
             .collect();
-        let name = device_label(grants[0].peer_alias.as_deref().unwrap_or(""), device);
-        let open = state.grants_open.as_deref() == Some(device);
-        content = content.add(settings::item(
-            format!("{name} may use {} things here", grants.len()),
-            button::standard(if open { "Hide" } else { "Show" })
-                .on_press(Message::ToggleGrants(device.to_string())),
+        card_col = card_col.push(
+            column::with_capacity(2)
+                .spacing(6)
+                .width(Length::Fill)
+                .push(text::caption(format!("Ask {} for access to:", dev.title)))
+                .push(flex_row(choices).row_spacing(6).column_spacing(6)),
+        );
+    }
+
+    card_box(card_col)
+}
+
+fn render_urgent_alerts<'a>(state: &'a UxpApplet, now: u64) -> Option<Element<'a, Message>> {
+    let mut alerts = column::with_capacity(6).spacing(8).width(Length::Fill);
+    let mut has_any = false;
+
+    if let Some(note) = &state.consent_note {
+        has_any = true;
+        alerts = alerts.push(card_box(
+            text::caption(note.clone()).wrapping(Wrapping::WordOrGlyph),
         ));
-        if open {
-            for grant in grants {
-                content = content.add(settings::item(
-                    service_label(&grant.service),
-                    button::destructive("Revoke")
-                        .on_press(Message::RevokeConsent(grant.id.clone())),
+    }
+
+    let waiting: Vec<_> = state
+        .model
+        .pending_consents
+        .iter()
+        .filter(|c| c.expires_at > now)
+        .collect();
+    for request in waiting.iter().take(MAX_SHOWN_REQUESTS) {
+        has_any = true;
+        alerts = alerts.push(request_card(request));
+    }
+    if waiting.len() > MAX_SHOWN_REQUESTS {
+        has_any = true;
+        alerts = alerts.push(text::caption(format!(
+            "+{} more access requests waiting",
+            waiting.len() - MAX_SHOWN_REQUESTS
+        )));
+    }
+
+    if let Some(ref join_code) = state.model.active_join {
+        has_any = true;
+        let sas_txt = display_text(&join_code.sas, 16);
+        let mut col = column::with_capacity(3)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(split_row(
+                text::heading("Verify pairing code"),
+                text::monotext(sas_txt),
+            ));
+        if join_code.needs_confirmation {
+            col = col.push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .push(press_only(
+                        "Same code",
+                        cosmic::theme::Button::Suggested,
+                        Message::ConfirmJoinCode {
+                            sas: join_code.sas.clone(),
+                            same: true,
+                        },
+                    ))
+                    .push(button::standard("Different").on_press(Message::ConfirmJoinCode {
+                        sas: join_code.sas.clone(),
+                        same: false,
+                    })),
+            );
+        } else {
+            col = col.push(text::caption("Waiting for confirmation on the other device…"));
+        }
+        alerts = alerts.push(card_box(col));
+    }
+
+    for qs in &state.model.pending_quick_starts {
+        has_any = true;
+        let dev = display_text(&qs.joiner_device_name, 32);
+        let sas = display_text(&qs.sas, 16);
+        let col = column::with_capacity(3)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(split_row(
+                title_with_caption(format!("Pair {dev}"), "Bluetooth Quick Start".into()),
+                text::monotext(sas),
+            ))
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .push(press_only(
+                        "Approve",
+                        cosmic::theme::Button::Suggested,
+                        Message::DecideQuickStart {
+                            session_id: qs.session_id.clone(),
+                            approve: true,
+                        },
+                    ))
+                    .push(button::standard("Decline").on_press(Message::DecideQuickStart {
+                        session_id: qs.session_id.clone(),
+                        approve: false,
+                    })),
+            );
+        alerts = alerts.push(card_box(col));
+    }
+
+    for enrol in &state.model.pending_enrols {
+        has_any = true;
+        let dev = display_text(&enrol.device_name, 32);
+        let sas = display_text(&enrol.sas, 16);
+        let mut col = column::with_capacity(4)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(split_row(
+                title_with_caption(format!("Pair {dev}"), "Compare 6-digit code".into()),
+                text::monotext(sas),
+            ));
+
+        if let Some(services) = enrol.default_consent.as_ref().filter(|s| !s.is_empty()) {
+            let mut checks = column::with_capacity(services.len() + 1)
+                .spacing(4)
+                .width(Length::Fill)
+                .push(text::caption("Allow this device to use:"));
+            for service in services {
+                let id = enrol.id.clone();
+                let svc = service.clone();
+                checks = checks.push(
+                    checkbox(state.model.enrol_shares(&enrol.id, service))
+                        .label(service_label(service))
+                        .on_toggle(move |share| Message::ShareOnPairing {
+                            id: id.clone(),
+                            service: svc.clone(),
+                            share,
+                        }),
+                );
+            }
+            col = col.push(checks);
+        }
+
+        col = col.push(
+            row::with_capacity(2)
+                .spacing(8)
+                .push(press_only(
+                    "Approve",
+                    cosmic::theme::Button::Suggested,
+                    Message::DecideEnrol {
+                        id: enrol.id.clone(),
+                        approve: true,
+                    },
+                ))
+                .push(button::standard("Decline").on_press(Message::DecideEnrol {
+                    id: enrol.id.clone(),
+                    approve: false,
+                })),
+        );
+        alerts = alerts.push(card_box(col));
+    }
+
+    if state.model.pairing_active {
+        has_any = true;
+        let mut disc = column::with_capacity(state.model.pairing_candidates.len().max(1) + 1)
+            .spacing(8)
+            .width(Length::Fill);
+        if state.model.pairing_candidates.is_empty() {
+            disc = disc.push(text::caption(
+                "Scanning Wi-Fi & Bluetooth for nearby devices in Pairing Mode…",
+            ));
+        } else {
+            disc = disc.push(text::caption("Nearby devices ready to pair:"));
+            for cand in &state.model.pairing_candidates {
+                let medium_lbl = match cand.medium.as_str() {
+                    "ble" => "Bluetooth",
+                    "lan" | "mdns" => "Wi-Fi",
+                    _ => "Network",
+                };
+                let can_pair =
+                    state.model.can_invite || cand.can_invite || cand.role == "invite";
+                let right_el: Element<'_, Message> = if !can_pair {
+                    text::caption("PIN required").into()
+                } else if state.pairing_joining {
+                    button::standard("Pairing…").into()
+                } else {
+                    button::suggested("Pair")
+                        .on_press(Message::PairCandidate(cand.clone()))
+                        .into()
+                };
+                disc = disc.push(split_row(
+                    title_with_caption(display_text(&cand.device_name, 32), medium_lbl.into()),
+                    right_el,
                 ));
             }
         }
+        alerts = alerts.push(card_box(disc));
     }
-    content
+
+    has_any.then(|| padded_control(alerts).into())
 }
 
-fn add_request_access<'a>(
-    mut content: cosmic::widget::ListColumn<'a, Message>,
+fn render_scrollable_body<'a>(
     state: &'a UxpApplet,
-) -> cosmic::widget::ListColumn<'a, Message> {
-    for peer in &state.model.agent_peers {
-        let name = device_label(&peer.alias, &peer.device_id);
-        let open = state.request_open.as_deref() == Some(peer.device_id.as_str());
-        let mut toggle = button::standard("Request access");
-        if !state.requesting {
-            toggle = toggle.on_press(Message::ToggleRequest(peer.device_id.clone()));
-        }
-        content = content.add(settings::item(format!("Use {name}"), toggle));
-        if open && !state.requesting {
-            let choices = REQUESTABLE
-                .iter()
-                .map(|(service, label)| {
-                    button::standard(*label)
-                        .on_press(Message::RequestAccess {
-                            peer_id: peer.device_id.clone(),
-                            peer_name: name.clone(),
-                            service,
-                        })
-                        .into()
-                })
-                .collect();
-            content = content.add(flex_row(choices).row_spacing(6).column_spacing(6));
+    sections: &PopupSections,
+) -> Element<'a, Message> {
+    let mut body = column::with_capacity(8).spacing(8).width(Length::Fill);
+
+    // 1. Paired Devices
+    body = body.push(section_heading("Paired Devices"));
+    if sections.devices.is_empty() {
+        body = body.push(card_box(
+            text::caption(
+                "No paired devices yet. Use Pair Device above to connect your Mac, phone, or tablet.",
+            )
+            .wrapping(Wrapping::WordOrGlyph),
+        ));
+    } else {
+        for dev in &sections.devices {
+            body = body.push(render_device_card(dev, state));
         }
     }
-    content
+
+    // 2. AI Agent Trust (progressive disclosure for active bubble/MCP leases)
+    body = body.push(section_heading("AI Agent Trust"));
+    let lease_count = sections.lease_rows.len();
+    let ai_sub = if !state.model.ai_master_enabled {
+        "Paused — tool calls blocked".to_string()
+    } else if lease_count == 0 {
+        "Enabled · No active leases".to_string()
+    } else if lease_count == 1 {
+        "1 active session lease".to_string()
+    } else {
+        format!("{lease_count} active session leases")
+    };
+
+    let mut ai_card = column::with_capacity(4)
+        .spacing(8)
+        .width(Length::Fill)
+        .push(split_row(
+            title_with_caption("AI Agent Access".into(), ai_sub),
+            toggler(state.model.ai_master_enabled).on_toggle(Message::ToggleMaster),
+        ));
+
+    if lease_count > 0 {
+        ai_card = ai_card.push(divider::horizontal::light());
+        let toggle_lbl = if state.leases_open {
+            "Hide leases".to_string()
+        } else {
+            format!("Show leases ({lease_count})")
+        };
+        ai_card = ai_card.push(split_row(
+            button::standard(toggle_lbl).on_press(Message::ToggleLeases),
+            button::destructive("Revoke All").on_press(Message::PanicRevokeAll),
+        ));
+
+        if state.leases_open {
+            let mut lease_col = column::with_capacity(lease_count)
+                .spacing(6)
+                .width(Length::Fill);
+            for lease in &sections.lease_rows {
+                lease_col = lease_col.push(split_row(
+                    title_with_caption(lease.title.clone(), lease.subtitle.clone()),
+                    button::standard("Revoke")
+                        .on_press(Message::RevokeLease(lease.lease_id.clone())),
+                ));
+            }
+            ai_card = ai_card.push(lease_col);
+        }
+    }
+    body = body.push(card_box(ai_card));
+
+    // 3. Guest Sharing & System Status
+    body = body.push(section_heading("Sharing & System"));
+    let guest_btns = row::with_capacity(2)
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(button::standard("Drop-box").on_press(Message::CreateDropBox))
+        .push(button::standard("Public").on_press(Message::CreatePublicReadOnly));
+
+    let mut sys_card = column::with_capacity(5)
+        .spacing(8)
+        .width(Length::Fill)
+        .push(split_row(
+            title_with_caption("Guest Link".into(), "Temporary 15-minute access".into()),
+            guest_btns,
+        ));
+
+    for guest in &state.model.guest_invitations {
+        let tid = guest.token_id.clone();
+        let kind_lbl = match &guest.kind {
+            GuestShareKind::DropBox => "Drop-box",
+            GuestShareKind::ReadOnlyFolder { .. } => "Public folder",
+        };
+        let status_lbl = if guest.is_live() {
+            "Live · Link copied to clipboard"
+        } else {
+            "Local invite"
+        };
+        sys_card = sys_card.push(split_row(
+            title_with_caption(
+                format!("{kind_lbl} ({})", display_text(&guest.token_id, 16)),
+                status_lbl.into(),
+            ),
+            button::standard("Revoke").on_press(Message::RevokeGuest(tid)),
+        ));
+    }
+
+    sys_card = sys_card.push(divider::horizontal::light());
+
+    let os_title = format!("MinOS · {}", sections.os_status_line);
+    let os_caption = match (&state.model.os_update_note, &sections.hardware_trust_line) {
+        (Some(note), _) => display_text(note, 96),
+        (None, Some(hw)) => hw.clone(),
+        (None, None) => "Atomic generation updates".into(),
+    };
+    let update_label = if state.updating_os {
+        "Checking…"
+    } else {
+        "Update"
+    };
+    let mut update_btn = button::standard(update_label);
+    if !state.updating_os {
+        update_btn = update_btn.on_press(Message::CheckOsUpdate);
+    }
+    sys_card = sys_card.push(split_row(
+        title_with_caption(os_title, os_caption),
+        update_btn,
+    ));
+    body = body.push(card_box(sys_card));
+
+    scrollable(padded_control(body)).into()
+}
+
+fn footer_menu_item<'a>(
+    icon_name: &'a str,
+    label: &'a str,
+    msg: Message,
+) -> Element<'a, Message> {
+    menu_button(
+        row::with_capacity(2)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(icon::from_name(icon_name).size(16).symbolic(true))
+            .push(text::body(label)),
+    )
+    .on_press(msg)
+    .into()
+}
+
+fn render_popup<'a>(
+    state: &'a UxpApplet,
+    sections: &PopupSections,
+) -> Element<'a, cosmic::Action<Message>> {
+    let now = unix_now();
+
+    let pair_btn = if state.model.pairing_active {
+        button::suggested("Stop Pairing").on_press(Message::TogglePairingMode)
+    } else {
+        button::standard("Pair Device").on_press(Message::TogglePairingMode)
+    };
+
+    let header = padded_control(split_row(
+        column::with_capacity(2)
+            .spacing(2)
+            .width(Length::Fill)
+            .push(text::heading("UXP Fabric"))
+            .push(text::caption(sections.fabric_subtitle.clone())),
+        pair_btn,
+    ));
+
+    let mut root = column::with_capacity(7)
+        .spacing(4)
+        .padding([8, 0])
+        .width(Length::Fill)
+        .push(header);
+
+    if let Some(alerts) = render_urgent_alerts(state, now) {
+        root = root.push(alerts);
+    }
+
+    root = root
+        .push(padded_control(divider::horizontal::default()))
+        .push(render_scrollable_body(state, sections))
+        .push(padded_control(divider::horizontal::default()));
+
+    let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
+    let footer = column::with_capacity(3)
+        .spacing(0)
+        .width(Length::Fill)
+        .push(footer_menu_item(
+            "folder-remote-symbolic",
+            "Open Shared Folder",
+            Message::OpenPath(PathBuf::from(format!("{home_dir}/UXP-Shared"))),
+        ))
+        .push(footer_menu_item(
+            "user-home-symbolic",
+            "Open Synced Home",
+            Message::OpenPath(PathBuf::from("/uxp/home")),
+        ))
+        .push(footer_menu_item(
+            "emblem-system-symbolic",
+            "MinOS & UXP Settings…",
+            Message::OpenSettings,
+        ));
+
+    root = root.push(footer);
+
+    Element::from(
+        state
+            .core
+            .applet
+            .popup_container(root)
+            .limits(popup_limits()),
+    )
+    .map(cosmic::Action::App)
 }
 
 /// The agent's own notification predates this UI, so say where to answer. The reason is left
 /// out: notification daemons may read markup in it.
 fn notify_request(request: &PendingConsent) {
-    let body = format!("{}. Allow or deny it from the UXP icon in the panel.", request.title())
-        .replace(['<', '>', '&'], "");
+    let body = format!(
+        "{}. Allow or deny it from the UXP icon in the panel.",
+        request.title()
+    )
+    .replace(['<', '>', '&'], "");
     std::thread::spawn(move || {
         let _ = std::process::Command::new("notify-send")
             .args(["--app-name", "MinOS", "Access requested", &body])
@@ -262,6 +765,7 @@ impl cosmic::Application for UxpApplet {
             consent_note: None,
             grants_open: None,
             request_open: None,
+            leases_open: false,
             requesting: false,
             pairing_joining: false,
             ble_scan_inflight: false,
@@ -301,6 +805,9 @@ impl cosmic::Application for UxpApplet {
                 let was_pairing = self.model.pairing_active;
                 if let Some(snap) = snapshot {
                     self.model.apply_refresh_snapshot(snap);
+                }
+                if self.model.active_leases.is_empty() {
+                    self.leases_open = false;
                 }
                 for request in self.model.take_unannounced() {
                     notify_request(&request);
@@ -413,15 +920,13 @@ impl cosmic::Application for UxpApplet {
                         execute_ble_quickstart_pair(cand, None, &sock).await
                     } else {
                         let target_id = cand.device_id;
-                        tokio::task::spawn_blocking(move || {
-                            pair_peer_via_socket(&sock, &target_id)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(minos_launcher::uxp_identity::IdentityError::Invite(
-                                e.to_string(),
-                            ))
-                        })
+                        tokio::task::spawn_blocking(move || pair_peer_via_socket(&sock, &target_id))
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(minos_launcher::uxp_identity::IdentityError::Invite(
+                                    e.to_string(),
+                                ))
+                            })
                     };
                     let mapped = res
                         .map(|v| {
@@ -545,11 +1050,18 @@ impl cosmic::Application for UxpApplet {
             Message::ToggleMaster(enabled) => {
                 let _ = self.model.set_master_enabled(&self.control, enabled);
             }
+            Message::ToggleLeases => {
+                self.leases_open = !self.leases_open;
+            }
             Message::PanicRevokeAll => {
                 let _ = self.model.panic_revoke_all(&self.control);
+                self.leases_open = false;
             }
             Message::RevokeLease(lease_id) => {
                 let _ = self.model.revoke_lease(&self.control, &lease_id);
+                if self.model.active_leases.is_empty() {
+                    self.leases_open = false;
+                }
             }
             Message::DecideEnrol { id, approve } => {
                 let consent = if approve {
@@ -713,7 +1225,6 @@ impl cosmic::Application for UxpApplet {
         let have_popup = self.popup;
         let pill_label = self.model.pill().label;
 
-        // The label is only a tooltip, so the icon itself has to show that something waits.
         let icon = if self.model.attention_count() > 0 {
             "dialog-password-symbolic"
         } else {
@@ -739,6 +1250,7 @@ impl cosmic::Application for UxpApplet {
                                 None,
                                 None,
                             );
+                            popup_settings.positioner.size_limits = popup_limits();
                             popup_settings.positioner.anchor_rect = Rectangle {
                                 x: (bounds.x - offset.x) as i32,
                                 y: (bounds.y - offset.y) as i32,
@@ -749,278 +1261,7 @@ impl cosmic::Application for UxpApplet {
                         },
                         Some(Box::new(move |state: &UxpApplet| {
                             let sections = render_sections(&state.model);
-                            let mut content = list_column();
-                            let now = unix_now();
-
-                            // Requests come first because they expire.
-                            let waiting: Vec<_> = state
-                                .model
-                                .pending_consents
-                                .iter()
-                                .filter(|c| c.expires_at > now)
-                                .collect();
-                            for request in waiting.iter().take(MAX_SHOWN_REQUESTS) {
-                                content = content.add(request_card(request));
-                            }
-                            if waiting.len() > MAX_SHOWN_REQUESTS {
-                                content = content.add(text::body(format!(
-                                    "{} more requests waiting",
-                                    waiting.len() - MAX_SHOWN_REQUESTS
-                                )));
-                            }
-                            if let Some(note) = &state.consent_note {
-                                content = content.add(text::body(note.clone()));
-                            }
-
-                            content = content
-                                .add(settings::item(
-                                    "UXP Fabric & AI Trust",
-                                    text::body(sections.pill.label),
-                                ))
-                                .add(settings::item(
-                                    "AI Agent Access (Master)",
-                                    container(
-                                        toggler(state.model.ai_master_enabled)
-                                            .on_toggle(Message::ToggleMaster),
-                                    ),
-                                ))
-                                .add(settings::item(
-                                    "Emergency Revocation",
-                                    button::destructive("Panic Revoke All")
-                                        .on_press(Message::PanicRevokeAll),
-                                ))
-                                .add(settings::item(
-                                    if state.model.pairing_active {
-                                        "Pair Device · Open (Wi-Fi & BLE)"
-                                    } else {
-                                        "Pair Device"
-                                    },
-                                    if state.model.pairing_active {
-                                        button::standard("Stop Pairing")
-                                            .on_press(Message::TogglePairingMode)
-                                    } else {
-                                        button::suggested("Open Pairing Mode")
-                                            .on_press(Message::TogglePairingMode)
-                                    },
-                                ));
-
-                            if state.model.pairing_active {
-                                if state.model.pairing_candidates.is_empty() {
-                                    content = content.add(text::caption(
-                                        "Searching for nearby devices in Pairing Mode…",
-                                    ));
-                                } else {
-                                    for cand in &state.model.pairing_candidates {
-                                        let medium_lbl = match cand.medium.as_str() {
-                                            "ble" => "Bluetooth",
-                                            "lan" | "mdns" => "Wi-Fi",
-                                            _ => "Network",
-                                        };
-                                        let can_pair = state.model.can_invite
-                                            || cand.can_invite
-                                            || cand.role == "invite";
-                                        let right_el: Element<'_, Message> = if !can_pair {
-                                            text::caption("Set PIN first").into()
-                                        } else if state.pairing_joining {
-                                            button::standard("Pairing…").into()
-                                        } else {
-                                            button::suggested("Pair")
-                                                .on_press(Message::PairCandidate(cand.clone()))
-                                                .into()
-                                        };
-                                        content = content.add(settings::item(
-                                            format!(
-                                                "{} ({medium_lbl})",
-                                                display_text(&cand.device_name, 36)
-                                            ),
-                                            right_el,
-                                        ));
-                                    }
-                                }
-                            }
-
-                            if let Some(ref join_code) = state.model.active_join {
-                                let right_el: Element<'_, Message> = if join_code.needs_confirmation
-                                {
-                                    row::with_capacity(2)
-                                        .spacing(6)
-                                        .push(press_only(
-                                            "Same code",
-                                            cosmic::theme::Button::Suggested,
-                                            Message::ConfirmJoinCode {
-                                                sas: join_code.sas.clone(),
-                                                same: true,
-                                            },
-                                        ))
-                                        .push(button::destructive("Different").on_press(
-                                            Message::ConfirmJoinCode {
-                                                sas: join_code.sas.clone(),
-                                                same: false,
-                                            },
-                                        ))
-                                        .into()
-                                } else {
-                                    text::caption("Waiting for other device…").into()
-                                };
-                                content = content.add(settings::item(
-                                    format!(
-                                        "Verify code · {}",
-                                        display_text(&join_code.sas, 16)
-                                    ),
-                                    right_el,
-                                ));
-                            }
-
-                            for qs in &state.model.pending_quick_starts {
-                                let actions = row::with_capacity(2)
-                                    .spacing(6)
-                                    .push(press_only(
-                                        "Approve",
-                                        cosmic::theme::Button::Suggested,
-                                        Message::DecideQuickStart {
-                                            session_id: qs.session_id.clone(),
-                                            approve: true,
-                                        },
-                                    ))
-                                    .push(button::destructive("Reject").on_press(
-                                        Message::DecideQuickStart {
-                                            session_id: qs.session_id.clone(),
-                                            approve: false,
-                                        },
-                                    ));
-                                content = content.add(settings::item(
-                                    format!(
-                                        "Pair {} (BLE) · SAS {}",
-                                        display_text(&qs.joiner_device_name, 36),
-                                        display_text(&qs.sas, 16)
-                                    ),
-                                    actions,
-                                ));
-                            }
-
-                            for enrol in &state.model.pending_enrols {
-                                let actions = row::with_capacity(2)
-                                    .spacing(6)
-                                    .push(press_only(
-                                        "Approve",
-                                        cosmic::theme::Button::Suggested,
-                                        Message::DecideEnrol {
-                                            id: enrol.id.clone(),
-                                            approve: true,
-                                        },
-                                    ))
-                                    .push(button::destructive("Reject").on_press(
-                                        Message::DecideEnrol {
-                                            id: enrol.id.clone(),
-                                            approve: false,
-                                        },
-                                    ));
-                                content = content.add(settings::item(
-                                    format!(
-                                        "Pair {} · SAS {}",
-                                        display_text(&enrol.device_name, 40),
-                                        display_text(&enrol.sas, 16)
-                                    ),
-                                    actions,
-                                ));
-                                for service in enrol.default_consent.iter().flatten() {
-                                    let id = enrol.id.clone();
-                                    let name = service.clone();
-                                    content = content.add(
-                                        settings::item::builder(format!(
-                                            "Share with it: {}",
-                                            service_label(service)
-                                        ))
-                                        .checkbox(
-                                            state.model.enrol_shares(&enrol.id, service),
-                                            move |share| Message::ShareOnPairing {
-                                                id: id.clone(),
-                                                service: name.clone(),
-                                                share,
-                                            },
-                                        ),
-                                    );
-                                }
-                            }
-
-                            content = add_grants(content, state);
-                            content = add_request_access(content, state);
-
-                            for lease in &state.model.active_leases {
-                                let lid = lease.lease_id.clone();
-                                content = content.add(settings::item(
-                                    format!("{} · {}", lease.principal, lease.allowed_tools.join(", ")),
-                                    button::destructive("Revoke")
-                                        .on_press(Message::RevokeLease(lid)),
-                                ));
-                            }
-
-                            for peer_row in sections.peer_rows {
-                                content =
-                                    content.add(settings::item("Fabric Peer", text::body(peer_row)));
-                            }
-
-                            let guest_btns = row::with_capacity(2)
-                                .spacing(6)
-                                .push(
-                                    button::standard("Drop-box (15m)")
-                                        .on_press(Message::CreateDropBox),
-                                )
-                                .push(
-                                    button::standard("Share Public")
-                                        .on_press(Message::CreatePublicReadOnly),
-                                );
-                            content = content.add(settings::item("Profile-U Guest Share", guest_btns));
-
-                            for guest in &state.model.guest_invitations {
-                                let tid = guest.token_id.clone();
-                                let mode_tag = if guest.is_live() {
-                                    "live · copied"
-                                } else {
-                                    "local"
-                                };
-                                content = content.add(settings::item(
-                                    format!("{} ({mode_tag})", guest.oob_uri),
-                                    button::standard("Revoke").on_press(Message::RevokeGuest(tid)),
-                                ));
-                            }
-
-                            let update_label = if state.updating_os {
-                                "Checking…"
-                            } else {
-                                "Check & Update"
-                            };
-                            content = content.add(settings::item(
-                                format!("System · {}", sections.os_status_line),
-                                button::standard(update_label).on_press(Message::CheckOsUpdate),
-                            ));
-
-                            if let Some(hw) = sections.hardware_trust_line {
-                                content = content
-                                    .add(settings::item("Hardware Security", text::body(hw)));
-                            }
-
-                            let home_dir =
-                                std::env::var("HOME").unwrap_or_else(|_| "/home".into());
-                            let quick_actions = row::with_capacity(3)
-                                .spacing(6)
-                                .push(
-                                    button::standard("Shared Folder").on_press(Message::OpenPath(
-                                        PathBuf::from(format!("{home_dir}/UXP-Shared")),
-                                    )),
-                                )
-                                .push(
-                                    button::standard("Synced Home")
-                                        .on_press(Message::OpenPath(PathBuf::from("/uxp/home"))),
-                                )
-                                .push(
-                                    button::suggested("MinOS & UXP Settings…")
-                                        .on_press(Message::OpenSettings),
-                                );
-                            content = content.add(quick_actions);
-
-                            Element::from(state.core.applet.popup_container(content))
-                                .map(cosmic::Action::App)
+                            render_popup(state, &sections)
                         })),
                     ))
                 }

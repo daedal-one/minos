@@ -426,7 +426,7 @@ impl Page {
                         "Declined enrolment request.",
                     );
                 }
-                self.uxp_note = "Approving device — if prompted, press Ctrl+Alt+Shift+Esc to confirm with your PIN…".into();
+                self.uxp_note = "Approving device — confirm in the on-screen prompt if asked…".into();
                 return run_uxp_cmd_task_with_timeout(
                     json!({
                         "cmd": "approve_enrol",
@@ -447,7 +447,7 @@ impl Page {
             Message::DecideConsent(id, approve) => {
                 let cmd = if approve { "consent_approve" } else { "consent_deny" };
                 self.uxp_note = if approve {
-                    "Approving access — if prompted, press Ctrl+Alt+Shift+Esc to confirm with your PIN…".into()
+                    "Approving access — confirm in the on-screen prompt if asked…".into()
                 } else {
                     "Declining access request…".into()
                 };

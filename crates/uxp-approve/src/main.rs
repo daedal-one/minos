@@ -1,8 +1,11 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use uxp_approve::broker::{Paths, serve, watch_key};
+use uxp_approve::consent_agent::run_consent_agent;
+use uxp_approve::diagnostics::serve_ops_daemon;
 use uxp_approve::protocol::{
     Ask, Detail, FromCaller, Lines, Request, SOCKET_DIR, ToCaller, Waiting, send,
 };
@@ -10,15 +13,16 @@ use uxp_approve::protocol::{
 const USAGE: &str = "\
 Usage: uxp-approve <command>
 
-  broker                 hold requests and open the screen on Ctrl+Alt+Shift+Esc
-  notify                 tell the user in their session that something is waiting
+  broker                 hold keyd requests, serve session.sock, and open VT12 fleet console on Ctrl+Alt+Shift+Esc
+  consent-agent          run in graphical sessions (COSMIC & AgentShell) to pop up uxp-consent-dialog
+  ops-daemon [--gid G]   privileged telemetry & recovery daemon for the Ctrl+Alt+Shift+Esc fleet console (root)
+  notify                 fallback D-Bus session notifier when no graphical dialog agent is active
   enter-terminal N       show terminal N and lock switching (root)
   leave-terminal         unlock and return (root)
-  forget-phrase --uid N  let the user choose a new phrase, the next time the screen opens (root)
+  forget-phrase --uid N  clear legacy stored phrase for uid N (root)
   ask --uid N --title T [--detail LABEL=VALUE]... [--code C] [--hint H] [--timeout S]
-      [--ask pin|passphrase|new-pin|new-passphrase|wait] [--expect SECRET]
-                         send a request, to try the screen out; prints the outcome, never
-                         what was typed. With --expect, other answers count as wrong";
+      [--ask confirm|pin|passphrase|new-pin|new-passphrase|wait] [--expect SECRET]
+                         send a request, to try the dialog out; prints the outcome, never what was typed";
 
 const STATE_DIR: &str = "/var/lib/uxp-approve";
 
@@ -35,6 +39,8 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("broker") => broker().await,
+        Some("consent-agent") => run_consent_agent().await.map_err(Into::into),
+        Some("ops-daemon") => ops_daemon(&args[1..]).await,
         Some("notify") => notify().await,
         #[cfg(target_os = "linux")]
         Some("enter-terminal") if args.len() == 2 => args[1]
@@ -65,6 +71,27 @@ async fn broker() -> Result<()> {
     Ok(watch_key(&broker).await?)
 }
 
+async fn ops_daemon(args: &[String]) -> Result<()> {
+    let mut allowed_gid: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--gid" && i + 1 < args.len() {
+            allowed_gid = Some(args[i + 1].parse()?);
+            i += 2;
+        } else if args[i] == "--group" && i + 1 < args.len() {
+            let c_name = std::ffi::CString::new(args[i + 1].as_str())?;
+            let grp = unsafe { libc::getgrnam(c_name.as_ptr()) };
+            if !grp.is_null() {
+                allowed_gid = Some(unsafe { (*grp).gr_gid });
+            }
+            i += 2;
+        } else {
+            return Err(USAGE.into());
+        }
+    }
+    Ok(serve_ops_daemon(&PathBuf::from(SOCKET_DIR), allowed_gid).await?)
+}
+
 fn forget_phrase(uid: &str) -> Result<()> {
     let uid: u32 = uid.parse()?;
     Ok(std::fs::remove_file(format!("{STATE_DIR}/phrase-{uid}"))?)
@@ -79,12 +106,9 @@ async fn notify() -> Result<()> {
         "org.freedesktop.Notifications",
     )
     .await?;
-    let show = async |replaces: u32, title: &str, critical: bool| {
-        let hints = std::collections::HashMap::from([(
-            "urgency",
-            zbus::Variant::U8(if critical { 2 } else { 1 }),
-        )]);
-        let body = "Press Ctrl+Alt+Shift+Esc to open the approval screen.";
+    let show = async |replaces: u32, title: &str| {
+        let hints = std::collections::HashMap::from([("urgency", zbus::Variant::U8(2))]);
+        let body = "Respond in the confirmation dialog on your screen.";
         service
             .call::<_, _, u32>(
                 "Notify",
@@ -102,25 +126,19 @@ async fn notify() -> Result<()> {
             .await
     };
     let mut shown = 0;
-    let mut suggested = false;
     loop {
         if let Ok(stream) = UnixStream::connect(format!("{SOCKET_DIR}/status.sock")).await {
             let mut lines = Lines::new(BufReader::new(stream));
             let mut before = 0;
             while let Ok(Some(now)) = lines.next::<Waiting>().await {
                 let result = if now.waiting > before {
-                    show(shown, "Something is waiting for your approval", true)
+                    show(shown, "Confirmation required")
                         .await
                         .map(|id| shown = id)
                 } else if now.waiting == 0 && shown != 0 {
                     service
                         .call::<_, _, ()>("CloseNotification", &(std::mem::take(&mut shown),))
                         .await
-                } else if !now.phrase_set && !suggested {
-                    suggested = true;
-                    show(0, "Choose your approval phrase", false)
-                        .await
-                        .map(|_| ())
                 } else {
                     Ok(())
                 };
@@ -140,7 +158,7 @@ async fn ask(args: &[String]) -> Result<()> {
         title: String::new(),
         details: vec![],
         code: None,
-        ask: Ask::Pin,
+        ask: Ask::Confirm,
         hint: None,
         timeout_s: None,
     };

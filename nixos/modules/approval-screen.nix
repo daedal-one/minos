@@ -1,7 +1,6 @@
-# The approval screen of docs/key-protection.md, section 4: a session of its own on its own
-# terminal, where no program of the user can cover, read or drive it. Two protections keep the
-# user's programs from taking it away: the terminal lock (`uxp-approve enter-terminal`) and the
-# udev rule. Its compositor also leaves out X11. nixos/tests/approval-screen attacks all of it.
+# Graphical consent dialog (`uxp-consent-dialog`, shared across COSMIC and AgentShell) plus the
+# out-of-band `Ctrl+Alt+Shift+Esc` Fleet Diagnostic & Recovery Console on VT12 (`uxp-approve-screen`).
+# See docs/key-protection.md, section 4.
 { self }:
 { config, lib, pkgs, ... }:
 let
@@ -9,9 +8,8 @@ let
   sandbox = import ../lib/sandbox.nix;
   system = pkgs.stdenv.hostPlatform.system;
   bin = "${cfg.package}/bin/uxp-approve";
+  dialogBin = "${cfg.package}/bin/uxp-consent-dialog";
   xkb = config.services.xserver.xkb;
-  # With X11 support it listens on an abstract socket, which has no file permissions, so any program
-  # can make it start an X server. That server refuses other users, but is better not there at all.
   cage =
     if cfg.protections then
       pkgs.cage.override { wlroots_0_20 = pkgs.wlroots_0_20.override { enableXWayland = false; }; }
@@ -23,25 +21,24 @@ in
   options.minos.approvalScreen = {
     enable = lib.mkOption {
       type = lib.types.bool;
-      default = config.minos.cosmic.enable;
-      defaultText = lib.literalExpression "config.minos.cosmic.enable";
-      description = "Whether to provide the approval screen, opened with Ctrl+Alt+Shift+Esc.";
+      default = config.minos.cosmic.enable || config.minos.agentShell.enable;
+      defaultText = lib.literalExpression "config.minos.cosmic.enable || config.minos.agentShell.enable";
+      description = "Enable the graphical UXP consent dialog (COSMIC & AgentShell) and Ctrl+Alt+Shift+Esc fleet diagnostic console.";
     };
 
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${system}.uxp-approve;
       defaultText = lib.literalExpression "self.packages.<system>.uxp-approve";
-      description = "Package providing `uxp-approve` and `uxp-approve-screen`.";
+      description = "Package providing `uxp-approve`, `uxp-consent-dialog`, and `uxp-approve-screen`.";
     };
 
     terminal = lib.mkOption {
       type = lib.types.ints.between 7 63;
       default = 12;
-      description = "Virtual terminal the screen is shown on. Nothing else may use it.";
+      description = "Virtual terminal used by the Ctrl+Alt+Shift+Esc Fleet Diagnostic & Recovery Console.";
     };
 
-    # For the test, which shows that the attacks work without them.
     protections = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -60,20 +57,16 @@ in
           !lib.any (u: u.isNormalUser && lib.any (g: lib.elem g [ "input" "uinput" ]) u.extraGroups) (
             lib.attrValues config.users.users
           );
-        message = "minos.approvalScreen: a user in the groups `input` or `uinput` lets every program read the PIN or type into the approval screen.";
+        message = "minos.approvalScreen: normal users must not be in `input` or `uinput`.";
       }
     ];
 
-    # The kernel gives the display to whoever opens the card while nobody has it, which is so for
-    # an instant at each switch. Compositors get the card from logind, and programs draw through
-    # the render node, so nobody else needs to open it.
     services.udev.packages = lib.mkIf cfg.protections [
       (pkgs.writeTextDir "lib/udev/rules.d/72-minos-drm-card.rules" ''
         SUBSYSTEM=="drm", KERNEL=="card[0-9]*", GROUP="root", MODE="0600", TAG-="uaccess"
       '')
     ];
 
-    # Members may send requests. The key service will be the only one.
     users.groups.uxp-key = { };
     users.groups.uxp-approve = { };
     users.users.uxp-approve = {
@@ -83,11 +76,12 @@ in
     };
     security.pam.services.uxp-approve.startSession = true;
 
-    # setgid: request.sock gets the group uxp-key.
+    # setgid: request.sock gets group `uxp-key`; session.sock (0666) checks caller UID via SO_PEERCRED;
+    # ops.sock (0660 root:uxp-approve) serves strictly the VT12 fleet diagnostic console.
     systemd.tmpfiles.rules = [ "d /run/uxp-approve 2755 uxp-approve uxp-key -" ];
 
     systemd.services.uxp-approve-broker = {
-      description = "MinOS approval requests";
+      description = "MinOS consent broker and Ctrl+Alt+Shift+Esc SAK listener";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-logind.service" "systemd-tmpfiles-setup.service" ];
       wants = [ "systemd-logind.service" ];
@@ -99,6 +93,31 @@ in
         StateDirectory = "uxp-approve";
         StateDirectoryMode = "0700";
         ReadWritePaths = [ "/run/uxp-approve" ];
+        LimitCORE = 0;
+        MemorySwapMax = 0;
+      };
+    };
+
+    systemd.services.uxp-approve-ops = {
+      description = "MinOS privileged telemetry & recovery broker for the VT12 Fleet Console";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-logind.service" "systemd-tmpfiles-setup.service" "uxp-approve-broker.service" ];
+      path = [
+        config.systemd.package
+        pkgs.iproute2
+        pkgs.coreutils
+        pkgs.util-linux
+        "/run/current-system/sw"
+      ];
+      serviceConfig = {
+        Type = "simple";
+        User = "root";
+        Group = "root";
+        ExecStart = "${bin} ops-daemon --group uxp-approve";
+        Restart = "always";
+        RestartSec = 2;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
         LimitCORE = 0;
         MemorySwapMax = 0;
       };
@@ -117,11 +136,10 @@ in
     '';
 
     systemd.services.uxp-approve-screen = {
-      description = "MinOS approval screen";
+      description = "MinOS Fleet Diagnostic & Recovery Console (Ctrl+Alt+Shift+Esc)";
       restartIfChanged = false;
       environment = {
         XDG_SESSION_TYPE = "wayland";
-        # No GPU driver code in the process that shows the PIN pad.
         WLR_RENDERER = "pixman";
         WLR_LIBINPUT_NO_DEVICES = "1";
         XKB_DEFAULT_LAYOUT = xkb.layout;
@@ -141,7 +159,6 @@ in
         StandardInput = "tty-force";
         StandardOutput = "journal";
         StandardError = "journal";
-        # If this fails, the screen does not open and nothing can be approved.
         ExecStartPre =
           if cfg.protections then
             "+${bin} enter-terminal ${toString cfg.terminal}"
@@ -154,8 +171,6 @@ in
         ExecStopPost = "+${bin} leave-terminal";
         RuntimeMaxSec = "15min";
         TimeoutStopSec = 5;
-        # Its devices come from logind, and its runtime directory is in /run/user, which
-        # ProtectHome would hide.
         ProtectSystem = "strict";
         InaccessiblePaths = [ "-/home" "-/root" "-/mnt" ];
         PrivateTmp = true;
@@ -167,23 +182,28 @@ in
       };
     };
 
-    systemd.user.services.uxp-approve-notify = {
-      description = "Tell the user that something is waiting for approval";
+    # Shared GNOME-style graphical confirmation dialog watcher for both COSMIC and AgentShell.
+    systemd.user.services.uxp-consent-agent = {
+      description = "MinOS graphical UXP consent & pairing confirmation agent";
       wantedBy = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       after = [ "graphical-session.target" ];
       unitConfig.ConditionUser = "!@system";
-      serviceConfig = sandbox.user // {
-        ExecStart = "${bin} notify";
-        Restart = "on-failure";
-        RestartSec = 5;
+      environment = {
+        UXP_CONSENT_DIALOG_BIN = dialogBin;
+      };
+      serviceConfig = {
+        ExecStart = "${bin} consent-agent";
+        Restart = "always";
+        RestartSec = 2;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        LimitCORE = 0;
       };
     };
 
-    # Bare metal has a tmpfs root. Outside persist/, so that no rollback brings back an old phrase.
-    # nofail: without it the user is asked for a phrase again.
     systemd.services.minos-approval-state = lib.mkIf config.minos.bareMetal.enable {
-      description = "Prepare the persistent approval screen state directory";
+      description = "Prepare the persistent approval broker state directory";
       unitConfig = {
         DefaultDependencies = false;
         RequiresMountsFor = "/mnt/state";

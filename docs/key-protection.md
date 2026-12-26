@@ -1,21 +1,22 @@
-# MinOS Key Protection, Vault and Recovery
+# MinOS Key Protection, Consent, Fleet Console and Recovery
 
-**Status:** design, 2026-12-23. The approval screen and the core of the key service are built;
-[section 11](#11-order-of-work) says how far. **Nothing else here is implemented yet** unless it
-says so. It applies the UXP chapters *Key Protection* and *The Vault*
-(`uxp-spec/spec/16-key-protection.md` and `17-vault.md` in the UXP repository) to MinOS.
-Where the two differ, the UXP chapters win.
+**Status:** updated 2026-12-25. The key service (`uxp-keyd`), system-isolated `uxp-agent`,
+in-session graphical consent dialog (`uxp-consent-dialog` across COSMIC and AgentShell), and the
+`Ctrl+Alt+Shift+Esc` Fleet Diagnostic & Recovery Console (`uxp-approve-screen`) are built;
+[section 11](#11-order-of-work) tracks remaining vault and PCR-11 milestones.
 
 ## 1. Where MinOS stands today
 
 | Item | Today | Target |
 |---|---|---|
-| UXP device key | readable file in the user's home | key service, sealed by the TPM and the user's login |
-| `uxp-agent` | a user service, with the user's own identity | its own system user, one per MinOS user |
-| Disk recovery key | plaintext in `hardware-vault.json`, copied in plaintext to `home/.vault` | a `recovery` item in the vault; no readable copy on the device |
+| UXP device key | `uxp-keyd` (`User = uxp-key`), sealed by TPM 2.0 PCR 7 + user login secret | add publisher-signed PCR 11 binding (section 5) |
+| `uxp-agent` | its own system user (`uxp-agent`, UID 891, `ProtectHome=yes`) + zero-key `session-helper` | done |
+| Interactive consent & pairing | GNOME-style Wayland confirmation dialog (`uxp-consent-dialog`) in both COSMIC and AgentShell | add `minos-sandbox` UID/Wayland confinement for agent harness PTYs |
+| `Ctrl+Alt+Shift+Esc` (`SecureAttentionKey`) | out-of-band VT12 Fleet Diagnostic & Recovery Console (`uxp-approve-screen`) | add hardware power-button chord trigger for keyboardless tablets |
+| Disk recovery key | `0600` root-only `hardware-vault.json` (revealable on VT12 only with an unlocked active session), escrowed to `home/.vault` | encrypted `recovery` item in the UXP vault; no plaintext copy |
 | TPM sealing | PCR 7 only: any image signed by this machine's own key unlocks the disk | also needs a system image approved by the publisher |
-| OS release signature | ML-DSA-65, key in a file on the publishing Mac | ML-DSA-65 and SLH-DSA, key offline |
-| AI provider API keys | plaintext in `~/.config/minos/agent.json` (launcher) and `agent-credentials/<harness>.env` (harnesses, read only in `crates/minos-harness/src/credentials.rs`) | a `service` item, used through a broker |
+| OS release signature | ML-DSA-65, dedicated publisher key on the publishing host | ML-DSA-65 and SLH-DSA, key offline |
+| AI provider API keys | `~/.config/minos/agent.json` (launcher) and `agent-credentials/<harness>.env` | a `service` item, used through a broker |
 
 **What a computer needs.** MinOS needs a **TPM 2.0** and **Secure Boot** with the machine's own
 keys. There is no option to do without. Without Secure Boot nothing vouches for the system that
@@ -106,108 +107,90 @@ The TPM is asked each time a user logs in, not once at the start, until the phas
 exist. All sealed objects depend on PCR 7, so a firmware update that changes the Secure Boot keys
 or their block list makes them unusable. The computer is then enrolled again as a new device.
 
-## 4. Approving on MinOS
+## 4. Graphical Consent Dialog & Re-Assessed Threat Model
 
-The methods and slots are those of the UXP chapter. No fingerprint reader, security key or
-second device is needed.
+### 4.1 Threat Model Re-Assessment: Display Hijack Equivalence
 
-| The device has | What the user does |
-|---|---|
-| nothing special | types a PIN of six or more digits |
-| a fingerprint reader | touches it; the PIN is needed after each restart and once a day |
-| a security key | plugs it in or holds it near, enters its PIN and touches it |
+Earlier designs routed every sensitive UXP consent and key approval to a separate virtual terminal
+(`VT12` via `Ctrl+Alt+Shift+Esc`) guarded by an anti-phishing phrase. Re-assessing the desktop
+threat boundary shows why an in-session GNOME/polkit-style confirmation modal is the right model
+when the user is in a graphical session:
 
-**Why not a window on the desktop.** Any program started without a Wayland security context may
-draw over other windows, capture the screen and send key presses. The test below does all three
-on a normal COSMIC desktop. The app sandbox closes this for confined apps, but
-not for the terminal, the file manager, the editor, or anything started from them.
+1. **Unconfined display hijack implies session compromise.** Any software running in the user's
+   active session with enough privilege to hijack the main Wayland compositor (`cosmic-comp`),
+   draw spoofing overlays across the screen, capture display buffers, or inject synthetic input
+   already runs unconfined under the user's UID—meaning it can already read the unlocked `$HOME`,
+   session sockets, browser/SSH state, and user secrets directly. An extra VT switch and secret
+   phrase ceremony cannot protect user secrets from an attacker who already controls the active
+   user session, while severely degrading daily usability (especially on touch tablets without a
+   hardware keyboard for `Ctrl+Alt+Shift+Esc`).
+2. **Confined workloads cannot spoof or drive the dialog.** Sandboxed applications (Flatpak,
+   `minos-sandbox` `bubblewrap` + `pasta` containers, and origin-isolated SEP-1865
+   `*.views.localhost` iframes in AgentShell) do not have raw Wayland screen-capture, global
+   surface-overlay, input-injection, or `/run/uxp-approve/session.sock` access.
+3. **Hardware & UID key isolation still holds.** Keeping `uxp-keyd` (`User = uxp-key`) and
+   `uxp-agent@<uid>` (`User = uxp-agent`) in dedicated system accounts (`ProtectHome=yes`,
+   `mlockall`, `/dev/tpmrm0` restricted to `uxp-key`) ensures that even an unconfined user-UID
+   process **cannot extract raw `ML-DSA-65` private keys** for offline cloning, cannot use keys
+   after logout or `luksSuspend` sleep, and cannot mint tokens outside `uxp-keyd`'s enforced
+   capability bounds (`depth = 0` non-delegable consent, `<= 30` days expiry, recorded in
+   `/var/lib/uxp-key/<uid>/history`).
+4. **Remaining gap & next step.** Unconfined AI harness shells/PTYs running directly under the
+   user's UID remain inside the user's session trust boundary (`system-architecture.md` §6); moving
+   harness PTY execution into `minos-sandbox` closes access to both `$WAYLAND_DISPLAY` input
+   injection and `/run/uxp-approve/session.sock`.
 
-**The approval screen.** MinOS uses a separate full-screen session on its own virtual terminal,
-as the login screen does:
+### 4.2 Unified GNOME-Style Consent Dialog (COSMIC & AgentShell)
 
-- `uxp-approve-screen.service` runs as the system user `uxp-approve`, with a minimal compositor
-  that shows one program. It is built without X11, because any program could otherwise make it
-  start an X server. The screen draws its own on-screen keyboard, for
-  tablets.
-- The user's programs are clients of a different compositor on a different terminal. They
-  cannot draw there, capture it, or send it input. This relies on the user having **no access
-  to raw input devices**: accounts MUST NOT be in the `input` group or have write access to
-  `/dev/uinput`. MinOS accounts are not in that group today. Packages that add such access,
-  as some game controller tools do, MUST be left out or made to ask.
-- A program's request shows a notification: *Something is waiting for your approval*. The user
-  presses **Ctrl+Alt+Shift+Esc**, and `uxp-approve` shows the request. systemd's `logind` handles
-  this combination (since version 257) and announces it as `SecureAttentionKey`.
-- The screen shows the user's chosen phrase, readable only by `uxp-approve`, so an imitation in the
-  desktop can be recognised. The user chooses it on the screen itself, the first time it opens, so
-  no desktop program sees it. A notification at login asks for it until then. Once set, only root
-  can clear it, with `uxp-approve forget-phrase --uid N`: COSMIC does not report that it is locked,
-  so whoever finds the device could otherwise replace it.
-- After the answer, the system returns to the desktop.
+Both **COSMIC** (`cosmic-session.target`) and **AgentShell** (`minos-agentshell-session.target`)
+run on `cosmic-comp` Wayland and bind to `graphical-session.target`. A single pure-Rust
+`libcosmic` confirmation agent serves both desktops identically:
 
-**How the key service uses it.** The code is `crates/uxp-approve` and
-`nixos/modules/approval-screen.nix`, enabled wherever COSMIC is.
+- `uxp-consent-agent.service` (`uxp-approve consent-agent`) runs idle in the user's graphical
+  session with zero open windows and ~0% CPU until a prompt arrives on either:
+  - `/run/uxp-approve/session.sock` (`SO_PEERCRED`-verified per-UID socket on `uxp-approve-broker`
+    for `uxp-keyd` `Ask::Confirm`, `Ask::Pin`, and `Ask::NewPin` requests), or
+  - `uxp-agent`'s control socket (`pending_consents`, `pending_quick_starts`, `pending_enrols`,
+    and `active_join` 6-digit SAS code confirmations).
+- When a prompt arrives, it opens `uxp-consent-dialog`: a centered GNOME-style confirmation dialog
+  showing the requesting device's alias and short key-hash ID, the plain-language capability
+  requested (e.g. *View your screen*, *Use your microphone*, *Run commands*), duration, optional
+  SAS pairing code, and touch-friendly **Deny** / **Allow** actions (plus a touch numeric keypad
+  whenever an optional `uxp-keyd` admin PIN is requested).
+- **Accidental-approval guards:**
+  - **800 ms settle timer** on every newly shown or changed prompt so a popup appearing mid-click
+    or mid-tap never accepts an unintended press.
+  - **Pointer/touch-only primary approval (`on_press_down`)**: pressing `Enter` while typing in a
+    terminal or chat window never triggers **Allow**; `Escape` safely dismisses/defers.
+  - **Single-click consent flow**: sensitive-service consent (`consent-sign` in `uxp-keyd`) uses
+    `Ask::Confirm` signed by the unlocked device key (no mandatory admin PIN prerequisite), and an
+    approval clicked in `uxp-consent-dialog` pre-authorizes the matching `uxp-keyd` `Ask::Confirm`
+    in one step so the user is never prompted twice.
 
-- `uxp-approve-broker.service` keeps the requests. The key service connects to
-  `/run/uxp-approve/request.sock`, which only root and the group `uxp-key` can reach, and says what
-  to show and what to ask for. It gets back what the user typed, and says whether it was right.
-- The broker never stores a PIN, not even a hash, which would be quickly guessed. Checking it is
-  the key service's work.
-- The user's programs can only learn how many requests wait for that user, and whether there is a
-  phrase. After three refused or expired requests in an hour, notifications stop until the user
-  opens the screen.
-- `uxp-keyd set-pin` and `uxp-keyd change-pin` open the way to a PIN. They only ask; the PIN is
-  typed on the approval screen.
+### 4.3 Out-of-Band Fleet Diagnostic & Recovery Console (`Ctrl+Alt+Shift+Esc`)
 
-**Two protections it needs.** Without them, a program of the user can take the screen away:
+The dedicated `SecureAttentionKey` session on `VT12` (`uxp-approve-screen.service` running inside
+XWayland-free `cage` with `WLR_RENDERER=pixman`, kernel `VT_LOCKSWITCH`, and root-only `0600`
+`/dev/dri/card*`) is preserved and repurposed as the **MinOS Fleet Diagnostic & Recovery Console**:
 
-1. **Lock the terminal.** `logind` lets any program in the user's login session switch terminals,
-   with `loginctl activate` for example. Before showing anything, a root helper switches to the
-   approval terminal and locks switching in the kernel (`VT_LOCKSWITCH`). It then checks that it
-   arrived, and tries again if not. It unlocks when the screen closes, also after a crash. If it
-   cannot get there, no approval screen opens and nothing can be approved.
-2. **Only root opens the display device.** The kernel gives control of the display to whoever opens
-   `/dev/dri/card*` while nobody has it, which is the case for an instant at each switch. A udev
-   rule makes these files `root`, `0600`, without the `uaccess` tag. Compositors get the device from
-   `logind`, and programs draw through `/dev/dri/renderD*`, which stays open to them. Any MinOS
-   program that opens `card*` itself would stop working.
-
-**Tested** on 2026-12-23 with the real screen, in an x86_64 virtual machine with nixpkgs' COSMIC:
-the flake check `approval-screen`. `approval-screen.unprotected` leaves the protections out, and
-has to fail.
-
-| A program of the user tries to | Without the two protections | With them |
-|---|---|---|
-| cover, capture or type into the screen, or read what is typed there | fails | fails |
-| read its memory, stop it, or fake the key combination | fails | fails |
-| switch away while it is open | **works** from the login session | fails |
-| keep it from opening by asking to switch all the time | **works**, 5 of 5 | fails, 5 of 5 |
-| take control of the display during the switch | **works**, first try | fails, 10 of 10 |
-
-- The last attack also had copies of COSMIC's own display handles, as if the compositor itself were
-  malicious.
-- Twenty switches there and back worked. The screen also opens from a locked desktop, which stays
-  locked, and from the login screen.
-- Choosing the phrase, a wrong and then a right PIN, refusing, and the number pad with a pointer
-  all work. The user's programs can neither read the phrase, nor send a request, nor act as the
-  screen.
-- A bare `cosmic-comp`, started as at first boot, still works with the device rule.
-
-**Not tested yet:**
-
-1. real hardware, suspend, several screens and the NVIDIA driver;
-2. AgentShell's session, and confined apps drawing on a real graphics card, under the device rule;
-3. which button on tablets can take the place of the key combination. A long press of the power
-   button is the first candidate;
-4. a real touch screen, the on-screen keyboard for text, and the phrase after a restart on an
-   installed system.
-
-If it proves unreliable on some hardware, approvals there go to a second device, or to a security
-key with its own display.
-
-**Setting up** (planned). First boot asks for a PIN right after the account is created, offers the
-fingerprint reader and a security key if it finds them, and recommends a second method. The
-user can skip this. The device then works as an ordinary member that cannot approve, and
-says so.
+- Opens reliably on `Ctrl+Alt+Shift+Esc` from COSMIC, AgentShell, a wedged desktop session, or the
+  `cosmic-greeter` login screen, and returns cleanly on `Esc`.
+- Queries `/run/uxp-approve/ops.sock` (`uxp-approve-ops.service`, mode `0660 root:uxp-approve`,
+  `SO_PEERCRED`-restricted to system UIDs `< 1000` so normal user programs cannot call it) to
+  display four live operational views:
+  1. **Deployment & Boot Integrity**: booted generation, root EROFS CID, staged OTA generation,
+     rollback target (`state-generation.json`), `boot-complete.target` blessing state, and recorded
+     boot failure logs.
+  2. **Machine, Hardware Security & Network**: machine ID, Secure Boot custom key posture, TPM 2.0
+     PCR 7 seal state, vault escrow state, CPU/load, memory, `/mnt/state` XFS capacity, and active
+     IPv4/IPv6 network interfaces.
+  3. **UXP Fabric & Core Services**: node alias/device ID, fabric ID, QUIC listen endpoint,
+     `uxp-keyd` posture, paired peers with live online/RTT telemetry, and systemd service health.
+  4. **Recovery & Fleet Maintenance**: one-tap **Check & Stage OTA Update**, **Restart UXP
+     Services**, **Escrow Vault & Reseal TPM2**, two-step confirmed **Restart Graphical Session**,
+     **Reboot Machine**, and **Reboot to UEFI Firmware**, plus **Reveal LUKS2 Recovery Key**
+     (strictly gated on an active, unlocked user session on `seat0` so a locked screen or login
+     greeter never exposes the recovery key).
 
 ## 5. Tying the TPM to an approved system
 

@@ -2267,24 +2267,37 @@ export async function bootAgentShell() {
             .slice(0, 5)
             .map(
               (g) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
-              <span>${escapeHtml(g.peer_label)} · ${escapeHtml(g.service_label)}</span>
-              <button type="button" class="sys-chip" data-uxp-revoke-consent="${escapeHtml(g.id)}" style="padding:2px 8px;font-size:10.5px;">Revoca</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(g.peer_label)} · ${escapeHtml(g.service_label)}</span>
+              <button type="button" class="sys-chip" data-uxp-revoke-consent="${escapeHtml(g.id)}" style="flex-shrink:0;padding:2px 8px;font-size:10.5px;">Revoca</button>
             </div>`
             )
             .join('')}
         </div>`
       : '';
 
+    const formatLeaseLabel = (l) => {
+      const raw = String(l.principal || 'agent').trim();
+      const tools = Array.isArray(l.allowed_tools) && l.allowed_tools.length
+        ? (l.allowed_tools.length === 1 && l.allowed_tools[0] === '*' ? 'tutti i tool' : l.allowed_tools.slice(0, 2).join(', '))
+        : 'MCP';
+      if (raw.startsWith('minos-bubble:')) {
+        const parts = raw.slice('minos-bubble:'.length).split(':');
+        const ws = parts[0] || 'bubble';
+        const harness = parts[1] ? ` · ${parts[1]}` : '';
+        return `${ws}${harness} · ${tools}`;
+      }
+      return `${raw} · ${tools}`;
+    };
     const leases = d.active_leases || [];
     const leasesHtml = leases.length
       ? leases
           .slice(0, 4)
           .map(
             (l) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(l.principal || 'agent')} · ${escapeHtml((l.allowed_tools || []).join(', ') || 'MCP')}</span>
-            <button type="button" class="sys-chip" data-uxp-revoke-lease="${escapeHtml(l.lease_id)}" style="padding:2px 8px;font-size:10.5px;">Revoca</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(formatLeaseLabel(l))}</span>
+            <button type="button" class="sys-chip" data-uxp-revoke-lease="${escapeHtml(l.lease_id)}" style="flex-shrink:0;padding:2px 8px;font-size:10.5px;">Revoca</button>
           </div>`
           )
           .join('')
@@ -2450,7 +2463,7 @@ export async function bootAgentShell() {
       el.onclick = () =>
         runUxpAction(
           { action: 'approve_enrol', id: el.dataset.uxpEnrolAllow },
-          'Approvazione in corso — se richiesto premi Ctrl+Alt+Shift+Esc per il PIN…',
+          'Approvazione in corso — conferma nella finestra di dialogo se richiesto…',
           'Dispositivo associato'
         );
     });
@@ -2464,7 +2477,7 @@ export async function bootAgentShell() {
       el.onclick = () =>
         runUxpAction(
           { action: 'consent_approve', id: el.dataset.uxpConsentAllow },
-          'Conferma permesso — se richiesto premi Ctrl+Alt+Shift+Esc per il PIN…',
+          'Conferma permesso — conferma nella finestra di dialogo se richiesto…',
           'Accesso consentito'
         );
     });

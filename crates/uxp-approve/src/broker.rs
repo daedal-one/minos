@@ -17,7 +17,10 @@ use tokio::sync::{mpsc, watch};
 use zbus::OwnedObjectPath;
 
 const SCREEN_UNIT: &str = "uxp-approve-screen.service";
-/// The user's accounts, as in `login.defs`. Others have nothing to approve.
+/// The user's accounts, as in `login.defs` on Linux (`500` on macOS). Others have nothing to approve.
+#[cfg(target_os = "macos")]
+const FIRST_UID: u32 = 500;
+#[cfg(not(target_os = "macos"))]
 const FIRST_UID: u32 = 1000;
 
 pub struct Paths {
@@ -93,6 +96,19 @@ impl Broker {
             items: inner.queue.items(user.uid),
             notice: inner.notice.clone(),
             user: Some(user),
+        }
+    }
+
+    fn view_for_uid(&self, uid: u32) -> View {
+        let inner = self.inner.lock().unwrap();
+        View {
+            phrase: self.phrase(uid),
+            items: inner.queue.items(uid),
+            notice: inner.notice.clone(),
+            user: Some(User {
+                uid,
+                name: String::new(),
+            }),
         }
     }
 
@@ -235,6 +251,47 @@ impl Broker {
         }
     }
 
+    /// Per-user graphical session consent agent (`SO_PEERCRED`-verified `uid`): streams only
+    /// requests targeting `uid` and accepts answers/refusals strictly for `uid` in-session
+    /// (used by the shared COSMIC & AgentShell GNOME-style confirmation dialog).
+    async fn session(self: Arc<Self>, stream: UnixStream) -> io::Result<()> {
+        let my_uid = unsafe { libc::geteuid() };
+        let uid = stream.peer_cred()?.uid();
+        if my_uid < FIRST_UID && uid < FIRST_UID {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "session consent socket is only for logged-in user sessions",
+            ));
+        }
+        let mut changed = self.changed.subscribe();
+        let (input, mut out) = stream.into_split();
+        let mut lines = Lines::new(BufReader::new(input));
+        let mut sent = None;
+        loop {
+            changed.borrow_and_update();
+            let view = self.view_for_uid(uid);
+            if sent.as_ref() != Some(&view) {
+                send(&mut out, &view).await?;
+                sent = Some(view);
+            }
+            tokio::select! {
+                _ = changed.changed() => {}
+                message = lines.next::<FromScreen>() => match message? {
+                    None => return Ok(()),
+                    Some(FromScreen::SetPhrase { .. }) => {}
+                    Some(reaction) => self.change(|i| {
+                        i.queue.opened(uid);
+                        if let Some((id, answer)) = i.queue.react(uid, reaction, Instant::now())
+                            && let Some(caller) = i.callers.get(&id)
+                        {
+                            let _ = caller.send(answer);
+                        }
+                    }),
+                }
+            }
+        }
+    }
+
     async fn status(self: Arc<Self>, mut stream: UnixStream) -> io::Result<()> {
         let uid = stream.peer_cred()?.uid();
         let mut changed = self.changed.subscribe();
@@ -276,6 +333,7 @@ pub fn serve(paths: Paths) -> io::Result<Arc<Broker>> {
     unsafe { libc::umask(0o077) };
     let request = listen(&paths.sockets.join("request.sock"), 0o660)?;
     let screen = listen(&paths.sockets.join("screen.sock"), 0o600)?;
+    let session = listen(&paths.sockets.join("session.sock"), 0o666)?;
     let status = listen(&paths.sockets.join("status.sock"), 0o666)?;
     let broker = Arc::new(Broker {
         inner: Mutex::default(),
@@ -284,6 +342,7 @@ pub fn serve(paths: Paths) -> io::Result<Arc<Broker>> {
     });
     accept(request, broker.clone(), 64, |b, s| b.caller(s));
     accept(screen, broker.clone(), 2, |b, s| b.screen(s));
+    accept(session, broker.clone(), 16, |b, s| b.session(s));
     accept(status, broker.clone(), 64, |b, s| b.status(s));
     Ok(broker)
 }
@@ -601,5 +660,62 @@ mod tests {
         send(&mut caller.out, &request(uid, None)).await.unwrap();
         let second: Waiting = notifier.lines.next().await.unwrap().unwrap();
         assert_eq!(second.waiting, 1);
+    }
+
+    #[tokio::test]
+    async fn session_socket_delivers_and_confirms_only_peer_uid_requests() {
+        let (dir, _broker) = start();
+        let uid = unsafe { libc::geteuid() };
+        let mut caller = Peer::new(dir.path(), "request.sock").await;
+        send(
+            &mut caller.out,
+            &FromCaller::Request(Request {
+                uid,
+                title: "Allow “mac” to view this device's screen".into(),
+                details: vec![],
+                code: None,
+                ask: Ask::Confirm,
+                hint: None,
+                timeout_s: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut other = Peer::new(dir.path(), "request.sock").await;
+        send(&mut other.out, &request(uid + 1, None)).await.unwrap();
+
+        let mut dialog = Peer::new(dir.path(), "session.sock").await;
+        let view = dialog.view(|v| !v.items.is_empty()).await;
+        assert_eq!(view.items.len(), 1);
+        let id = view.items[0].id;
+        assert_eq!(view.items[0].request.ask, Ask::Confirm);
+
+        send(
+            &mut dialog.out,
+            &FromScreen::Answer {
+                id,
+                secret: Secret::new("confirm".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let answer: ToCaller = caller.lines.next().await.unwrap().unwrap();
+        assert_eq!(
+            answer,
+            ToCaller::Answer {
+                secret: Secret::new("confirm".into())
+            }
+        );
+        send(
+            &mut caller.out,
+            &FromCaller::Done {
+                message: "Approved.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let cleared = dialog.view(|v| v.items.is_empty()).await;
+        assert!(cleared.items.is_empty());
     }
 }
