@@ -601,20 +601,31 @@ fn cmd_check_update(args: &[String]) -> Result<(), BootError> {
                     "remote_generation": d.head.latest_generation,
                     "current_watermark": d.current_watermark,
                     "blessed_generation": d.blessed_generation,
+                    "staged_generation": d.staged_generation,
                     "source": d.source,
                 })
             );
-        } else if d.is_newer {
-            println!(
-                "update_available=true remote_gen={} current_watermark={} source={}",
-                d.head.latest_generation, d.current_watermark, d.source
-            );
         } else {
+            let blessed = d
+                .blessed_generation
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| "none".into());
+            let staged = d
+                .staged_generation
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| "none".into());
             println!(
-                "update_available=false remote_gen={} current_watermark={} source={}",
-                d.head.latest_generation, d.current_watermark, d.source
+                "update_available={} remote_gen={} current_watermark={} blessed_gen={} staged_gen={} source={}",
+                d.is_newer,
+                d.head.latest_generation,
+                d.current_watermark,
+                blessed,
+                staged,
+                d.source
             );
         }
+    } else if json_out {
+        println!("{}", serde_json::json!({ "update_available": false }));
     } else {
         println!("update_available=false");
     }

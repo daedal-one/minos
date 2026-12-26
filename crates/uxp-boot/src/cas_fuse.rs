@@ -917,6 +917,61 @@ pub fn fetch_upstream_object_with_options(
     fetch_upstream_object_with_options_and_progress(source, rel_path, allow_insecure_http, None)
 }
 
+/// Fast-failing probe variant of [`fetch_upstream_object`] for small channel metadata
+/// (`channels/<arch>/<channel>.json`): uses a 10s read timeout and single attempt so
+/// unreachable/offline sources don't stall startup for minutes.
+pub fn probe_upstream_object(source: &str, rel_path: &str) -> Result<Vec<u8>, BootError> {
+    let allow_insecure = std::env::var_os("UXP_CAS_ALLOW_INSECURE_HTTP")
+        .is_some_and(|v| v == "1" || v == "true");
+    let trimmed = source.trim().trim_end_matches('/');
+    let clean_rel = rel_path.trim_start_matches('/');
+
+    if let Some(rest) = trimmed.strip_prefix("uxp-sock://") {
+        return probe_via_uxp_agent_socket(rest, clean_rel);
+    }
+    fetch_upstream_object_with_options_and_progress(source, rel_path, allow_insecure, None)
+}
+
+#[cfg(unix)]
+fn probe_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, BootError> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::time::Duration;
+
+    let (sock_str, target) = spec
+        .split_once("::")
+        .ok_or_else(|| BootError::Cmdline(format!("malformed uxp-sock source {spec:?}")))?;
+    let sock_path = Path::new(sock_str);
+    let sock_meta = fs::symlink_metadata(sock_path).map_err(|e| BootError::io(sock_path, e))?;
+    if !sock_meta.file_type().is_socket() {
+        return Err(BootError::Command(format!(
+            "refusing non-socket uxp-agent path {}",
+            sock_path.display()
+        )));
+    }
+
+    let parsed_target = parse_uxp_sock_target(target, clean_rel)?;
+    let (mut stream, mut reader) =
+        connect_uxp_socket_pair_with_timeout(sock_path, Duration::from_secs(10))?;
+    let (chunk0, _) = fetch_single_uxp_chunk_with_retries(
+        &mut stream,
+        &mut reader,
+        sock_path,
+        &parsed_target,
+        clean_rel,
+        0,
+        UXP_FETCH_CHUNK_BYTES,
+        1,
+    )?;
+    Ok(chunk0)
+}
+
+#[cfg(not(unix))]
+fn probe_via_uxp_agent_socket(_spec: &str, _clean_rel: &str) -> Result<Vec<u8>, BootError> {
+    Err(BootError::Cmdline(
+        "uxp-sock:// sources are only supported on Unix".into(),
+    ))
+}
+
 pub fn fetch_upstream_object_with_options_and_progress(
     source: &str,
     rel_path: &str,
@@ -1049,6 +1104,30 @@ fn fetch_single_uxp_chunk(
     offset: u64,
     length: u64,
 ) -> Result<(Vec<u8>, Option<u64>), BootError> {
+    fetch_single_uxp_chunk_with_retries(
+        stream,
+        reader,
+        sock_path,
+        parsed_target,
+        clean_rel,
+        offset,
+        length,
+        4,
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn fetch_single_uxp_chunk_with_retries(
+    stream: &mut std::os::unix::net::UnixStream,
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    sock_path: &Path,
+    parsed_target: &SockTarget<'_>,
+    clean_rel: &str,
+    offset: u64,
+    length: u64,
+    max_attempts: u32,
+) -> Result<(Vec<u8>, Option<u64>), BootError> {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use std::io::{BufRead, Read, Write};
@@ -1073,7 +1152,8 @@ fn fetch_single_uxp_chunk(
     let mut chunk_err = None;
     let mut chunk_reply: Option<serde_json::Value> = None;
 
-    for attempt in 0..4u32 {
+    let max_attempts = max_attempts.max(1);
+    for attempt in 0..max_attempts {
         let mut line =
             serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
         line.push('\n');
@@ -1118,20 +1198,28 @@ fn fetch_single_uxp_chunk(
                 break;
             }
             Err(e) => {
-                let msg = e.to_string();
-                let permanent = msg.contains("No such file")
+                let msg = e.to_string().to_ascii_lowercase();
+                let permanent = msg.contains("no such file")
                     || msg.contains("not found")
+                    || msg.contains("notfound")
+                    || msg.contains("enoent")
                     || msg.contains("capability denied")
+                    || msg.contains("permission denied")
+                    || msg.contains("offline")
+                    || msg.contains("unknown peer")
+                    || msg.contains("not enrolled")
+                    || msg.contains("connection refused")
+                    || msg.contains("no route to host")
                     || msg.contains("exceeded ");
                 chunk_err = Some(e);
-                if permanent || attempt == 3 {
+                if permanent || attempt + 1 >= max_attempts {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300 * (1u64 << attempt)));
                 if sock_path.exists()
                     && let Ok(fresh) = std::os::unix::net::UnixStream::connect(sock_path)
                 {
-                    let _ = fresh.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                    let _ = fresh.set_read_timeout(Some(std::time::Duration::from_secs(25)));
                     let _ = fresh.set_write_timeout(Some(std::time::Duration::from_secs(10)));
                     if let Ok(cloned) = fresh.try_clone() {
                         *stream = fresh;
@@ -1171,11 +1259,25 @@ fn connect_uxp_socket_pair(
     ),
     BootError,
 > {
+    connect_uxp_socket_pair_with_timeout(sock_path, std::time::Duration::from_secs(25))
+}
+
+#[cfg(unix)]
+fn connect_uxp_socket_pair_with_timeout(
+    sock_path: &Path,
+    read_timeout: std::time::Duration,
+) -> Result<
+    (
+        std::os::unix::net::UnixStream,
+        std::io::BufReader<std::os::unix::net::UnixStream>,
+    ),
+    BootError,
+> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
     let stream = UnixStream::connect(sock_path).map_err(|e| BootError::io(sock_path, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let read_stream = stream
         .try_clone()

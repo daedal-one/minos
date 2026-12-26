@@ -357,6 +357,13 @@ in
         '';
       };
 
+      # Allow uxp-agent's QUIC UDP sockets to allocate 8 MiB send/receive buffers without
+      # silent kernel clamping to 208 KiB (which overflows during parallel bulk OTA bursts).
+      boot.kernel.sysctl = {
+        "net.core.rmem_max" = lib.mkDefault 8388608;
+        "net.core.wmem_max" = lib.mkDefault 8388608;
+      };
+
       environment.systemPackages =
         lib.optional (cfg.fabric.agentPackage != null) cfg.fabric.agentPackage
         ++ lib.optional (cfg.fabric.fsdPackage != null) cfg.fabric.fsdPackage

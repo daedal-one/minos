@@ -13,7 +13,9 @@
 //! └── blobs/00..ff/<blake3_cid>          # Content-addressed deduplicated store file blobs
 //! ```
 
-use crate::cas_fuse::{FetchProgressFn, fetch_upstream_object, fetch_upstream_object_with_progress};
+use crate::cas_fuse::{
+    FetchProgressFn, fetch_upstream_object_with_progress, probe_upstream_object,
+};
 use crate::erofs::{
     ErofsOptions, ManifestBlob, build_erofs_from_store_paths, extract_cas_redirect_cids,
     validate_erofs_superblock,
@@ -299,15 +301,22 @@ pub fn discover_hybrid_sources(uxp_root: Option<&Path>, configured_sources: &[St
     let mut ordered = Vec::new();
     let mut seen = BTreeSet::new();
 
+    let mut sock_sources_found = false;
     if uxp_root.is_some() {
         for sock_src in discover_live_uxp_socket_sources() {
+            sock_sources_found = true;
             if seen.insert(sock_src.clone()) {
                 ordered.push(sock_src);
             }
         }
     }
 
-    if let Some(root) = uxp_root {
+    // Avoid walking the FUSE mount `/uxp/dev/*` when live uxp-agent sockets were already
+    // discovered: probing offline peer directories over FUSE triggers synchronous kernel
+    // lookup timeouts on top of the direct socket path.
+    if let Some(root) = uxp_root
+        && !(sock_sources_found && root == Path::new("/uxp"))
+    {
         let dev_dir = root.join("dev");
         if let Ok(entries) = fs::read_dir(&dev_dir) {
             let mut peer_paths: Vec<PathBuf> = entries
@@ -389,6 +398,7 @@ fn discover_live_uxp_socket_sources() -> Vec<String> {
     }
 
     let mut out = Vec::new();
+    let mut seen_devices = BTreeSet::new();
     for sock in sockets {
         if !is_unix_socket(&sock) {
             continue;
@@ -427,12 +437,24 @@ fn discover_live_uxp_socket_sources() -> Vec<String> {
         {
             continue;
         }
-        // 1. Replicated personal fabric `home/os-repo` (UXP-STORE)
-        out.push(format!("uxp-sock://{sock_str}::home/os-repo"));
+        // Deduplicate multiple socket paths (e.g. /run/uxp-agent/*/ctl.sock and
+        // /run/user/*/uxp-agent.sock) pointing to the same uxp-agent instance.
+        if let Some(dev_id) = res
+            .get("device_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            && !seen_devices.insert(dev_id.to_string())
+        {
+            continue;
+        }
 
-        // 2. Enrolled fabric peers (`dev/<peer>/fs/os`)
+        // 1. Online enrolled fabric peers (`dev/<peer>/fs/os`) first — skip offline peers so
+        //    we don't block on multi-attempt dial timeouts before reaching healthy peers.
         if let Some(peers) = res.get("peers").and_then(|p| p.as_array()) {
             for peer_obj in peers {
+                if peer_obj.get("online").and_then(|v| v.as_bool()) == Some(false) {
+                    continue;
+                }
                 let name = peer_obj
                     .get("alias")
                     .and_then(|s| s.as_str())
@@ -443,6 +465,9 @@ fn discover_live_uxp_socket_sources() -> Vec<String> {
                 }
             }
         }
+
+        // 2. Replicated personal fabric `home/os-repo` (UXP-STORE)
+        out.push(format!("uxp-sock://{sock_str}::home/os-repo"));
     }
     out
 }
@@ -458,6 +483,7 @@ pub struct DiscoveredUpdate {
     pub head: ChannelHead,
     pub current_watermark: u64,
     pub blessed_generation: Option<u64>,
+    pub staged_generation: Option<u64>,
     pub is_newer: bool,
 }
 
@@ -485,7 +511,8 @@ pub fn check_for_updates(
     let mut last_err: Option<BootError> = None;
 
     for source in &sources {
-        match fetch_upstream_object(source, &rel_channel) {
+        tty_stage_active("1/5", &format!("Probing {source}..."));
+        match probe_upstream_object(source, &rel_channel) {
             Ok(bytes) => {
                 let head: ChannelHead = match serde_json::from_slice(&bytes) {
                     Ok(h) => h,
@@ -538,15 +565,16 @@ pub fn check_for_updates(
 
     let remote_gen = winner_head.release.statement.generation;
     let is_newer = remote_gen > wm.watermark;
+    let staged_generation = wm
+        .pinned
+        .iter()
+        .filter(|p| !p.blessed)
+        .map(|p| p.generation)
+        .max();
 
     let status = UpdateStatusSnapshot {
         current_generation: wm.blessed_generation,
-        staged_generation: wm
-            .pinned
-            .iter()
-            .filter(|p| !p.blessed)
-            .map(|p| p.generation)
-            .max(),
+        staged_generation,
         available_generation: if is_newer { Some(remote_gen) } else { None },
         channel: channel.to_string(),
         arch: arch.to_string(),
@@ -561,6 +589,7 @@ pub fn check_for_updates(
         head: winner_head,
         current_watermark: wm.watermark,
         blessed_generation: wm.blessed_generation,
+        staged_generation,
         is_newer,
     }))
 }
@@ -708,7 +737,12 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
         ),
     );
 
-    let all_sources = discover_hybrid_sources(opts.uxp_root.as_deref(), &opts.sources);
+    let mut all_sources = vec![discovered.source.clone()];
+    for src in discover_hybrid_sources(opts.uxp_root.as_deref(), &opts.sources) {
+        if src != discovered.source {
+            all_sources.push(src);
+        }
+    }
     let root_cid_hex = encode_hex(&release.statement.root_cid);
 
     // 1. Fetch & verify EROFS metadata image (preferring ~15x smaller `.erofs.gz` over network/UXP,
@@ -1345,12 +1379,28 @@ fn hydrate_manifest_blobs(
                     let res: Result<(), BootError> = (|| {
                         let expected_cid = decode_hex_32(&blob.cid)?;
                         let blob_rel = format!("blobs/{}/{}", &blob.cid[..2], blob.cid);
-                        let bytes = fetch_from_any_verified(sources, &blob_rel, &expected_cid)?;
+                        let blob_reported = AtomicU64::new(0);
+                        let chunk_progress = |done: u64, _total: Option<u64>| {
+                            let prev = blob_reported.fetch_max(done, Ordering::Relaxed);
+                            if done > prev {
+                                done_bytes_ref.fetch_add(done - prev, Ordering::Relaxed);
+                            }
+                        };
+                        let bytes = fetch_from_any_verified_with_progress(
+                            sources,
+                            &blob_rel,
+                            &expected_cid,
+                            Some(&chunk_progress),
+                        )?;
                         let len = bytes.len() as u64;
                         cas.write_preverified_blob_unsynced(&blob.cid, &bytes)?;
                         fetched_bytes_ref.fetch_add(len, Ordering::Relaxed);
                         fetched_blobs_ref.fetch_add(1, Ordering::Relaxed);
-                        done_bytes_ref.fetch_add(len.max(blob.size), Ordering::Relaxed);
+                        let target_bytes = len.max(blob.size);
+                        let already = blob_reported.load(Ordering::Relaxed);
+                        if target_bytes > already {
+                            done_bytes_ref.fetch_add(target_bytes - already, Ordering::Relaxed);
+                        }
                         done_blobs_ref.fetch_add(1, Ordering::Relaxed);
                         Ok(())
                     })();
@@ -1525,14 +1575,6 @@ fn fetch_verified_metadata_maybe_gzipped(
         "failed fetching verified {rel_path}: {}",
         errs.join(" | ")
     )))
-}
-
-fn fetch_from_any_verified(
-    sources: &[String],
-    rel_path: &str,
-    expected_cid: &[u8; 32],
-) -> Result<Vec<u8>, BootError> {
-    fetch_from_any_verified_with_progress(sources, rel_path, expected_cid, None)
 }
 
 fn fetch_from_any_verified_with_progress(

@@ -1,5 +1,5 @@
 # MinOS Personal-UXP-Fabric OTA Update & Hardware Vault Escrow Module:
-# - `minos-updater` CLI (`check`, `pull`, `status`, `gc`) discovering signed releases directly over
+# - `minos-updater` CLI (`status`, `pull`, `gc`; `check` alias for `status`) discovering signed releases directly over
 #   the personal UXP fabric (`uxp-agent` `home/os-repo` + `/uxp/dev/<peer>/fs/os`) and verifying
 #   them strictly against the distinct `ML-DSA-65` OS Release Publisher key (`publisher.pub`,
 #   cryptographically separate from the UXP Fabric Admin key) before locally PE-signing with the
@@ -38,7 +38,7 @@ let
       ]
     }:$PATH"
 
-    ACTION="''${1:-check}"
+    ACTION="''${1:-status}"
     shift || true
 
     STATE_DIR="${cfg.stateDir}"
@@ -83,14 +83,24 @@ let
     mkdir -p /run/minos
 
     case "$ACTION" in
-      check|--check)
-        exec uxp-boot check-update \
-          --state "$STATE_DIR" \
-          --uxp-root "$UXP_ROOT" \
-          --channel "$CHANNEL" \
-          "''${PUBKEY_ARGS[@]}" \
-          "''${SOURCE_ARGS[@]}" \
-          "$@"
+      status|--status|check|--check)
+        if [ "''${1:-}" = "--cached" ]; then
+          if [ -r /run/minos/update-status.json ]; then
+            cat /run/minos/update-status.json
+          elif [ -r "$STATE_DIR/cache/uxp/db/update-status.json" ]; then
+            cat "$STATE_DIR/cache/uxp/db/update-status.json"
+          else
+            echo '{"status":"uninitialized"}'
+          fi
+        else
+          exec uxp-boot check-update \
+            --state "$STATE_DIR" \
+            --uxp-root "$UXP_ROOT" \
+            --channel "$CHANNEL" \
+            "''${PUBKEY_ARGS[@]}" \
+            "''${SOURCE_ARGS[@]}" \
+            "$@"
+        fi
         ;;
       pull|apply|--pull|--apply)
         exec uxp-boot pull-update \
@@ -102,20 +112,11 @@ let
           "''${SOURCE_ARGS[@]}" \
           "$@"
         ;;
-      status|--status)
-        if [ -r /run/minos/update-status.json ]; then
-          cat /run/minos/update-status.json
-        elif [ -r "$STATE_DIR/cache/uxp/db/update-status.json" ]; then
-          cat "$STATE_DIR/cache/uxp/db/update-status.json"
-        else
-          echo '{"status":"uninitialized"}'
-        fi
-        ;;
       gc|--gc)
         exec uxp-boot gc --state "$STATE_DIR" "$@"
         ;;
       *)
-        echo "Usage: minos-updater [check|pull|status|gc] [extra uxp-boot flags]" >&2
+        echo "Usage: minos-updater [status|pull|gc] [extra uxp-boot flags]" >&2
         exit 2
         ;;
     esac
