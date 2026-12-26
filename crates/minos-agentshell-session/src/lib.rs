@@ -35,10 +35,15 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 75;
 
 pub const COMMON_OZONE_BROWSER_FLAGS: &[&str] = &[
     "--ozone-platform=wayland",
+    "--class=minos-agentshell",
     "--password-store=basic",
     "--no-first-run",
     "--no-default-browser-check",
+    "--noerrdialogs",
+    "--disable-infobars",
     "--disable-session-crashed-bubble",
+    "--disable-features=TranslateUI",
+    "--check-for-update-interval=31536000",
     "--autoplay-policy=no-user-gesture-required",
 ];
 
@@ -327,17 +332,17 @@ pub fn build_minosd_command(config: &SessionConfig) -> CommandSpec {
     CommandSpec::new(config.minosd_bin.clone(), args)
 }
 
-/// Build the Wayland Ozone browser command line hosted inside `cosmic-comp`:
-/// `<browser> --app=http://127.0.0.1:<port> --start-fullscreen --ozone-platform=wayland ...`
+/// Build the Wayland Ozone frameless kiosk shell command line hosted inside `cosmic-comp`:
+/// `<browser> --kiosk --ozone-platform=wayland --class=minos-agentshell ... http://127.0.0.1:<port>`
 pub fn build_browser_command(config: &SessionConfig) -> CommandSpec {
     let mut args =
         Vec::with_capacity(2 + COMMON_OZONE_BROWSER_FLAGS.len() + config.extra_browser_args.len());
-    args.push(format!("--app={}", config.app_url()));
-    args.push("--start-fullscreen".to_string());
+    args.push("--kiosk".to_string());
     for flag in COMMON_OZONE_BROWSER_FLAGS {
         args.push((*flag).to_string());
     }
     args.extend(config.extra_browser_args.iter().cloned());
+    args.push(config.app_url());
 
     CommandSpec::new(config.browser_bin.clone(), args)
 }
@@ -386,9 +391,12 @@ pub fn write_bootstrap_page(
         .replace('#', "%23")
         .replace('?', "%3F");
     let app_arg = format!("--app={app_url}");
+    let file_url = format!("file://{encoded}");
     for arg in &mut browser.args {
         if *arg == app_arg {
-            *arg = format!("--app=file://{encoded}");
+            *arg = format!("--app={file_url}");
+        } else if *arg == app_url || arg.starts_with("file://") {
+            *arg = file_url.clone();
         }
     }
     Ok(path)
@@ -900,20 +908,17 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
         .insert("WAYLAND_DISPLAY".to_string(), wayland_display);
     propagate_systemd_session_env(&plan.env).await;
 
-    // Minted last: the code is short-lived.
     let socket_path = plan
         .env
         .get("MINOSD_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| plan.runtime_dir.join("minosd.sock"));
-    let code = mint_bootstrap_code(&socket_path, ready_timeout).await?;
-    let boot_page = write_bootstrap_page(
-        &plan.runtime_dir,
-        &plan.app_url,
-        &code,
-        &mut plan.browser_command,
-    )
-    .map_err(|e| SessionError::Bootstrap(e.to_string()))?;
+
+    // Push the live Wayland session environment into `minosd` so `minosd.app.launch`
+    // can spawn native Wayland apps even when `minosd` started before `cosmic-comp`.
+    let _ = minosd::MinosdClient::new(&socket_path)
+        .call("minosd.session.set_env", serde_json::json!({ "env": plan.env }))
+        .await;
 
     if !plan
         .browser_command
@@ -926,41 +931,76 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
             non_empty_env("HOME").as_deref(),
         )
     {
+        // Insert before the trailing URL argument so Chromium parses it as a flag.
+        let insert_idx = plan.browser_command.args.len().saturating_sub(1);
         plan.browser_command
             .args
-            .push(format!("--user-data-dir={}", profile_dir.display()));
+            .insert(insert_idx, format!("--user-data-dir={}", profile_dir.display()));
     }
 
-    let mut browser_child = Command::new(&plan.browser_command.program)
-        .args(&plan.browser_command.args)
-        .envs(&plan.env)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|source| SessionError::Spawn {
-            program: plan.browser_command.program.clone(),
-            source,
-        })?;
+    let logout_sentinel = plan.runtime_dir.join("logout");
+    let _ = std::fs::remove_file(&logout_sentinel);
+    let mut last_boot_page: Option<PathBuf>;
 
-    let exit_code = tokio::select! {
-        status_res = compositor_child.wait() => {
-            let status = status_res.map_err(SessionError::CompositorIo)?;
-            terminate_child_gracefully(browser_child).await;
-            status.code().unwrap_or(1)
-        }
-        status_res = browser_child.wait() => {
-            let status = status_res.map_err(SessionError::CompositorIo)?;
-            terminate_child_gracefully(compositor_child).await;
-            status.code().unwrap_or(0)
-        }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("received SIGINT; shutting down AgentShell session");
-            terminate_child_gracefully(browser_child).await;
-            terminate_child_gracefully(compositor_child).await;
-            130
+    // Supervise the AgentShell kiosk surface: if it ever exits unexpectedly (e.g. crash or
+    // accidental close) while `cosmic-comp` is still running and no explicit logout was
+    // requested, respawn it cleanly instead of tearing down the Wayland desktop session.
+    let exit_code = loop {
+        let code = mint_bootstrap_code(&socket_path, ready_timeout).await?;
+        let boot_page = write_bootstrap_page(
+            &plan.runtime_dir,
+            &plan.app_url,
+            &code,
+            &mut plan.browser_command,
+        )
+        .map_err(|e| SessionError::Bootstrap(e.to_string()))?;
+        last_boot_page = Some(boot_page);
+
+        let mut browser_child = Command::new(&plan.browser_command.program)
+            .args(&plan.browser_command.args)
+            .envs(&plan.env)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|source| SessionError::Spawn {
+                program: plan.browser_command.program.clone(),
+                source,
+            })?;
+
+        let should_respawn = tokio::select! {
+            status_res = compositor_child.wait() => {
+                let status = status_res.map_err(SessionError::CompositorIo)?;
+                terminate_child_gracefully(browser_child).await;
+                break status.code().unwrap_or(1);
+            }
+            status_res = browser_child.wait() => {
+                let status = status_res.map_err(SessionError::CompositorIo)?;
+                if logout_sentinel.exists() {
+                    let _ = std::fs::remove_file(&logout_sentinel);
+                    terminate_child_gracefully(compositor_child).await;
+                    break 0;
+                }
+                tracing::warn!(
+                    exit_code = ?status.code(),
+                    "AgentShell surface exited unexpectedly while compositor is active; respawning"
+                );
+                true
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("received SIGINT; shutting down AgentShell session");
+                terminate_child_gracefully(browser_child).await;
+                terminate_child_gracefully(compositor_child).await;
+                break 130;
+            }
+        };
+
+        if should_respawn {
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
     };
 
-    let _ = std::fs::remove_file(boot_page);
+    if let Some(boot_page) = last_boot_page {
+        let _ = std::fs::remove_file(boot_page);
+    }
 
     if let Some(minosd_child) = owned_minosd {
         tracing::info!("stopping session-owned minosd child");
@@ -1998,7 +2038,8 @@ mod tests {
                 .contains(&format!("{}/#bootstrap={code}", cfg.app_url()))
         );
         assert!(browser.args.iter().all(|arg| !arg.contains(&code)));
-        assert!(browser.args[0].starts_with("--app=file://"));
+        assert_eq!(browser.args[0], "--kiosk");
+        assert!(browser.args.last().unwrap().starts_with("file://"));
     }
 
     #[test]
@@ -2071,14 +2112,19 @@ mod tests {
         assert_eq!(
             browser_cmd.args,
             vec![
-                "--app=http://127.0.0.1:4319",
-                "--start-fullscreen",
+                "--kiosk",
                 "--ozone-platform=wayland",
+                "--class=minos-agentshell",
                 "--password-store=basic",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--noerrdialogs",
+                "--disable-infobars",
                 "--disable-session-crashed-bubble",
+                "--disable-features=TranslateUI",
+                "--check-for-update-interval=31536000",
                 "--autoplay-policy=no-user-gesture-required",
+                "http://127.0.0.1:4319",
             ]
         );
 

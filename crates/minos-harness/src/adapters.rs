@@ -2381,8 +2381,30 @@ impl HarnessRegistry {
         std::env::split_paths(&path_os).any(|dir| is_executable_file(&dir.join(binary)))
     }
 
+    /// Return all supported harnesses and whether their CLI binary is currently installed.
+    pub fn detect_available_harnesses() -> Vec<(HarnessKind, bool)> {
+        HarnessKind::ALL
+            .iter()
+            .map(|&kind| {
+                let installed =
+                    !kind.is_external() || Self::is_binary_installed(kind.default_binary());
+                (kind, installed)
+            })
+            .collect()
+    }
+
+    /// Return the first installed real external harness on `$PATH` (if any).
+    pub fn first_available_external() -> Option<HarnessKind> {
+        HarnessKind::ALL
+            .iter()
+            .copied()
+            .filter(HarnessKind::is_external)
+            .find(|kind| Self::is_binary_installed(kind.default_binary()))
+    }
+
     /// Execute a turn on `req.harness`, spawning the external binary when enabled & installed,
-    /// or seamlessly falling back to the deterministic `MockAdapter`.
+    /// falling back to another installed external harness if available, or seamlessly falling
+    /// back to the deterministic `MockAdapter`.
     pub async fn execute_turn(
         &self,
         req: &HarnessRequest,
@@ -2417,9 +2439,36 @@ impl HarnessRegistry {
                 {
                     tracing::warn!(
                         harness = %req.harness,
-                        "external harness binary not found at spawn time; falling back to MockAdapter"
+                        "external harness binary not found at spawn time; trying fallback"
                     );
                 }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // If the requested external harness isn't installed, automatically route to another
+        // installed real harness on `$PATH` before falling back to `MockAdapter`.
+        if req.binary_override.is_none()
+            && let Some(alt_kind) = Self::first_available_external()
+            && alt_kind != req.harness
+            && let Some(alt_adapter) = self.adapters.get(&alt_kind)
+        {
+            let mut alt_req = req.clone();
+            alt_req.harness = alt_kind;
+            tracing::info!(
+                requested = %req.harness,
+                selected = %alt_kind,
+                "requested harness not installed; routing turn to installed harness"
+            );
+            match alt_adapter.execute_turn(&alt_req, trace).await {
+                Ok(mut res) => {
+                    res.harness_requested = req.harness;
+                    res.harness_executed = alt_kind;
+                    res.used_fallback = true;
+                    return Ok(res);
+                }
+                Err(HarnessError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
         }

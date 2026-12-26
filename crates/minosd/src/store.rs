@@ -195,9 +195,13 @@ fn agent_socket_as_seen(socket: &Path) -> PathBuf {
 /// target may come from an agent, so it can be neither an option nor a link elsewhere.
 fn native_app_argument(app_id: &str, target: &str, workspace: &Path) -> Result<String, RpcError> {
     let refused = |why: &str| RpcError::new(INVALID_PARAMS, format!("target '{target}' {why}"));
-    if app_id == "chromium" {
+    if matches!(app_id, "chromium" | "firefox" | "browser") {
         return if target.starts_with("http://") || target.starts_with("https://") {
-            Ok(format!("--app={target}"))
+            if app_id == "chromium" {
+                Ok(format!("--app={target}"))
+            } else {
+                Ok(target.to_string())
+            }
         } else {
             Err(refused("is not a web address"))
         };
@@ -206,7 +210,15 @@ fn native_app_argument(app_id: &str, target: &str, workspace: &Path) -> Result<S
     if app_id == "cosmic-term" {
         return Err(refused("cannot be given to a terminal"));
     }
-    let path = workspace.join(target);
+    let path = if target.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(&target[2..])
+        } else {
+            workspace.join(target)
+        }
+    } else {
+        workspace.join(target)
+    };
     if target.starts_with('-')
         || path
             .components()
@@ -223,13 +235,105 @@ fn native_app_argument(app_id: &str, target: &str, workspace: &Path) -> Result<S
             _ => Err(e),
         })
         .map_err(|_| refused("does not exist"))?;
-    let allowed = [workspace, Path::new("/run/media"), Path::new("/media")]
+    let mut allowed_roots: Vec<PathBuf> = vec![
+        workspace.to_path_buf(),
+        PathBuf::from("/run/media"),
+        PathBuf::from("/media"),
+        PathBuf::from("/uxp"),
+    ];
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        allowed_roots.push(PathBuf::from(home));
+    }
+    let allowed = allowed_roots
         .iter()
         .any(|root| fs::canonicalize(root).is_ok_and(|root| real.starts_with(root)));
     if !allowed {
-        return Err(refused("is outside the workspace"));
+        return Err(refused("is outside the allowed directories"));
     }
     Ok(real.to_string_lossy().into_owned())
+}
+
+fn parse_desktop_entry_descriptor(path: &Path, content: &str) -> Option<NativeAppDescriptor> {
+    let mut in_entry = false;
+    let mut name: Option<String> = None;
+    let mut comment: Option<String> = None;
+    let mut exec_raw: Option<String> = None;
+    let mut categories = String::new();
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut is_applet = false;
+    let mut entry_type = String::new();
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "Type" => entry_type = v.to_string(),
+            "Name" if name.is_none() => name = Some(v.to_string()),
+            "Comment" | "GenericName" if comment.is_none() => comment = Some(v.to_string()),
+            "Exec" if exec_raw.is_none() => exec_raw = Some(v.to_string()),
+            "Categories" => categories = v.to_string(),
+            "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
+            "X-CosmicApplet" => is_applet = v.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if entry_type != "Application" || no_display || hidden || is_applet {
+        return None;
+    }
+    let name = name?;
+    let exec_raw = exec_raw?;
+    let exec_program = exec_raw
+        .split_whitespace()
+        .next()?
+        .trim_matches('"')
+        .to_string();
+    if exec_program.is_empty() {
+        return None;
+    }
+    let app_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&exec_program)
+        .to_ascii_lowercase();
+    let cat_lower = categories.to_ascii_lowercase();
+    let category = if cat_lower.contains("webbrowser") {
+        "browser"
+    } else if cat_lower.contains("audiovideo") || cat_lower.contains("video") {
+        "media"
+    } else if cat_lower.contains("filemanager") {
+        "files"
+    } else if cat_lower.contains("office") || cat_lower.contains("graphics") {
+        "productivity"
+    } else {
+        "system"
+    };
+    Some(NativeAppDescriptor {
+        app_id,
+        name,
+        summary: comment.unwrap_or_else(|| "Applicazione Wayland installata".to_string()),
+        category: category.to_string(),
+        exec_program,
+        supports_mcp: false,
+        default_slot: NativeStageSlot::SplitDetail,
+    })
 }
 
 /// The private `$HOME` of one of a bubble's sandboxes, never shared with another bubble.
@@ -307,6 +411,8 @@ pub struct MinosStateStore {
     authority: Arc<Authority>,
     /// PTYs opened by an agent role; the only ones an agent may drive or read.
     agent_ptys: Mutex<HashSet<String>>,
+    /// Session environment variables injected by `minos-agentshell-session` (e.g. `WAYLAND_DISPLAY`).
+    session_env: Mutex<HashMap<String, String>>,
 }
 
 impl MinosStateStore {
@@ -478,6 +584,7 @@ impl MinosStateStore {
             events_tx: events_tx.clone(),
             authority,
             agent_ptys: Mutex::new(HashSet::new()),
+            session_env: Mutex::new(HashMap::new()),
         });
 
         // Persist initial seeded state if `state.json` did not exist yet
@@ -2756,7 +2863,16 @@ impl MinosStateStore {
             };
 
             let bdir = bubble_base_dir(&self.data_dir, &b.room_id, &b.bubble_id);
+            let _ = fs::create_dir_all(&b.workspace_dir);
             let mcp_cfg = bdir.join("session/mcp_config.json");
+            if !mcp_cfg.exists() {
+                let _ = minos_harness::synthesize_mcp_config(
+                    &bdir.join("session"),
+                    &b.bubble_id,
+                    &self.minosd_socket_hint,
+                    b.lease_ids.first().map(String::as_str),
+                );
+            }
 
             let mut hreq = HarnessRequest::new(
                 b.bubble_id.clone(),
@@ -3019,11 +3135,152 @@ impl MinosStateStore {
     }
 
     // ========================================================================
+    // Session Environment & Live Wayland Socket Discovery
+    // ========================================================================
+
+    pub fn set_session_env(&self, vars: HashMap<String, String>) -> HashMap<String, String> {
+        const ALLOWED_KEYS: &[&str] = &[
+            "WAYLAND_DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "DISPLAY",
+            "COSMIC_DATA_CONTROL_ENABLED",
+            "MOZ_ENABLE_WAYLAND",
+            "NIXOS_OZONE_WL",
+        ];
+        let mut guard = self.session_env.lock().expect("session_env mutex poisoned");
+        for (k, v) in vars {
+            if ALLOWED_KEYS.contains(&k.as_str()) && !v.trim().is_empty() {
+                guard.insert(k, v);
+            }
+        }
+        guard.clone()
+    }
+
+    pub fn session_runtime_dir(&self) -> Option<PathBuf> {
+        self.minosd_socket_hint.parent().map(Path::to_path_buf)
+    }
+
+    pub fn default_harness(&self) -> HarnessKind {
+        self.inner
+            .lock()
+            .expect("store mutex poisoned")
+            .state
+            .default_harness
+    }
+
+    /// Resolve a live Wayland display socket name for spawning GUI apps:
+    /// 1. Explicit `WAYLAND_DISPLAY` provided via `minosd.session.set_env`
+    /// 2. Inherited `WAYLAND_DISPLAY` environment variable
+    /// 3. Live listening `wayland-*` Unix socket in `$XDG_RUNTIME_DIR`
+    pub fn resolve_wayland_display(&self) -> Option<String> {
+        if let Some(wd) = self
+            .session_env
+            .lock()
+            .expect("session_env mutex poisoned")
+            .get("WAYLAND_DISPLAY")
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+        {
+            return Some(wd);
+        }
+        if let Ok(wd) = std::env::var("WAYLAND_DISPLAY")
+            && !wd.trim().is_empty()
+        {
+            return Some(wd);
+        }
+        #[cfg(unix)]
+        if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR")
+            && !xdg_runtime.trim().is_empty()
+            && let Ok(rd) = fs::read_dir(&xdg_runtime)
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let mut candidates: Vec<String> = rd
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                        return None;
+                    }
+                    let path = entry.path();
+                    let meta = fs::symlink_metadata(&path).ok()?;
+                    if !meta.file_type().is_socket() {
+                        return None;
+                    }
+                    match std::os::unix::net::UnixStream::connect(&path) {
+                        Ok(_) => Some(name),
+                        Err(e)
+                            if !matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            Some(name)
+                        }
+                        Err(_) => None,
+                    }
+                })
+                .collect();
+            candidates.sort();
+            if let Some(first) = candidates.into_iter().next() {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    // ========================================================================
     // Native Wayland Application Docking & Removable USB / Filesystem Bridge
     // ========================================================================
 
     pub fn list_native_apps(&self) -> Vec<NativeAppDescriptor> {
-        vec![
+        let mut apps = vec![
+            NativeAppDescriptor {
+                app_id: "firefox".to_string(),
+                name: "Firefox".to_string(),
+                summary: "Browser Web Wayland nativo".to_string(),
+                category: "browser".to_string(),
+                exec_program: "firefox".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "cosmic-files".to_string(),
+                name: "File (COSMIC Files)".to_string(),
+                summary: "Gestore file nativo e unità USB".to_string(),
+                category: "files".to_string(),
+                exec_program: "cosmic-files".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "cosmic-term".to_string(),
+                name: "Terminale (COSMIC Term)".to_string(),
+                summary: "Terminale nativo Wayland GPU-accelerated".to_string(),
+                category: "system".to_string(),
+                exec_program: "cosmic-term".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "cosmic-edit".to_string(),
+                name: "Editor di testo (COSMIC Edit)".to_string(),
+                summary: "Editor di testo e codice nativo COSMIC".to_string(),
+                category: "productivity".to_string(),
+                exec_program: "cosmic-edit".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
+            NativeAppDescriptor {
+                app_id: "cosmic-settings".to_string(),
+                name: "Impostazioni di sistema".to_string(),
+                summary: "Configurazione completa COSMIC & MinOS".to_string(),
+                category: "system".to_string(),
+                exec_program: "cosmic-settings".to_string(),
+                supports_mcp: false,
+                default_slot: NativeStageSlot::SplitDetail,
+            },
             NativeAppDescriptor {
                 app_id: "wordcraft".to_string(),
                 name: "WordCraft".to_string(),
@@ -3061,24 +3318,6 @@ impl MinosStateStore {
                 default_slot: NativeStageSlot::SplitDetail,
             },
             NativeAppDescriptor {
-                app_id: "cosmic-files".to_string(),
-                name: "File (COSMIC Files)".to_string(),
-                summary: "Gestore file nativo e unità USB".to_string(),
-                category: "files".to_string(),
-                exec_program: "cosmic-files".to_string(),
-                supports_mcp: false,
-                default_slot: NativeStageSlot::SplitDetail,
-            },
-            NativeAppDescriptor {
-                app_id: "chromium".to_string(),
-                name: "Browser Web".to_string(),
-                summary: "Browser Wayland nativo per siti web e video".to_string(),
-                category: "browser".to_string(),
-                exec_program: "chromium".to_string(),
-                supports_mcp: false,
-                default_slot: NativeStageSlot::SplitDetail,
-            },
-            NativeAppDescriptor {
                 app_id: "mpv".to_string(),
                 name: "Player Video (mpv)".to_string(),
                 summary: "Riproduzione video hardware con Picture-in-Picture".to_string(),
@@ -3087,7 +3326,50 @@ impl MinosStateStore {
                 supports_mcp: false,
                 default_slot: NativeStageSlot::CornerPip,
             },
-        ]
+        ];
+
+        // Also discover additional installed Freedesktop `.desktop` apps from XDG_DATA_DIRS.
+        let mut seen_ids: HashSet<String> = apps.iter().map(|a| a.app_id.clone()).collect();
+        let mut seen_bins: HashSet<String> = apps.iter().map(|a| a.exec_program.clone()).collect();
+        let mut app_dirs = Vec::new();
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            app_dirs.push(PathBuf::from(home).join(".local/share/applications"));
+        }
+        if let Ok(xdg_data) = std::env::var("XDG_DATA_DIRS") {
+            for dir in std::env::split_paths(&xdg_data) {
+                app_dirs.push(dir.join("applications"));
+            }
+        } else {
+            app_dirs.push(PathBuf::from("/run/current-system/sw/share/applications"));
+            app_dirs.push(PathBuf::from("/usr/share/applications"));
+        }
+
+        for dir in app_dirs {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if let Some(desc) = parse_desktop_entry_descriptor(&path, &content)
+                    && !seen_ids.contains(&desc.app_id)
+                    && !seen_bins.contains(&desc.exec_program)
+                {
+                    seen_ids.insert(desc.app_id.clone());
+                    seen_bins.insert(desc.exec_program.clone());
+                    apps.push(desc);
+                }
+            }
+        }
+
+        apps
     }
 
     pub fn launch_native_app(
@@ -3100,11 +3382,39 @@ impl MinosStateStore {
         spawn_os_process: bool,
     ) -> Result<NativeAppSession, RpcError> {
         let catalog = self.list_native_apps();
-        // These run outside any sandbox, so only the catalog's programs ever start.
+        // Resolve `browser` / `chromium` alias to `firefox` when Firefox is installed (MinOS default).
+        let effective_id = match app_id {
+            "browser" | "chromium" => {
+                if HarnessRegistry::is_binary_installed("firefox") {
+                    "firefox"
+                } else if HarnessRegistry::is_binary_installed("chromium") {
+                    "chromium"
+                } else {
+                    "firefox"
+                }
+            }
+            other => other,
+        };
+        // Only apps from the curated/discovered catalog may be launched.
         let desc = catalog
             .iter()
-            .find(|a| a.app_id == app_id)
+            .find(|a| a.app_id == effective_id || a.exec_program == effective_id)
             .cloned()
+            .or_else(|| {
+                if effective_id == "chromium" {
+                    Some(NativeAppDescriptor {
+                        app_id: "chromium".to_string(),
+                        name: "Browser Web".to_string(),
+                        summary: "Browser Wayland nativo".to_string(),
+                        category: "browser".to_string(),
+                        exec_program: "chromium".to_string(),
+                        supports_mcp: false,
+                        default_slot: NativeStageSlot::SplitDetail,
+                    })
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| RpcError::new(ERR_NOT_FOUND, format!("unknown app '{app_id}'")))?;
 
         let mut guard = self.inner.lock().expect("store mutex poisoned");
@@ -3140,6 +3450,7 @@ impl MinosStateStore {
         };
 
         let stage_slot = slot.unwrap_or(desc.default_slot);
+        let _ = fs::create_dir_all(&bubble.workspace_dir);
         let mut exec_args = Vec::new();
         if let Some(ref t) = target
             && !t.trim().is_empty()
@@ -3151,19 +3462,53 @@ impl MinosStateStore {
             )?);
         }
 
-        let wayland_active = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let (pid, spawn_mode) = if spawn_os_process && wayland_active {
-            match std::process::Command::new(&desc.exec_program)
-                .args(&exec_args)
-                .env_remove("MINOS_AGENT_TOKEN")
-                .current_dir(&bubble.workspace_dir)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(child) => (Some(child.id()), "wayland_spawned".to_string()),
-                Err(_) => (None, "wayland_staged".to_string()),
+        let wayland_display = self.resolve_wayland_display();
+        let extra_env = self
+            .session_env
+            .lock()
+            .expect("session_env mutex poisoned")
+            .clone();
+        let (pid, spawn_mode) = if spawn_os_process {
+            if let Some(ref wd) = wayland_display {
+                let mut cmd = std::process::Command::new(&desc.exec_program);
+                cmd.args(&exec_args)
+                    .env_remove("MINOS_AGENT_TOKEN")
+                    .env("WAYLAND_DISPLAY", wd)
+                    .env("XDG_SESSION_TYPE", "wayland")
+                    .env("XDG_CURRENT_DESKTOP", "COSMIC")
+                    .env("MOZ_ENABLE_WAYLAND", "1")
+                    .env("NIXOS_OZONE_WL", "1")
+                    .current_dir(&bubble.workspace_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                for (k, v) in &extra_env {
+                    cmd.env(k, v);
+                }
+                match cmd.spawn() {
+                    Ok(child) => {
+                        let cpid = child.id();
+                        tracing::info!(
+                            app = %desc.app_id,
+                            program = %desc.exec_program,
+                            pid = cpid,
+                            wayland_display = %wd,
+                            "spawned native Wayland application"
+                        );
+                        (Some(cpid), "wayland_spawned".to_string())
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            app = %desc.app_id,
+                            program = %desc.exec_program,
+                            error = %e,
+                            "failed to spawn native Wayland application"
+                        );
+                        (None, format!("spawn_failed: {e}"))
+                    }
+                }
+            } else {
+                (None, "wayland_staged".to_string())
             }
         } else {
             (None, "wayland_staged".to_string())

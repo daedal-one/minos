@@ -4,12 +4,12 @@
  * AgentShell does NOT reimplement file managers, document editors, browsers, or media players.
  * Instead it:
  * 1. Resolves unified Orizzonte queries (`minos-launcher` continuum) to real native Wayland
- *    applications (`wordcraft`, `pdfcraft`, `photocraft`, `vectorcraft`, `cosmic-files`,
- *    `chromium`, `mpv`), workspace paths/URLs, or agent tasks (`minosd`).
- * 2. Tracks real removable USB volumes (`minosd.usb.*` / `udisks2`), delegating GUI browsing
- *    to native `cosmic-files` and agent file operations to bash / atomic POSIX copy.
- * 3. Separates 100% human Communications (`comms.*`: chats & phone calls) from Calendar &
- *    quiet grouped System Alerts (`Avvisi` / `org.freedesktop.Notifications`) under the Clock.
+ *    applications discovered via `minosd.app.list` (`firefox`, `cosmic-files`, `cosmic-term`,
+ *    `cosmic-edit`, `wordcraft`, `pdfcraft`, `photocraft`, `vectorcraft`, `mpv`), URLs, or
+ *    real agent harness turns (`minosd.bubble.send`).
+ * 2. Tracks real removable USB volumes (`minosd.usb.list` / `udisks2`), delegating GUI browsing
+ *    to native `cosmic-files` and file operations to atomic POSIX copy / `udisksctl`.
+ * 3. Separates human Communications (`comms.*`) from Calendar & System Alerts under the Clock.
  */
 
 export const COSMIC_ACCENT_SWATCHES = [
@@ -26,12 +26,67 @@ export const COSMIC_ACCENT_SWATCHES = [
 
 export const NATIVE_APP_CATALOG = [
   {
+    id: 'firefox',
+    name: 'Firefox',
+    category: 'browser',
+    badge: 'Browser Wayland',
+    summary: 'Apre siti web e applicazioni online nel browser nativo',
+    keywords: ['browser', 'firefox', 'web', 'sito', 'internet', 'youtube'],
+    supportsMcp: false,
+    defaultSlot: 'split_detail',
+    icon: 'globe',
+  },
+  {
+    id: 'cosmic-files',
+    name: 'File (COSMIC Files)',
+    category: 'files',
+    badge: 'App Wayland',
+    summary: 'Esplora cartelle e chiavette USB nell’app File nativa',
+    keywords: ['file', 'files', 'cosmic-files', 'cartelle', 'chiavetta', 'usb', 'disco', 'archivio'],
+    supportsMcp: false,
+    defaultSlot: 'split_detail',
+    icon: 'folder',
+  },
+  {
+    id: 'cosmic-term',
+    name: 'Terminale (COSMIC Term)',
+    category: 'system',
+    badge: 'App Wayland',
+    summary: 'Terminale nativo Wayland GPU-accelerated',
+    keywords: ['terminal', 'terminale', 'shell', 'bash', 'console', 'cosmic-term'],
+    supportsMcp: false,
+    defaultSlot: 'split_detail',
+    icon: 'sparkles',
+  },
+  {
+    id: 'cosmic-edit',
+    name: 'Editor di testo (COSMIC Edit)',
+    category: 'productivity',
+    badge: 'App Wayland',
+    summary: 'Editor di testo e codice nativo COSMIC',
+    keywords: ['edit', 'editor', 'testo', 'note', 'codice', 'cosmic-edit'],
+    supportsMcp: false,
+    defaultSlot: 'split_detail',
+    icon: 'doc',
+  },
+  {
+    id: 'cosmic-settings',
+    name: 'Impostazioni di sistema',
+    category: 'system',
+    badge: 'COSMIC',
+    summary: 'Configurazione completa di sistema COSMIC & MinOS',
+    keywords: ['cosmic-settings', 'sistema', 'display', 'tastiera', 'rete'],
+    supportsMcp: false,
+    defaultSlot: 'split_detail',
+    icon: 'sliders',
+  },
+  {
     id: 'wordcraft',
     name: 'WordCraft',
     category: 'craft',
     badge: 'App Wayland · MCP',
-    summary: 'Editor nativo per documenti, contratti e scrittura assistita',
-    keywords: ['word', 'wordcraft', 'documento', 'scrivi', 'testo', 'contratto', 'doc', 'proposta'],
+    summary: 'Editor nativo per documenti e scrittura assistita',
+    keywords: ['word', 'wordcraft', 'documento', 'scrivi', 'testo', 'doc'],
     supportsMcp: true,
     defaultSlot: 'split_detail',
     icon: 'doc',
@@ -42,7 +97,7 @@ export const NATIVE_APP_CATALOG = [
     category: 'craft',
     badge: 'App Wayland · MCP',
     summary: 'Visore ed editor PDF nativo per firma, annotazioni e stampa',
-    keywords: ['pdf', 'pdfcraft', 'firma', 'allegato', 'fattura', 'budget'],
+    keywords: ['pdf', 'pdfcraft', 'firma', 'allegato'],
     supportsMcp: true,
     defaultSlot: 'split_detail',
     icon: 'pdf',
@@ -64,32 +119,10 @@ export const NATIVE_APP_CATALOG = [
     category: 'craft',
     badge: 'App Wayland · MCP',
     summary: 'Applicazione nativa per grafica vettoriale e diagrammi SVG',
-    keywords: ['vector', 'vectorcraft', 'svg', 'schema', 'slide', 'diagramma', 'logo'],
+    keywords: ['vector', 'vectorcraft', 'svg', 'schema', 'diagramma', 'logo'],
     supportsMcp: true,
     defaultSlot: 'split_detail',
     icon: 'vector',
-  },
-  {
-    id: 'cosmic-files',
-    name: 'File (COSMIC Files)',
-    category: 'files',
-    badge: 'App Wayland',
-    summary: 'Esplora cartelle e chiavette USB nell’app File nativa',
-    keywords: ['file', 'files', 'cosmic-files', 'cartelle', 'chiavetta', 'usb', 'disco', 'archivio'],
-    supportsMcp: false,
-    defaultSlot: 'split_detail',
-    icon: 'folder',
-  },
-  {
-    id: 'chromium',
-    name: 'Browser Web',
-    category: 'browser',
-    badge: 'App Wayland',
-    summary: 'Apre siti web e applicazioni online nel browser nativo',
-    keywords: ['browser', 'chromium', 'firefox', 'web', 'sito', 'internet', 'youtube'],
-    supportsMcp: false,
-    defaultSlot: 'split_detail',
-    icon: 'globe',
   },
   {
     id: 'mpv',
@@ -104,59 +137,18 @@ export const NATIVE_APP_CATALOG = [
   },
   {
     id: 'settings',
-    name: 'Impostazioni',
+    name: 'Impostazioni MinOS',
     category: 'system',
     badge: 'MinOS',
-    summary: 'Stile organico o squadrato, disposizione, dispositivi e app',
-    keywords: ['impostazioni', 'personalizza', 'aspetto', 'squadrato', 'ordinato', 'tema', 'stile'],
+    summary: 'Stile organico o squadrato, harness AI, dispositivi e app',
+    keywords: ['impostazioni', 'personalizza', 'aspetto', 'squadrato', 'ordinato', 'tema', 'stile', 'harness'],
     supportsMcp: false,
     defaultSlot: 'split_detail',
     icon: 'sliders',
   },
 ];
 
-export const WORKSPACE_RECENT_TARGETS = [
-  {
-    id: 'ref-budget-pdf',
-    name: 'Budget_Q4_v3.pdf',
-    path: '~/Spazi/Workspace/Email-Davide/Budget_Q4_v3.pdf',
-    appId: 'pdfcraft',
-    sizeBytes: 4_820_000,
-    deviceLabel: 'Questo computer',
-  },
-  {
-    id: 'ref-proposta-md',
-    name: 'Proposta_QueryEngine_2027.md',
-    path: '~/Spazi/Workspace/QueryEngine/Proposta_QueryEngine_2027.md',
-    appId: 'wordcraft',
-    sizeBytes: 184_000,
-    deviceLabel: 'Questo computer',
-  },
-  {
-    id: 'ref-foto-png',
-    name: 'Sopralluogo_Studio.png',
-    path: '/uxp/dev/phone/DCIM/Sopralluogo_Studio.png',
-    appId: 'photocraft',
-    sizeBytes: 6_450_000,
-    deviceLabel: 'Telefono',
-  },
-  {
-    id: 'ref-schema-svg',
-    name: 'Architettura_Flusso.svg',
-    path: '~/Spazi/Lavoro/Architettura_Flusso.svg',
-    appId: 'vectorcraft',
-    sizeBytes: 92_000,
-    deviceLabel: 'Portatile studio',
-  },
-  {
-    id: 'ref-fattura-pdf',
-    name: 'Fattura_Indexer_042.pdf',
-    path: '~/Spazi/Workspace/Indexer/Fattura_Indexer_042.pdf',
-    appId: 'pdfcraft',
-    sizeBytes: 2_120_000,
-    deviceLabel: 'Questo computer',
-  },
-];
+export const WORKSPACE_RECENT_TARGETS = [];
 
 export function formatBytes(bytes) {
   const n = Math.max(0, Number(bytes) || 0);
@@ -166,9 +158,17 @@ export function formatBytes(bytes) {
   return `${n} B`;
 }
 
+export function todayIsoDate() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 /**
- * Automatic attention-relevance sizing (replaces manual user-selected `Focus %`!).
- *Urgent items awaiting user input > actively running tasks > foreground/bound-app tasks > idle/parked.
+ * Automatic attention-relevance sizing:
+ * Urgent items awaiting user input > actively running tasks > foreground/bound-app tasks > idle/parked.
  */
 export function computeActivityRelevance(activity, isFocused = false) {
   if (!activity || activity.popped || activity.isEmpty) return 15;
@@ -204,153 +204,78 @@ export function createDesktopStore() {
       monospace_font: 'Fira Mono',
     },
     fullStage: false,
-    settingsTab: 'appearance', // 'appearance' | 'layout' | 'devices' | 'apps'
+    settingsTab: 'appearance', // 'appearance' | 'layout' | 'harness' | 'devices' | 'apps'
     settingsOpen: false,
     calendarDrawerOpen: false,
     commsPopoverOpen: false,
-    selectedCalendarDate: '2026-12-20',
+    selectedCalendarDate: todayIsoDate(),
 
-    volumes: [
-      {
-        id: 'usb-kingston-32gb',
-        label: 'Kingston 32GB',
-        mountPoint: '/run/media/carlo/Kingston 32GB',
-        device: '/dev/sdb1',
-        fsType: 'exFAT',
-        totalBytes: 32_000_000_000,
-        freeBytes: 24_800_000_000,
-        mounted: true,
-        fileNames: ['Slide_Kickoff_Cliente.pdf'],
-      },
-    ],
+    // Real system catalogs populated from `minosd`
+    installedApps: [],
+    harnesses: [],
+    defaultHarness: 'claude-code',
+    systemStatus: null,
 
-    calendarEvents: [
-      {
-        id: 'ev-standup',
-        date: '2026-12-20',
-        time: '12:30',
-        endTime: '13:00',
-        title: 'Allineamento Davide · Budget & QueryEngine',
-        location: 'Videochiamata Meet',
-        url: 'https://meet.jit.si/minos-davide-q4',
-        color: '#2ef2b8',
-        canJoinCall: true,
-      },
-      {
-        id: 'ev-review',
-        date: '2026-12-20',
-        time: '15:30',
-        endTime: '16:15',
-        title: 'Revisione benchmark latenza',
-        location: 'Condivisione schermo',
-        url: 'https://meet.jit.si/minos-query-engine',
-        color: '#4f9cff',
-        canJoinCall: true,
-      },
-      {
-        id: 'ev-dinner',
-        date: '2026-12-20',
-        time: '20:30',
-        endTime: '22:30',
-        title: 'Cena sui Navigli',
-        location: 'Milano',
-        url: null,
-        color: '#fbbf24',
-        canJoinCall: false,
-      },
-    ],
+    // Real removable USB volumes populated from `minosd.usb.list`
+    volumes: [],
 
-    // Quiet grouped non-human system alerts (`org.freedesktop.Notifications`), kept under Clock — NEVER mixed into Comms!
-    systemAlerts: [
-      {
-        id: 'sys-alert-1',
-        source: 'Sistema',
-        time: '11:20',
-        title: 'Aggiornamento MinOS scaricato',
-        body: 'Verrà applicato automaticamente al prossimo riavvio.',
-        read: false,
-      },
-      {
-        id: 'sys-alert-2',
-        source: 'Bluetooth',
-        time: '10:05',
-        title: 'Batteria tastiera wireless al 18%',
-        body: 'Autonomia stimata: ~3 giorni.',
-        read: false,
-      },
-    ],
+    // User-managed calendar events & system alerts
+    calendarEvents: [],
+    systemAlerts: [],
 
-    // 100% Human-only communications (`comms.*` + `@phone`)
-    commsThreads: [
-      {
-        id: 'chat-davide',
-        contact: 'Davide R.',
-        avatar: 'DR',
-        channel: 'WhatsApp · Telefono',
-        appUrl: 'https://web.whatsapp.com',
-        color: '#2ef2b8',
-        time: '11:42',
-        unread: 2,
-        phone: '+39 348 512 9041',
-        messages: [
-          { from: 'them', time: '11:40', text: 'Ciao Carlo! Hai controllato la riga storage del PDF?' },
-          { from: 'them', time: '11:42', text: 'Se riesci mettimene una copia sulla chiavetta prima della call.' },
-        ],
-      },
-      {
-        id: 'chat-marta',
-        contact: 'Marta B.',
-        avatar: 'MB',
-        channel: 'Teams',
-        appUrl: 'https://teams.microsoft.com',
-        color: '#4f9cff',
-        time: '10:15',
-        unread: 1,
-        phone: '+39 335 801 4420',
-        messages: [
-          { from: 'them', time: '10:15', text: 'Ho caricato i 3 vocali della riunione fornitori.' },
-        ],
-      },
-      {
-        id: 'chat-elena',
-        contact: 'Elena',
-        avatar: 'EL',
-        channel: 'Telegram · Telefono',
-        appUrl: 'https://web.telegram.org',
-        color: '#f472b6',
-        time: 'Ieri',
-        unread: 0,
-        phone: '+39 340 229 1183',
-        messages: [
-          { from: 'me', time: '19:40', text: 'Prenotato per 4 alle 20:30 sui Navigli!' },
-          { from: 'them', time: '19:42', text: 'Perfetto, a stasera!' },
-        ],
-      },
-    ],
-
-    callLogs: [
-      { id: 'call-1', contact: 'Davide R.', kind: 'missed', time: '11:38', via: 'Telefono' },
-      { id: 'call-2', contact: 'Marta B.', kind: 'incoming', time: 'Ieri · 17:10', via: 'Teams Audio' },
-    ],
+    // Human-only communications (empty until connected)
+    commsThreads: [],
+    callLogs: [],
   };
+}
+
+function effectiveAppCatalog(desktopStore) {
+  const installed = Array.isArray(desktopStore?.installedApps) ? desktopStore.installedApps : [];
+  if (!installed.length) return NATIVE_APP_CATALOG;
+  const knownById = new Map(NATIVE_APP_CATALOG.map((a) => [a.id, a]));
+  const merged = [];
+  const seen = new Set();
+  for (const app of installed) {
+    const id = app.app_id || app.id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const base = knownById.get(id);
+    merged.push({
+      id,
+      name: app.name || base?.name || id,
+      category: app.category || base?.category || 'system',
+      badge: app.supports_mcp ? 'App Wayland · MCP' : base?.badge || 'App Wayland',
+      summary: app.summary || base?.summary || 'Applicazione Wayland nativa',
+      keywords: base?.keywords || [id.toLowerCase(), (app.name || '').toLowerCase()],
+      supportsMcp: Boolean(app.supports_mcp ?? base?.supportsMcp),
+      defaultSlot: app.default_slot || base?.defaultSlot || 'split_detail',
+      icon: base?.icon || (app.category === 'browser' ? 'globe' : app.category === 'files' ? 'folder' : app.category === 'media' ? 'play' : 'window'),
+    });
+  }
+  if (!seen.has('settings')) {
+    const settingsEntry = knownById.get('settings');
+    if (settingsEntry) merged.push(settingsEntry);
+  }
+  return merged;
 }
 
 /**
  * Unified `minos-launcher` continuum in Orizzonte:
- * Resolves to real native Wayland apps (`wordcraft`, `cosmic-files`, `chromium`, `mpv`),
- * real files/URLs, or an agent task (`bash` / `craft.*` MCP via `minosd`).
+ * Resolves to real native Wayland apps (`firefox`, `cosmic-files`, `cosmic-term`, `wordcraft`,
+ * `pdfcraft`, `mpv`), URLs, mounted USB volumes, or an agent harness turn (`minosd.bubble.send`).
  */
 export function searchLauncherItems(rawQuery, desktopStore) {
   const q = String(rawQuery || '').trim();
   const lower = q.toLowerCase();
   const results = [];
+  const catalog = effectiveAppCatalog(desktopStore);
 
   if (!q) {
-    ['cosmic-files', 'wordcraft', 'pdfcraft', 'chromium', 'settings'].forEach((id) => {
-      const app = NATIVE_APP_CATALOG.find((a) => a.id === id);
+    ['firefox', 'cosmic-files', 'cosmic-term', 'wordcraft', 'pdfcraft', 'settings'].forEach((id) => {
+      const app = catalog.find((a) => a.id === id);
       if (app) {
         results.push({
-          type: 'native-app',
+          type: app.id === 'settings' ? 'settings' : 'native-app',
           id: `app-${app.id}`,
           appId: app.id,
           target: null,
@@ -366,17 +291,17 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     return results;
   }
 
-  // 1. Direct URL or YouTube link -> real native `chromium` (or `mpv` for direct video/YouTube PiP)
+  // 1. Direct URL -> real native `firefox`
   if (/^(https?:\/\/\S+|([a-z0-9-]+\.)+(it|com|org|net|io|dev|ai|app|tv|be)(\/\S*)?)$/i.test(q)) {
     const normalizedUrl = /^https?:\/\//i.test(q) ? q : `https://${q}`;
     const isYt = /youtube\.com|youtu\.be/i.test(normalizedUrl);
     results.push({
       type: 'native-app',
       id: `url-${normalizedUrl}`,
-      appId: 'chromium',
+      appId: 'firefox',
       target: normalizedUrl,
       stageSlot: 'split_detail',
-      title: isYt ? `Apri YouTube nel Browser: ${q}` : `Apri nel Browser: ${normalizedUrl}`,
+      title: isYt ? `Apri YouTube in Firefox: ${q}` : `Apri in Firefox: ${normalizedUrl}`,
       subtitle: 'Finestra Wayland nativa accelerata (VA-API / PiP)',
       badge: 'Browser Wayland',
       enterHint: '↵ Apri nel Browser',
@@ -384,7 +309,7 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     });
   }
 
-  // 2. Natural YouTube / Video watch request -> launches real `chromium` at YouTube search (or `mpv`)
+  // 2. Natural YouTube / Video watch request -> launches real `firefox` at YouTube
   if (/(youtube|guarda\s+video|cerca\s+su\s+youtube)/i.test(lower)) {
     const searchQ = q.replace(/su\s+youtube|youtube|guarda\s+video|cerca/gi, '').trim();
     const ytUrl = searchQ
@@ -393,23 +318,23 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     results.push({
       type: 'native-app',
       id: `yt-${ytUrl}`,
-      appId: 'chromium',
+      appId: 'firefox',
       target: ytUrl,
       stageSlot: 'split_detail',
       title: searchQ ? `YouTube: “${searchQ}”` : 'Apri YouTube',
-      subtitle: 'Apre la finestra Wayland nativa del Browser con supporto PiP del compositore',
+      subtitle: 'Apre la finestra Wayland nativa di Firefox',
       badge: 'App Wayland',
       enterHint: '↵ Apri YouTube',
       icon: 'play',
     });
   }
 
-  // 3. Native desktop apps (`WordCraft`, `PdfCraft`, `PhotoCraft`, `VectorCraft`, `COSMIC Files`, `Chromium`, `mpv`)
-  for (const app of NATIVE_APP_CATALOG) {
+  // 3. Installed native desktop apps
+  for (const app of catalog) {
     const matches =
       app.name.toLowerCase().includes(lower) ||
       app.id.toLowerCase().includes(lower) ||
-      app.keywords.some((k) => k.includes(lower) || (lower.length >= 3 && lower.includes(k)));
+      (app.keywords || []).some((k) => k.includes(lower) || (lower.length >= 3 && lower.includes(k)));
     if (matches) {
       results.push({
         type: app.id === 'settings' ? 'settings' : 'native-app',
@@ -426,28 +351,9 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     }
   }
 
-  // 4. Workspace & Device files -> opens directly in its real native ArtCraft app (`WordCraft`, `PdfCraft`, etc.)
-  for (const f of WORKSPACE_RECENT_TARGETS) {
-    if (f.name.toLowerCase().includes(lower) || f.path.toLowerCase().includes(lower)) {
-      const app = NATIVE_APP_CATALOG.find((a) => a.id === f.appId);
-      results.push({
-        type: 'native-app',
-        id: `file-${f.id}`,
-        appId: f.appId,
-        target: f.path,
-        stageSlot: 'split_detail',
-        title: f.name,
-        subtitle: `${f.deviceLabel} · ${formatBytes(f.sizeBytes)} · ${f.path}`,
-        badge: app?.name || f.appId,
-        enterHint: `↵ Apri in ${app?.name || f.appId}`,
-        icon: app?.icon || 'doc',
-      });
-    }
-  }
-
-  // 5. Mounted USB volume -> opens real `cosmic-files` at `/run/media/...`
+  // 4. Mounted USB volume -> opens real `cosmic-files` at `/run/media/...`
   const usb = (desktopStore?.volumes || []).find((v) => v.mounted);
-  if (usb && /(usb|chiavetta|kingston)/i.test(lower)) {
+  if (usb && (/(usb|chiavetta)/i.test(lower) || usb.label.toLowerCase().includes(lower))) {
     results.push({
       type: 'native-app',
       id: `usb-${usb.id}`,
@@ -462,13 +368,13 @@ export function searchLauncherItems(rawQuery, desktopStore) {
     });
   }
 
-  // 6. Always append the AI / bash / MCP task continuum option
+  // 5. Always append the AI / harness task continuum option
   results.push({
     type: 'ai',
     id: 'ai-intent',
     prompt: q,
     title: `Chiedi a MinOS: “${q}”`,
-    subtitle: 'L’agente opera via bash / MCP nell’attività corrente',
+    subtitle: `Esegui tramite harness (${desktopStore?.defaultHarness || 'agent'}) nell’attività corrente`,
     badge: 'Agente',
     enterHint: '↵ Esegui con MinOS',
     icon: 'sparkles',
@@ -483,7 +389,7 @@ export function stageCopyToUsbVolume(desktopStore, fileNameOrPath, sizeBytes = 2
     : desktopStore.volumes.find((v) => v.mounted);
   if (!vol) return { ok: false, error: 'Nessuna chiavetta USB collegata' };
 
-  const baseName = String(fileNameOrPath || '').split('/').pop() || 'Documento.pdf';
+  const baseName = String(fileNameOrPath || '').split('/').pop() || 'Documento';
   const existed = vol.fileNames.includes(baseName);
   if (!existed) {
     vol.fileNames.push(baseName);
@@ -527,14 +433,14 @@ export function addCalendarEvent(desktopStore, { title, time = '16:00', endTime 
   const canJoinCall = Boolean(url) || /call|meet|riunione|video/i.test(cleanTitle);
   const ev = {
     id: `ev-${Date.now()}`,
-    date: date || desktopStore.selectedCalendarDate || '2026-12-20',
+    date: date || desktopStore.selectedCalendarDate || todayIsoDate(),
     time,
     endTime,
     title: cleanTitle,
     location: canJoinCall ? 'Videochiamata' : 'Promemoria',
-    url: url || (canJoinCall ? 'https://meet.jit.si/minos-call' : null),
+    url: url || null,
     color: '#2ef2b8',
-    canJoinCall,
+    canJoinCall: Boolean(url),
   };
   desktopStore.calendarEvents.push(ev);
   desktopStore.calendarEvents.sort((a, b) => a.time.localeCompare(b.time));

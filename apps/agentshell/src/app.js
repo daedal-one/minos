@@ -46,200 +46,97 @@ const BUBBLE_PALETTE = [
 ];
 
 /* =====================================================================
-   2. RICH PROTOTYPE ROOM & BUBBLE CONTENT (merged live with minosd!)
+   2. DEFAULT WORKSPACES (synced live with minosd)
    ===================================================================== */
 const createRooms = () => ({
-  workspace: {
-    id: 'workspace',
-    name: 'Workspace',
-    meta: '3 incarichi · 1 in pausa',
-    liveTitle: 'In lavorazione…',
-    liveSub: 'Incrocio Teams e Mail di Davide',
+  general: {
+    id: 'general',
+    name: 'Home',
+    meta: 'Spazio principale',
+    liveTitle: 'In ascolto…',
+    liveSub: 'Pronto per lavorare',
     callout: 'Torni esattamente\ndove avevi lasciato.',
     inspiration: {
-      title: 'In coda',
-      body: 'Promemoria: “analizza report vocali”.',
-      btn: 'Avvia in background',
+      title: 'Spazio pronto',
+      body: 'Scrivi nella barra in basso o apri un’applicazione nativa.',
+      btn: 'Apri Terminale',
       launched: false,
-      targetId: 'report-vocali',
+      targetId: null,
     },
     bubbles: [
       {
-        id: 'email-davide',
-        aliases: ['davide', 'email-davide'],
+        id: 'main-workspace',
+        aliases: ['home', 'main'],
         slot: 0,
-        title: 'Email Davide',
+        title: 'Spazio attivo',
         status: 'active',
         statusLabel: 'Attivo',
-        icon: 'mail',
+        icon: 'briefcase',
         color: [0.388, 0.816, 0.875],
         colorHex: '#63d0df',
         glowHex: '#63d0df',
-        focus: 45,
-        progress: 0.68,
+        focus: 60,
+        progress: 0.25,
         preview: 'window',
         popped: false,
-        summary: 'Conversazione unificata tra Teams e posta + PDF e budget collegati.',
-        defaultView: 'emails',
-        emails: [
-          {
-            id: 'e1',
-            sender: 'Davide R.',
-            source: 'Mail · 14:18',
-            subject: 'Re: Budget Q4 & deck QueryEngine v3',
-            snippet: 'Ti ho allegato il PDF aggiornato: controlli la riga storage prima di giovedì?',
-            unread: true,
-            draft: 'Ciao Davide, confermo giovedì mattina. Sul PDF ho evidenziato la riga storage e aggiunto il confronto latenza di QueryEngine.',
-          },
-          {
-            id: 'e2',
-            sender: 'Davide R.',
-            source: 'Teams · 14:12',
-            subject: 'Conferma veloce su QueryEngine',
-            snippet: '“Mi confermi se il deck va fuori entro giovedì così avviso il cliente?”',
-            unread: true,
-            draft: 'Sì, ti confermo: chiudiamo tutto oggi pomeriggio.',
-          },
-          {
-            id: 'e3',
-            sender: 'Marta B.',
-            source: 'Mail · 11:42',
-            subject: 'Report vocale riunione fornitori',
-            snippet: 'Qui trovi la sintesi dei 3 punti aperti da inserire nel riepilogo settimanale.',
-            unread: false,
-            draft: 'Grazie Marta, l’ho già collegato alla bozza di giovedì.',
-          },
-        ],
-        todos: [
-          { id: 't1', title: 'Confermare invio deck QueryEngine entro giovedì', meta: 'Chiesto sia su Teams che via Mail', done: true, progress: 1 },
-          { id: 't2', title: 'Verificare voce Storage nel PDF Budget Q4', meta: 'Segnalato come scostamento +14%', done: false, progress: 0.55 },
-          { id: 't3', title: 'Inviare risposta unica a Davide', meta: 'Bozza pronta nella vista “Ultime email”', done: false, progress: 0.8 },
-        ],
-        chart: {
-          title: 'Andamento costi infrastruttura Q4',
-          subtitle: 'Vista generata dai numeri del PDF di Davide',
-          unit: '€k',
-          labels: ['Set', 'Ott', 'Nov', 'Dic', 'Gen*', 'Feb*'],
-          seriesA: { name: 'Attuale', data: [14, 16, 18, 22, 24, 26], color: '#2ef2b8' },
-          seriesB: { name: 'Ottimizzato', data: [14, 15, 14, 15, 13, 12], color: '#4f9cff' },
-        },
-        pdf: {
-          filename: 'Budget_Q4_v3.pdf',
-          size: '4.8 MB · 4 pagine',
-          compressedSize: '1.1 MB · 3 pagine',
-          rows: [
-            { label: 'Compute nodi core', val: '€ 11.400', highlight: false },
-            { label: 'Storage replica & backup', val: '€ 6.900 (+14%)', highlight: true },
-            { label: 'Rete & traffico CDN', val: '€ 3.700', highlight: false },
-          ],
-          total: '€ 22.000',
-        },
+        summary: 'Attività principale collegata al tuo harness AI e alle app Wayland.',
+        defaultView: 'todo',
+        todos: [],
       },
       {
-        id: 'query-engine',
-        aliases: ['query-engine'],
+        id: 'research',
+        aliases: ['ricerca'],
         slot: 1,
-        title: 'QueryEngine',
+        title: 'Ricerca',
         status: 'background',
         statusLabel: 'In background',
         icon: 'search',
         color: [0.31, 0.61, 1.0],
         colorHex: '#4f9cff',
         glowHex: '#8b5cf6',
-        focus: 30,
-        progress: 0.44,
+        focus: 25,
+        progress: 0.1,
         preview: 'search',
         popped: false,
-        summary: 'Stiamo chiudendo il benchmark tra due motori di ricerca semantica.',
+        summary: 'Spazio dedicato a ricerche, note e documentazione.',
         defaultView: 'todo',
-        todos: [
-          { id: 's1', title: 'X · Benchmark latenza su query lunghe (fatto 2/3)', meta: 'Opzione B più veloce del 34% sui casi reali', done: false, progress: 0.66 },
-          { id: 's2', title: 'Y · Validare costi indicizzazione mensile', meta: 'Stima pronta tra ~6 minuti', done: false, progress: 0.35 },
-          { id: 's3', title: 'Z · Preparare 3 slide di sintesi per Davide', meta: 'Si aggiorna appena finisce il test X', done: false, progress: 0.1 },
-          { id: 's4', title: 'Raccolta log errori settimana scorsa', meta: 'Completata stamattina senza anomalie critiche', done: true, progress: 1 },
-        ],
-        chart: {
-          title: 'Confronto latenza media (ms)',
-          subtitle: 'Opzione A vs Opzione B su 500 query reali',
-          unit: 'ms',
-          labels: ['10', '50', '100', '200', '500', '1k'],
-          seriesA: { name: 'Opzione B', data: [42, 48, 54, 62, 74, 88], color: '#4f9cff' },
-          seriesB: { name: 'Opzione A', data: [58, 72, 91, 118, 134, 152], color: '#a78bfa' },
-        },
-        emails: [
-          {
-            id: 'sb1',
-            sender: 'Nota vocale',
-            source: '13:50',
-            subject: 'Priorità prima della call',
-            snippet: '“Verifica latenza tra opzione A e B prima di rispondere a Davide.”',
-            unread: false,
-            draft: 'Appena chiude il test 3/3 allego il grafico direttamente alla bozza per Davide.',
-          },
-        ],
+        todos: [],
       },
       {
-        id: 'report-vocali',
-        aliases: ['idea', 'report-vocali'],
+        id: 'notes',
+        aliases: ['idee', 'note'],
         slot: 2,
-        title: 'Report vocali',
+        title: 'Note',
         status: 'parked',
-        statusLabel: 'Parcheggiata',
+        statusLabel: 'Pronto',
         icon: 'bulb',
         color: [0.98, 0.72, 0.24],
         colorHex: '#fbbf24',
         glowHex: '#f472b6',
-        focus: 10,
-        progress: 0.16,
+        focus: 15,
+        progress: 0.05,
         preview: 'graph',
         popped: false,
-        summary: 'Idea salvata: trasformare vocali lunghi in decisioni immediate.',
+        summary: 'Appunti rapidi e bozze.',
         defaultView: 'todo',
-        todos: [
-          { id: 'i1', title: 'Raggruppare gli ultimi 6 vocali non trascritti', meta: 'Pronto ad avviarsi in background', done: false, progress: 0.2 },
-          { id: 'i2', title: 'Estrarre solo decisioni e scadenze', meta: 'Formato elenco ultra-compatto', done: false, progress: 0.05 },
-        ],
-        chart: {
-          title: 'Tempo risparmiato sui vocali (min/giorno)',
-          subtitle: 'Stima basata sulla tua ultima settimana',
-          unit: 'm',
-          labels: ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'],
-          seriesA: { name: 'Con sintesi', data: [4, 5, 3, 6, 4, 2], color: '#fbbf24' },
-          seriesB: { name: 'Ascolto pieno', data: [24, 31, 18, 38, 29, 12], color: '#f472b6' },
-        },
+        todos: [],
       },
       {
-        id: 'indexer',
-        aliases: ['indexer'],
+        id: 'slot-3',
         slot: 3,
-        title: 'Indexer',
-        status: 'paused',
-        statusLabel: 'In pausa',
-        icon: 'layers',
+        title: 'Nuova attività',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
         color: [0.64, 0.9, 0.26],
         colorHex: '#a3e635',
         glowHex: '#6366f1',
-        focus: 15,
-        progress: 0.34,
-        preview: 'list',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
         popped: false,
-        summary: 'Schede browser e ticket team fusi insieme senza disperdersi.',
-        defaultView: 'todo',
-        todos: [
-          { id: 'w1', title: 'Verificare conferma bancaria fattura clienti', meta: 'Promemoria morbido alle 17:30', done: false, progress: 0.4 },
-          { id: 'w2', title: 'Chiudere 2 schede duplicate sul portale', meta: 'Archiviabili al volo', done: false, progress: 0.15 },
-        ],
-        pdf: {
-          filename: 'Fattura_Indexer_042.pdf',
-          size: '2.1 MB · 2 pagine',
-          compressedSize: '0.6 MB · 1 pagina',
-          rows: [
-            { label: 'Canone piattaforma Q4', val: '€ 4.200', highlight: false },
-            { label: 'Modulo integrazioni extra', val: '€ 950', highlight: true },
-            { label: 'IVA 22%', val: '€ 1.133', highlight: false },
-          ],
-          total: '€ 6.283',
-        },
+        isEmpty: true,
+        summary: 'Spazio libero per una nuova attività.',
       },
       {
         id: 'altro',
@@ -256,121 +153,218 @@ const createRooms = () => ({
         preview: 'none',
         popped: false,
         isEmpty: true,
-        summary: 'Spazio libero per un nuovo incarico.',
+        summary: 'Spazio libero per una nuova attività.',
       },
     ],
   },
 
-  lavoro: {
-    id: 'lavoro',
+  work: {
+    id: 'work',
     name: 'Lavoro',
-    meta: 'Architettura & API',
-    liveTitle: 'In lavorazione…',
-    liveSub: 'Confronto 2 opzioni API',
+    meta: 'Progetti & Codice',
+    liveTitle: 'In ascolto…',
+    liveSub: 'Ambiente di lavoro pronto',
     callout: 'Torni esattamente\ndove avevi lasciato.',
     inspiration: {
-      title: 'Ispirazione salvata',
-      body: 'Nuova idea: “analizza report vocali”.',
-      btn: 'Avvia ricerca in background',
+      title: 'Ambiente di lavoro',
+      body: 'Avvia un progetto o apri il terminale nativo.',
+      btn: 'Apri Terminale',
       launched: false,
-      targetId: 'idea-lavoro',
+      targetId: null,
     },
     bubbles: [
       {
-        id: 'minos-fabric', aliases: ['lav-core', 'minos-fabric'], slot: 0, title: 'Lavoro', status: 'active', statusLabel: 'Attivo', icon: 'briefcase',
-        color: [0.16, 0.95, 0.74], colorHex: '#2ef2b8', glowHex: '#22d3ee', focus: 45, progress: 0.76,
-        preview: 'window', popped: false, summary: 'Sessione attiva pronta a riprendere esattamente dall’ultimo punto.',
+        id: 'work-core',
+        aliases: ['lavoro', 'work'],
+        slot: 0,
+        title: 'Progetto',
+        status: 'active',
+        statusLabel: 'Attivo',
+        icon: 'briefcase',
+        color: [0.16, 0.95, 0.74],
+        colorHex: '#2ef2b8',
+        glowHex: '#22d3ee',
+        focus: 60,
+        progress: 0.2,
+        preview: 'window',
+        popped: false,
+        summary: 'Sessione attiva collegata ai tuoi strumenti locali.',
         defaultView: 'todo',
-        todos: [
-          { id: 'l1', title: 'Scegliere architettura API tra opzione A e B', meta: 'Sintesi comparativa pronta', done: false, progress: 0.6 },
-          { id: 'l2', title: 'Condividere documento finale', meta: 'In attesa di conferma', done: false, progress: 0.25 },
-        ],
-        chart: {
-          title: 'Throughput API stimato', subtitle: 'Richieste/sec sotto carico', unit: 'rps',
-          labels: ['100', '250', '500', '1k', '2k', '4k'],
-          seriesA: { name: 'Nuova API', data: [120, 290, 560, 1080, 1980, 3420], color: '#2ef2b8' },
-          seriesB: { name: 'Attuale', data: [110, 240, 420, 740, 1120, 1480], color: '#4f9cff' },
-        },
+        todos: [],
       },
       {
-        id: 'cosmic-hud', aliases: ['ricerca-x', 'cosmic-hud'], slot: 1, title: 'Ricerca X', status: 'background', statusLabel: 'In background', icon: 'search',
-        color: [0.32, 0.58, 1.0], colorHex: '#4f9cff', glowHex: '#8b5cf6', focus: 25, progress: 0.42,
-        preview: 'search', popped: false, summary: 'Raccolta fonti e sintesi comparativa attiva in sottofondo.',
+        id: 'work-docs',
+        slot: 1,
+        title: 'Documenti',
+        status: 'background',
+        statusLabel: 'Pronto',
+        icon: 'layers',
+        color: [0.32, 0.58, 1.0],
+        colorHex: '#4f9cff',
+        glowHex: '#8b5cf6',
+        focus: 40,
+        progress: 0.1,
+        preview: 'list',
+        popped: false,
+        summary: 'Documenti e specifiche.',
         defaultView: 'todo',
-        todos: [{ id: 'rx1', title: 'Sintesi fonti raccolte (4/6)', meta: 'Aggiornamento continuo', done: false, progress: 0.66 }],
+        todos: [],
       },
       {
-        id: 'idea-lavoro', slot: 2, title: 'Idea', status: 'parked', statusLabel: 'Parcheggiata', icon: 'bulb',
-        color: [0.99, 0.73, 0.22], colorHex: '#fbbf24', glowHex: '#f472b6', focus: 10, progress: 0.14,
-        preview: 'graph', popped: false, summary: 'Idea salvata pronta da avviare in background.',
-        defaultView: 'todo',
-        todos: [{ id: 'il1', title: 'Analizza report vocali settimanali', meta: 'In coda', done: false, progress: 0.1 }],
+        id: 'work-slot-2',
+        slot: 2,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Aggiungi una nuova attività.',
       },
       {
-        id: 'mail-lav', slot: 3, title: 'Mail', status: 'paused', statusLabel: 'In pausa', icon: 'mail',
-        color: [0.64, 0.89, 0.28], colorHex: '#a3e635', glowHex: '#6366f1', focus: 20, progress: 0.31,
-        preview: 'list', popped: false, summary: 'Due filoni prioritari raggruppati insieme senza rumore.',
-        defaultView: 'emails',
-        emails: [
-          { id: 'ml1', sender: 'Team Prodotto', source: 'Mail · 13:20', subject: 'Conferma meeting giovedì', snippet: 'Confermato alle 10:30.', unread: true, draft: 'Perfetto, ci sono.' },
-          { id: 'ml2', sender: 'Amministrazione', source: 'Mail · 10:05', subject: 'Fattura fornitore #19', snippet: 'In attesa di ok finale.', unread: false, draft: 'Ok, procedere al pagamento.' },
-        ],
+        id: 'work-slot-3',
+        slot: 3,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Aggiungi una nuova attività.',
       },
       {
-        id: 'altro-lav', slot: 4, title: 'Altro', status: 'empty', statusLabel: 'Disponibile', icon: 'plus',
-        color: [0.46, 0.44, 0.95], colorHex: '#7c78f6', glowHex: '#3b2e7e', focus: 0, progress: 0,
-        preview: 'none', popped: false, isEmpty: true, summary: 'Aggiungi una nuova attività.',
+        id: 'work-slot-4',
+        slot: 4,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Aggiungi una nuova attività.',
       },
     ],
   },
 
-  personale: {
-    id: 'personale',
+  personal: {
+    id: 'personal',
     name: 'Personale',
-    meta: '2 incarichi attivi',
+    meta: 'Spazio personale',
     liveTitle: 'In ascolto…',
     liveSub: 'Zero notifiche urgenti',
     callout: 'Tutto calmo:\ndedicati a ciò che conta.',
     inspiration: {
-      title: 'Idea della sera',
-      body: 'Raccogli voli economici per il weekend.',
-      btn: 'Avvia in background',
+      title: 'Spazio personale',
+      body: 'Apri il browser o avvia una nuova nota.',
+      btn: 'Apri Firefox',
       launched: false,
-      targetId: 'viaggi',
+      targetId: null,
     },
     bubbles: [
       {
-        id: 'letture-calme', aliases: ['casa', 'letture-calme'], slot: 0, title: 'Casa', status: 'active', statusLabel: 'Attivo', icon: 'briefcase',
-        color: [0.16, 0.94, 0.72], colorHex: '#2ef2b8', glowHex: '#22d3ee', focus: 50, progress: 0.62,
-        preview: 'window', popped: false, summary: 'Scadenze del mese ordinate per priorità.',
+        id: 'personal-home',
+        aliases: ['casa', 'personal'],
+        slot: 0,
+        title: 'Personale',
+        status: 'active',
+        statusLabel: 'Attivo',
+        icon: 'briefcase',
+        color: [0.16, 0.94, 0.72],
+        colorHex: '#2ef2b8',
+        glowHex: '#22d3ee',
+        focus: 100,
+        progress: 0.15,
+        preview: 'window',
+        popped: false,
+        summary: 'Il tuo spazio personale.',
         defaultView: 'todo',
-        todos: [{ id: 'c1', title: 'Archiviare ricevuta condominio', meta: '1 clic', done: false, progress: 0.5 }],
+        todos: [],
       },
       {
-        id: 'viaggi', slot: 1, title: 'Weekend', status: 'background', statusLabel: 'In background', icon: 'search',
-        color: [0.32, 0.6, 1.0], colorHex: '#4f9cff', glowHex: '#8b5cf6', focus: 35, progress: 0.38,
-        preview: 'search', popped: false, summary: 'Confronto opzioni sotto €140.',
-        defaultView: 'todo',
-        todos: [{ id: 'v1', title: 'A/R venerdì–domenica €118', meta: 'Miglior prezzo trovato', done: false, progress: 0.7 }],
+        id: 'personal-slot-1',
+        slot: 1,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Spazio libero.',
       },
       {
-        id: 'libri', slot: 2, title: 'Letture', status: 'parked', statusLabel: 'Parcheggiata', icon: 'bulb',
-        color: [0.99, 0.73, 0.22], colorHex: '#fbbf24', glowHex: '#f472b6', focus: 15, progress: 0.22,
-        preview: 'graph', popped: false, summary: '3 articoli salvati questa settimana.',
-        defaultView: 'todo',
-        todos: [{ id: 'lb1', title: 'Sintesi articoli pronta in 2 min', meta: 'Salvati nel flusso', done: false, progress: 0.3 }],
+        id: 'personal-slot-2',
+        slot: 2,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Spazio libero.',
       },
       {
-        id: 'amici', slot: 3, title: 'Cena', status: 'paused', statusLabel: 'In pausa', icon: 'mail',
-        color: [0.64, 0.89, 0.28], colorHex: '#a3e635', glowHex: '#6366f1', focus: 0, progress: 0.5,
-        preview: 'list', popped: false, summary: '4 confermati, manca solo il posto.',
-        defaultView: 'todo',
-        todos: [{ id: 'am1', title: 'Scegliere tra centro o Navigli', meta: 'Preferenza comune', done: false, progress: 0.5 }],
+        id: 'personal-slot-3',
+        slot: 3,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Spazio libero.',
       },
       {
-        id: 'altro-per', slot: 4, title: 'Altro', status: 'empty', statusLabel: 'Disponibile', icon: 'plus',
-        color: [0.46, 0.44, 0.95], colorHex: '#7c78f6', glowHex: '#3b2e7e', focus: 0, progress: 0,
-        preview: 'none', popped: false, isEmpty: true, summary: 'Spazio libero.',
+        id: 'personal-slot-4',
+        slot: 4,
+        title: 'Altro',
+        status: 'empty',
+        statusLabel: 'Disponibile',
+        icon: 'plus',
+        color: [0.46, 0.44, 0.95],
+        colorHex: '#7c78f6',
+        glowHex: '#3b2e7e',
+        focus: 0,
+        progress: 0,
+        preview: 'none',
+        popped: false,
+        isEmpty: true,
+        summary: 'Spazio libero.',
       },
     ],
   },
@@ -725,15 +719,26 @@ export async function bootAgentShell() {
      ===================================================================== */
   const state = {
     rooms: createRooms(),
-    currentRoomId: 'workspace',
+    currentRoomId: 'general',
+    loggingOut: false,
     detailBubbleId: null,
     detailViewId: 'todo',
     detailMix: 0,
     detailTargetMix: 0,
     clusterMix: 1,
-    connectivity: { wifi: true, bluetooth: true, hotspot: false, airplane: false },
-    sound: { volume: 72, muted: false, output: 'speakers' },
-    selectedMailId: 'e1',
+    connectivity: {
+      available: false,
+      wifi: false,
+      connected: false,
+      connection: null,
+      bluetooth: false,
+      bluetoothAvailable: false,
+      connectedBtDevices: [],
+      wifiNetworks: [],
+      airplane: false,
+    },
+    sound: { available: false, volume: 70, muted: false, sinks: [] },
+    selectedMailId: null,
     pdfOpts: { compress: false, highlight: true, dropPage: false, sign: false },
     hoveredBubbleId: null,
     draggingId: null,
@@ -760,9 +765,7 @@ export async function bootAgentShell() {
     activeInteractiveCleanup: null,
     mountedInteractiveKey: null,
     log: [
-      { time: '14:18', role: 'system', text: 'Unificati messaggi di Davide da Teams e Mail in un’unica attività.' },
-      { time: '14:21', role: 'user', text: '“Tieni QueryEngine sotto controllo in background mentre chiudo Davide.”' },
-      { time: '14:24', role: 'system', text: 'Selezione modello automatica attiva per le attività in corso.' },
+      { time: nowStr(), role: 'system', text: 'MinOS AgentShell avviato.' },
     ],
     reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
     shaderPresetIdx: 0,
@@ -799,7 +802,7 @@ export async function bootAgentShell() {
     nowMs: performance.now(),
   });
 
-  const currentRoom = () => state.rooms[state.currentRoomId] || state.rooms.workspace;
+  const currentRoom = () => state.rooms[state.currentRoomId] || state.rooms.general || Object.values(state.rooms)[0];
   const getBubble = (id) =>
     currentRoom().bubbles.find((b) => b.id === id || (b.aliases && b.aliases.includes(id)));
 
@@ -1906,6 +1909,17 @@ export async function bootAgentShell() {
     };
     roomPopover.appendChild(modeBtn);
 
+    const browserBtn = document.createElement('button');
+    browserBtn.type = 'button';
+    browserBtn.className = 'room-option';
+    browserBtn.innerHTML = `<span>Firefox</span><span class="room-option-meta">Browser</span>`;
+    browserBtn.onclick = (e) => {
+      e.stopPropagation();
+      roomPopover.classList.remove('open');
+      launchNativeAppInActiveActivity('firefox', null, 'split_detail');
+    };
+    roomPopover.appendChild(browserBtn);
+
     const filesBtn = document.createElement('button');
     filesBtn.type = 'button';
     filesBtn.className = 'room-option';
@@ -1917,6 +1931,17 @@ export async function bootAgentShell() {
     };
     roomPopover.appendChild(filesBtn);
 
+    const termBtn = document.createElement('button');
+    termBtn.type = 'button';
+    termBtn.className = 'room-option';
+    termBtn.innerHTML = `<span>Terminale</span><span class="room-option-meta">Wayland</span>`;
+    termBtn.onclick = (e) => {
+      e.stopPropagation();
+      roomPopover.classList.remove('open');
+      launchNativeAppInActiveActivity('cosmic-term', null, 'split_detail');
+    };
+    roomPopover.appendChild(termBtn);
+
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
     settingsBtn.className = 'room-option';
@@ -1927,6 +1952,35 @@ export async function bootAgentShell() {
       desktopSurfaces?.openSettings('appearance');
     };
     roomPopover.appendChild(settingsBtn);
+
+    const powerDiv = document.createElement('div');
+    powerDiv.className = 'popover-divider';
+    roomPopover.appendChild(powerDiv);
+
+    for (const [act, label, meta] of [
+      ['logout', 'Esci dalla sessione', 'Logout'],
+      ['suspend', 'Sospendi', 'Sleep'],
+      ['reboot', 'Riavvia', 'Reboot'],
+      ['poweroff', 'Spegni', 'Power'],
+    ]) {
+      const pbtn = document.createElement('button');
+      pbtn.type = 'button';
+      pbtn.className = 'room-option';
+      pbtn.innerHTML = `<span>${label}</span><span class="room-option-meta">${meta}</span>`;
+      pbtn.onclick = (e) => {
+        e.stopPropagation();
+        roomPopover.classList.remove('open');
+        if (act === 'logout') state.loggingOut = true;
+        rpc
+          .call('minosd.system.power', { action: act })
+          .then(() => showToast(`${label} avviato`))
+          .catch((err) => {
+            state.loggingOut = false;
+            showToast(`Errore: ${err?.message || err}`);
+          });
+      };
+      roomPopover.appendChild(pbtn);
+    }
 
     // Sediment whisper (only visible if archived/overflow bubbles exist)
     const sedBtn = document.getElementById('sediment-btn');
@@ -1954,16 +2008,99 @@ export async function bootAgentShell() {
       .join('');
   }
 
+  async function refreshSystemStatus() {
+    try {
+      const sys = await rpc.call('minosd.system.status', {});
+      desktopStore.systemStatus = sys;
+      if (sys?.network) {
+        state.connectivity.available = Boolean(sys.network.available);
+        state.connectivity.wifi = Boolean(sys.network.wifi_enabled);
+        state.connectivity.connected = Boolean(sys.network.connected);
+        state.connectivity.connection = sys.network.connection || null;
+        state.connectivity.airplane = Boolean(sys.network.airplane);
+        state.connectivity.wifiNetworks = Array.isArray(sys.network.wifi_networks) ? sys.network.wifi_networks : [];
+      }
+      if (sys?.bluetooth) {
+        state.connectivity.bluetoothAvailable = Boolean(sys.bluetooth.available);
+        state.connectivity.bluetooth = Boolean(sys.bluetooth.powered);
+        state.connectivity.connectedBtDevices = Array.isArray(sys.bluetooth.connected_devices)
+          ? sys.bluetooth.connected_devices
+          : [];
+      }
+      if (sys?.audio) {
+        state.sound.available = Boolean(sys.audio.available);
+        if (typeof sys.audio.volume_pct === 'number') state.sound.volume = sys.audio.volume_pct;
+        state.sound.muted = Boolean(sys.audio.muted);
+        state.sound.sinks = Array.isArray(sys.audio.sinks) ? sys.audio.sinks : [];
+      }
+      if (networkPopover?.classList.contains('open')) renderNetworkPopover();
+      if (audioPopover?.classList.contains('open')) renderAudioPopover();
+    } catch {
+      // Daemon offline or system probe unavailable
+    }
+  }
+
+  async function refreshDesktopCatalogs() {
+    try {
+      const appRes = await rpc.call('minosd.app.list', {});
+      if (Array.isArray(appRes?.apps)) {
+        desktopStore.installedApps = appRes.apps;
+      }
+    } catch {}
+    try {
+      const usbRes = await rpc.call('minosd.usb.list', {});
+      if (Array.isArray(usbRes?.volumes)) {
+        desktopStore.volumes = usbRes.volumes.map((v) => ({
+          id: v.volume_id,
+          label: v.label,
+          mountPoint: v.mount_point,
+          device: v.device,
+          fsType: v.fs_type,
+          totalBytes: v.total_bytes,
+          freeBytes: v.free_bytes,
+          mounted: true,
+          fileNames: Array.isArray(v.file_names) ? v.file_names : [],
+        }));
+        desktopSurfaces?.renderUsbPill();
+      }
+    } catch {}
+    try {
+      const hRes = await rpc.call('minosd.harness.list', {});
+      if (Array.isArray(hRes?.harnesses)) {
+        desktopStore.harnesses = hRes.harnesses;
+        if (hRes.default_harness) desktopStore.defaultHarness = hRes.default_harness;
+      }
+    } catch {}
+  }
+
   function renderNetworkPopover() {
     if (!networkPopover) return;
     const c = state.connectivity;
     const wifiBtn = document.getElementById('wifi-top-btn');
-    if (wifiBtn) wifiBtn.classList.toggle('is-muted', !c.wifi || c.airplane);
+    if (wifiBtn) wifiBtn.classList.toggle('is-muted', c.available && (!c.connected && !c.wifi || c.airplane));
+
+    const btNames = (c.connectedBtDevices || []).map((d) => d.name).filter(Boolean);
+    const wifiSub = !c.available
+      ? 'NetworkManager non rilevato'
+      : c.airplane
+        ? 'Disattivato (Modalità aereo)'
+        : c.connected && c.connection
+          ? `${c.connection} · Connesso`
+          : c.wifi
+            ? 'Attivo · Non connesso'
+            : 'Disattivato';
+    const btSub = !c.bluetoothAvailable
+      ? 'Controller non rilevato'
+      : c.bluetooth && !c.airplane
+        ? btNames.length
+          ? btNames.join(', ')
+          : 'Attivo · Nessun dispositivo'
+        : 'Disattivato';
 
     networkPopover.innerHTML = `
       <div class="sys-pop-label">
         <span>Connessioni</span>
-        <span>${c.airplane ? 'Modalità aereo' : c.wifi ? 'Online' : 'Offline'}</span>
+        <span>${!c.available ? '—' : c.airplane ? 'Modalità aereo' : c.connected ? 'Online' : 'Offline'}</span>
       </div>
       <div class="sys-row-list">
         <button type="button" class="sys-toggle-row ${c.wifi && !c.airplane ? 'is-on' : ''}" data-net="wifi">
@@ -1973,7 +2110,7 @@ export async function bootAgentShell() {
             </span>
             <div>
               <div class="sys-row-title">Wi-Fi</div>
-              <div class="sys-row-sub">${c.wifi && !c.airplane ? 'Casa Fibra · Connesso' : 'Disattivato'}</div>
+              <div class="sys-row-sub">${escapeHtml(wifiSub)}</div>
             </div>
           </div>
           <span class="sys-pill-state">${c.wifi && !c.airplane ? 'Attivo' : 'Spento'}</span>
@@ -1986,23 +2123,10 @@ export async function bootAgentShell() {
             </span>
             <div>
               <div class="sys-row-title">Bluetooth</div>
-              <div class="sys-row-sub">${c.bluetooth && !c.airplane ? 'Cuffie &amp; Tastiera collegati' : 'Disattivato'}</div>
+              <div class="sys-row-sub">${escapeHtml(btSub)}</div>
             </div>
           </div>
-          <span class="sys-pill-state">${c.bluetooth && !c.airplane ? '2 attivi' : 'Spento'}</span>
-        </button>
-
-        <button type="button" class="sys-toggle-row ${c.hotspot && !c.airplane ? 'is-on' : ''}" data-net="hotspot">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Hotspot personale</div>
-              <div class="sys-row-sub">${c.hotspot && !c.airplane ? 'Condiviso dal telefono' : 'Pronto su richiesta'}</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">${c.hotspot && !c.airplane ? 'Attivo' : 'Auto'}</span>
+          <span class="sys-pill-state">${c.bluetooth && !c.airplane ? (btNames.length ? `${btNames.length} attivi` : 'Attivo') : 'Spento'}</span>
         </button>
 
         <button type="button" class="sys-toggle-row ${c.airplane ? 'is-on' : ''}" data-net="airplane">
@@ -2018,18 +2142,63 @@ export async function bootAgentShell() {
           <span class="sys-pill-state">${c.airplane ? 'Attiva' : 'Spenta'}</span>
         </button>
       </div>
+      ${
+        c.wifi && !c.airplane && c.wifiNetworks?.length
+          ? `<div class="popover-divider"></div>
+             <div class="sys-pop-label"><span>Reti Wi-Fi</span></div>
+             <div class="sys-row-list">
+               ${c.wifiNetworks
+                 .slice(0, 5)
+                 .map(
+                   (n) => `
+                 <button type="button" class="sys-toggle-row ${n.active ? 'is-on' : ''}" data-wifi-ssid="${escapeHtml(n.ssid)}">
+                   <div>
+                     <div class="sys-row-title">${escapeHtml(n.ssid)}</div>
+                     <div class="sys-row-sub">${escapeHtml(n.security || 'Aperta')} · ${n.signal}%</div>
+                   </div>
+                   <span class="sys-pill-state">${n.active ? 'Connesso' : 'Connetti'}</span>
+                 </button>`
+                 )
+                 .join('')}
+             </div>`
+          : ''
+      }
     `;
 
     networkPopover.querySelectorAll('[data-net]').forEach((el) => {
-      el.onclick = () => {
+      el.onclick = async () => {
         const k = el.dataset.net;
-        if (k === 'airplane') {
-          c.airplane = !c.airplane;
-        } else {
-          if (c.airplane) c.airplane = false;
-          c[k] = !c[k];
+        const action = k === 'wifi' ? 'wifi_toggle' : k === 'bluetooth' ? 'bluetooth_toggle' : 'airplane_toggle';
+        try {
+          const res = await rpc.call('minosd.system.network', { action });
+          if (res?.network) {
+            c.wifi = Boolean(res.network.wifi_enabled);
+            c.connected = Boolean(res.network.connected);
+            c.connection = res.network.connection || null;
+            c.airplane = Boolean(res.network.airplane);
+            c.wifiNetworks = Array.isArray(res.network.wifi_networks) ? res.network.wifi_networks : [];
+          }
+          if (res?.bluetooth) {
+            c.bluetooth = Boolean(res.bluetooth.powered);
+            c.connectedBtDevices = Array.isArray(res.bluetooth.connected_devices) ? res.bluetooth.connected_devices : [];
+          }
+          renderNetworkPopover();
+        } catch (err) {
+          showToast(`Errore rete: ${err?.message || err}`);
         }
-        renderNetworkPopover();
+      };
+    });
+
+    networkPopover.querySelectorAll('[data-wifi-ssid]').forEach((el) => {
+      el.onclick = async () => {
+        const ssid = el.dataset.wifiSsid;
+        try {
+          await rpc.call('minosd.system.network', { action: 'wifi_connect', ssid });
+          showToast(`Connesso a ${ssid}`);
+          refreshSystemStatus();
+        } catch (err) {
+          showToast(`Connessione a ${ssid} fallita: ${err?.message || err}`);
+        }
       };
     });
   }
@@ -2543,52 +2712,78 @@ export async function bootAgentShell() {
 
     audioPopover.innerHTML = `
       <div class="sys-pop-label">
-        <span>Audio</span>
-        <span id="audio-vol-label">${s.muted ? 'Muto' : `${s.volume}%`}</span>
+        <span>Audio (PipeWire)</span>
+        <button type="button" class="btn" id="audio-mute-btn" style="padding:2px 8px;font-size:11px;">${s.muted ? 'Muto' : `${s.volume}%`}</button>
       </div>
       <input type="range" min="0" max="100" value="${s.muted ? 0 : s.volume}" class="sys-slider" id="audio-vol-slider" aria-label="Volume" />
-      <div class="sys-row-list" style="margin-top:2px;">
-        <button type="button" class="sys-toggle-row ${s.output === 'speakers' ? 'is-on' : ''}" data-out="speakers">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Altoparlanti computer</div>
-              <div class="sys-row-sub">Audio integrato</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">${s.output === 'speakers' ? 'In uso' : ''}</span>
-        </button>
-        <button type="button" class="sys-toggle-row ${s.output === 'headphones' ? 'is-on' : ''}" data-out="headphones">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Cuffie wireless</div>
-              <div class="sys-row-sub">Bluetooth</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">${s.output === 'headphones' ? 'In uso' : ''}</span>
-        </button>
+      <div class="sys-row-list" style="margin-top:4px;">
+        ${
+          s.sinks?.length
+            ? s.sinks
+                .map(
+                  (sink) => `
+                <button type="button" class="sys-toggle-row ${sink.is_default ? 'is-on' : ''}" data-sink-id="${sink.id}">
+                  <div class="sys-row-main">
+                    <span class="sys-row-icon">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                    </span>
+                    <div>
+                      <div class="sys-row-title">${escapeHtml(sink.name)}</div>
+                      <div class="sys-row-sub">Uscita PipeWire #${sink.id}</div>
+                    </div>
+                  </div>
+                  <span class="sys-pill-state">${sink.is_default ? 'In uso' : ''}</span>
+                </button>`
+                )
+                .join('')
+            : `<div style="font-size:12px;color:var(--text-secondary);padding:4px 2px;">${
+                s.available ? 'Uscita audio predefinita attiva' : 'PipeWire non rilevato in questo ambiente'
+              }</div>`
+        }
       </div>
     `;
+
+    const muteBtn = audioPopover.querySelector('#audio-mute-btn');
+    if (muteBtn) {
+      muteBtn.onclick = async () => {
+        try {
+          const res = await rpc.call('minosd.system.audio', { action: 'toggle_mute' });
+          if (res?.audio) {
+            s.volume = res.audio.volume_pct ?? s.volume;
+            s.muted = Boolean(res.audio.muted);
+          } else {
+            s.muted = !s.muted;
+          }
+          renderAudioPopover();
+        } catch (err) {
+          showToast(`Errore audio: ${err?.message || err}`);
+        }
+      };
+    }
 
     const slider = audioPopover.querySelector('#audio-vol-slider');
     if (slider) {
       slider.oninput = () => {
         s.volume = Number(slider.value);
         s.muted = s.volume === 0;
-        const lbl = audioPopover.querySelector('#audio-vol-label');
-        if (lbl) lbl.textContent = s.muted ? 'Muto' : `${s.volume}%`;
+        if (muteBtn) muteBtn.textContent = s.muted ? 'Muto' : `${s.volume}%`;
         if (audioBtn) audioBtn.classList.toggle('is-muted', s.muted);
       };
+      slider.onchange = () => {
+        rpc.call('minosd.system.audio', { action: 'set_volume', volume_pct: Number(slider.value) }).catch(() => {});
+      };
     }
-    audioPopover.querySelectorAll('[data-out]').forEach((el) => {
-      el.onclick = () => {
-        s.output = el.dataset.out;
-        renderAudioPopover();
+
+    audioPopover.querySelectorAll('[data-sink-id]').forEach((el) => {
+      el.onclick = async () => {
+        const sinkId = Number(el.dataset.sinkId);
+        try {
+          const res = await rpc.call('minosd.system.audio', { action: 'set_sink', sink_id: sinkId });
+          if (res?.audio?.sinks) s.sinks = res.audio.sinks;
+          renderAudioPopover();
+        } catch (err) {
+          showToast(`Errore uscita audio: ${err?.message || err}`);
+        }
       };
     });
   }
@@ -3172,30 +3367,23 @@ export async function bootAgentShell() {
         spawn_process: true,
       });
       appSession = res?.app || res?.app_session || res;
-    } catch {
-      const sid = `${appId}-${Date.now().toString(36)}`;
-      appSession = {
-        session_id: sid,
-        bubble_id: activity.daemonId || activity.id,
-        app_id: appId,
-        app_name: catalogEntry.name,
-        exec_program: appId,
-        exec_args: target ? [target] : [],
-        target,
-        workspace_dir: `~/Spazi/${currentRoom().name}/${activity.title}`,
-        stage_slot: stageSlot,
-        supports_mcp: Boolean(catalogEntry.supportsMcp),
-        spawn_mode: 'compositor_staged',
-        pid: null,
-      };
+    } catch (err) {
+      showToast(`Impossibile avviare ${catalogEntry.name}: ${err?.message || err}`);
+      return;
     }
 
     if (!appSession?.session_id) return;
+    if (String(appSession.spawn_mode || '').startsWith('spawn_failed:')) {
+      showToast(`Avvio di ${appSession.app_name} fallito: ${appSession.spawn_mode.slice('spawn_failed:'.length).trim()}`);
+    } else if (appSession.spawn_mode === 'wayland_spawned') {
+      showWhisper(`Avviata app Wayland: ${appSession.app_name}`);
+    } else {
+      showWhisper(`Aperta finestra nativa: ${appSession.app_name}`);
+    }
     const tabId = `native-${appSession.session_id}`;
     activity.nativeApps[tabId] = appSession;
     desktopSurfaces?.setFullStage(appSession.stage_slot === 'full_stage');
     enterDetailMode(activity.id, tabId);
-    showWhisper(`Aperta finestra nativa: ${appSession.app_name}`);
   }
 
   function setNativeAppSlot(activity, sessionId, stageSlot) {
@@ -3384,42 +3572,45 @@ export async function bootAgentShell() {
       return;
     }
 
-    // Natural requests for real native Wayland apps (Browser/YouTube, COSMIC Files, ArtCraft, mpv)
+    // Natural requests for real native Wayland apps (Firefox, COSMIC Files, Terminal, ArtCraft, mpv)
     if (/(youtube|guarda video)/i.test(lower)) {
       const q = text.replace(/su\s+youtube|youtube|guarda\s+video|apri/gi, '').trim();
       const ytUrl = q
         ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`
         : 'https://www.youtube.com';
-      launchNativeAppInActiveActivity('chromium', ytUrl, 'split_detail');
+      launchNativeAppInActiveActivity('firefox', ytUrl, 'split_detail');
       return;
     }
-    if (/(apri browser|sito web|naviga)/i.test(lower)) {
-      launchNativeAppInActiveActivity('chromium', null, 'split_detail');
+    if (/(apri browser|apri firefox|firefox|sito web|naviga)/i.test(lower)) {
+      launchNativeAppInActiveActivity('firefox', null, 'split_detail');
+      return;
+    }
+    if (/(apri terminale|terminale|cosmic-term)/i.test(lower)) {
+      launchNativeAppInActiveActivity('cosmic-term', null, 'split_detail');
       return;
     }
     if (/(chiavetta|usb)/i.test(lower)) {
-      if (/(copia|metti|sposta)/i.test(lower)) {
-        const fname = lower.includes('indexer') ? 'Fattura_Indexer_042.pdf' : 'Budget_Q4_v3.pdf';
-        desktopSurfaces?.handleUsbCopy(fname);
-        return;
-      }
       const vol = desktopStore.volumes.find((v) => v.mounted);
       launchNativeAppInActiveActivity('cosmic-files', vol?.mountPoint || null, 'split_detail');
       return;
     }
-    if (/(wordcraft|scrivi documento|proposta)/i.test(lower)) {
+    if (/(wordcraft|scrivi documento)/i.test(lower)) {
       launchNativeAppInActiveActivity('wordcraft', null, 'split_detail');
       return;
     }
-    if (/(photocraft|ritocca|foto)/i.test(lower)) {
+    if (/(pdfcraft)/i.test(lower)) {
+      launchNativeAppInActiveActivity('pdfcraft', null, 'split_detail');
+      return;
+    }
+    if (/(photocraft)/i.test(lower)) {
       launchNativeAppInActiveActivity('photocraft', null, 'split_detail');
       return;
     }
-    if (/(vectorcraft|vettoriale|diagramma svg)/i.test(lower)) {
+    if (/(vectorcraft)/i.test(lower)) {
       launchNativeAppInActiveActivity('vectorcraft', null, 'split_detail');
       return;
     }
-    if (/(cosmic-files|gestore file|cartell|i miei file)/i.test(lower)) {
+    if (/(cosmic-files|gestore file|apri file|i miei file)/i.test(lower)) {
       launchNativeAppInActiveActivity('cosmic-files', null, 'split_detail');
       return;
     }
@@ -3430,72 +3621,12 @@ export async function bootAgentShell() {
       return;
     }
 
-    if (lower.includes('lavoro') && room.id !== 'lavoro') { switchRoom('lavoro'); return; }
-    if (lower.includes('personale') && room.id !== 'personale') { switchRoom('personale'); return; }
-    if (lower.includes('workspace') && room.id !== 'workspace') { switchRoom('workspace'); return; }
+    if (lower === 'lavoro' && room.id !== 'work' && state.rooms.work) { switchRoom('work'); return; }
+    if (lower === 'personale' && room.id !== 'personal' && state.rooms.personal) { switchRoom('personal'); return; }
+    if (lower === 'home' && room.id !== 'general' && state.rooms.general) { switchRoom('general'); return; }
 
-    if (lower.includes('archivia') || lower.includes('chiudi')) {
-      const match =
-        room.bubbles.find((b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || (b.title.includes('Davide') && lower.includes('davide')))) ||
-        getBubble(state.detailBubbleId) ||
-        room.bubbles.find((b) => b.status === 'active' && !b.popped);
-      if (match) {
-        popBubble(match.id);
-        return;
-      }
-    }
-
-    if (lower.includes('email') || lower.includes('mail') || lower.includes('messagg')) {
-      const cur = getBubble(state.detailBubbleId);
-      const target = (cur && cur.emails ? cur : null) || room.bubbles.find((b) => !b.popped && b.emails) || room.bubbles[0];
-      enterDetailMode(target.id, 'emails');
-      showWhisper('Aperto il flusso unificato di email e messaggi.');
-      rpc.call('minosd.bubble.send', { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {});
-      return;
-    }
-
-    if (lower.includes('pdf') || lower.includes('documento') || lower.includes('fattura') || lower.includes('comprimi')) {
-      const curP = getBubble(state.detailBubbleId);
-      const target =
-        room.bubbles.find((b) => !b.popped && b.pdf && lower.includes(b.title.toLowerCase())) ||
-        (curP && curP.pdf ? curP : null) ||
-        room.bubbles.find((b) => !b.popped && b.pdf);
-      if (target) {
-        if (lower.includes('comprimi')) state.pdfOpts.compress = true;
-        if (lower.includes('firma')) state.pdfOpts.sign = true;
-        enterDetailMode(target.id, 'pdf');
-        showWhisper(`Aperto ${target.pdf.filename} pronto per modifiche al volo.`);
-        rpc.call('minosd.bubble.send', { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {});
-        return;
-      }
-    }
-
-    if (lower.includes('grafico') || lower.includes('budget') || lower.includes('dati') || lower.includes('latenza')) {
-      const curC = getBubble(state.detailBubbleId);
-      const target =
-        room.bubbles.find((b) => !b.popped && b.chart && (lower.includes(b.title.toLowerCase()) || (lower.includes('latenza') && b.id === 'query-engine'))) ||
-        (curC && curC.chart ? curC : null) ||
-        room.bubbles.find((b) => !b.popped && b.chart);
-      if (target) {
-        enterDetailMode(target.id, 'chart');
-        showWhisper(`Grafico generato dai dati di ${target.title}.`);
-        rpc.call('minosd.bubble.send', { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {});
-        return;
-      }
-    }
-
-    const matched = room.bubbles.find(
-      (b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || (b.title.includes('Davide') && lower.includes('davide')))
-    );
-    if (matched) {
-      enterDetailMode(matched.id, 'todo');
-      showWhisper(`Ecco cosa sta succedendo dentro ${matched.title}.`);
-      rpc.call('minosd.bubble.send', { bubble_id: matched.daemonId || matched.id, prompt: text }).catch(() => {});
-      return;
-    }
-
-    if (lower.includes('nuova attività') || lower.includes('nuovo incarico') || lower.includes('crea') || text.startsWith('+')) {
-      const clean = text.replace(/^\+/, '').replace(/.*?(nuova attività|nuovo incarico|crea)[:\s]*/i, '').trim() || 'Nuovo incarico';
+    if (lower.startsWith('nuova attività') || lower.startsWith('nuovo incarico') || text.startsWith('+')) {
+      const clean = text.replace(/^\+/, '').replace(/^(nuova attività|nuovo incarico)[:\s]*/i, '').trim() || 'Nuova attività';
       const slot = room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
       rpc.call('minosd.bubble.create', { room_id: room.id, title: clean.slice(0, 24), prompt: clean }).catch(() => {});
       if (slot) {
@@ -3514,7 +3645,7 @@ export async function bootAgentShell() {
       }
     }
 
-    // Dispatch to active activity on minosd + open live response lens (auto-effort model routing in minosd!)
+    // Dispatch to active activity on minosd via real execution harness (`minosd.bubble.send`)
     const host = getBubble(state.detailBubbleId) || room.bubbles.find((b) => !b.popped && !b.isEmpty);
     if (host) {
       ensureTabs(host);
@@ -3522,31 +3653,50 @@ export async function bootAgentShell() {
       host.customTabs[tabId] = {
         title: text.charAt(0).toUpperCase() + text.slice(1),
         short: text.length > 18 ? `${text.slice(0, 18)}…` : text,
-        html: `<div class="card-label">Risposta</div>
-          <div class="custom-reply-body" style="font-size:14px;line-height:1.55;margin-top:8px;">Elaboro <strong style="color:${host.colorHex};">“${escapeHtml(text)}”</strong> nel contesto di <strong>${escapeHtml(host.title)}</strong>…</div>
-          <div class="ghost-chips" style="margin-top:12px;"><button type="button" class="ghost-chip" data-goto="todo">Torna ai task</button></div>`,
+        html: `<div class="card-label">In esecuzione · ${escapeHtml(host.harness || desktopStore.defaultHarness || 'harness')}</div>
+          <div class="custom-reply-body" style="font-size:14px;line-height:1.55;margin-top:8px;">Elaboro <strong style="color:${host.colorHex};">“${escapeHtml(text)}”</strong> nel contesto di <strong>${escapeHtml(host.title)}</strong>…</div>`,
       };
       if (state.detailBubbleId !== host.id || state.detailTargetMix < 0.5) enterDetailMode(host.id, tabId);
       else {
         openTab(host, tabId);
         renderGenerativePanel();
       }
-      showWhisper('Fatto — vista generata.');
+      showWhisper('Richiesta inviata all’harness…');
 
       rpc
         .call('minosd.bubble.send', { bubble_id: host.daemonId || host.id, prompt: text })
         .then((res) => {
-          const replyText = res?.assistant_message?.content || res?.reply;
-          if (replyText && host.customTabs[tabId]) {
-            host.customTabs[tabId].html = `<div class="card-label">Risposta · ${escapeHtml(host.harness || 'MinOS')}</div>
-              <div style="font-size:14px;line-height:1.55;margin-top:8px;">${escapeHtml(replyText)}</div>
+          const replyText = res?.assistant_text || res?.assistant_message?.content || res?.reply || '';
+          const harnessUsed = res?.harness_executed || res?.harness || host.harness || desktopStore.defaultHarness || 'MinOS';
+          const fallbackNote = res?.used_fallback && harnessUsed === 'mock'
+            ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:10px;">Nessun CLI harness esterno trovato su <code>$PATH</code> (installa <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>dsh</code> o <code>opencode</code>, oppure configura in Impostazioni → AI Harness).</div>`
+            : '';
+          const metaLine = [
+            harnessUsed,
+            res?.model_tier ? `tier: ${res.model_tier}` : null,
+            typeof res?.duration_ms === 'number' ? `${res.duration_ms} ms` : null,
+          ].filter(Boolean).join(' · ');
+          if (host.customTabs[tabId]) {
+            host.customTabs[tabId].html = `<div class="card-label">Risposta · ${escapeHtml(metaLine)}</div>
+              <div style="font-size:14px;line-height:1.6;margin-top:8px;white-space:pre-wrap;">${escapeHtml(replyText || 'Turno completato senza output testuale.')}</div>
+              ${fallbackNote}
               <div class="ghost-chips" style="margin-top:12px;"><button type="button" class="ghost-chip" data-goto="todo">Torna ai task</button></div>`;
             if (state.detailBubbleId === host.id && state.detailViewId === tabId) {
               renderGenerativePanel();
             }
           }
+          showWhisper(`Risposta da ${harnessUsed}`);
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (host.customTabs[tabId]) {
+            host.customTabs[tabId].html = `<div class="card-label" style="color:#fda4af;">Errore harness</div>
+              <div style="font-size:13.5px;line-height:1.5;margin-top:8px;">${escapeHtml(err?.message || String(err))}</div>`;
+            if (state.detailBubbleId === host.id && state.detailViewId === tabId) {
+              renderGenerativePanel();
+            }
+          }
+          showToast(`Errore harness: ${err?.message || err}`);
+        });
     }
   }
 
@@ -3772,6 +3922,7 @@ export async function bootAgentShell() {
     if (!wasOpen) {
       renderNetworkPopover();
       networkPopover.classList.add('open');
+      refreshSystemStatus();
     }
   };
   document.getElementById('devices-top-btn').onclick = (e) => {
@@ -3791,6 +3942,7 @@ export async function bootAgentShell() {
     if (!wasOpen) {
       renderAudioPopover();
       audioPopover.classList.add('open');
+      refreshSystemStatus();
     }
   };
   document.getElementById('sediment-btn').onclick = (e) => {
@@ -4056,7 +4208,49 @@ export async function bootAgentShell() {
     showToast('Avviato in background');
   };
 
+  // Desktop Shell Guard: never let browser shortcuts (Ctrl+W, Ctrl+N, Ctrl+T, Ctrl+R, F5)
+  // close or reload the desktop shell! Lock browser-reserved keys when in fullscreen/kiosk.
+  if (typeof navigator !== 'undefined' && navigator.keyboard?.lock) {
+    navigator.keyboard.lock(['KeyW', 'KeyN', 'KeyT', 'KeyR']).catch(() => {});
+  }
+  window.addEventListener('beforeunload', (e) => {
+    if (!state.loggingOut) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
   let spaceHeld = false;
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'w') {
+          e.preventDefault();
+          e.stopPropagation();
+          // Inside detail mode, Ctrl+W closes the current lens/tab instead of the shell.
+          const cur = getBubble(state.detailBubbleId);
+          if (cur && state.detailTargetMix > 0.5 && state.detailViewId) {
+            closeTab(cur, state.detailViewId);
+          }
+          return;
+        }
+        if (k === 'n' || k === 't' || k === 'r') {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
+      if (e.key === 'F5') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    },
+    true
+  );
+
   window.addEventListener('keydown', (e) => {
     // Protected Safe-Mode Factory Reset: Ctrl+Alt+R
     if (e.ctrlKey && e.altKey && (e.code === 'KeyR' || e.key.toLowerCase() === 'r')) {
@@ -4284,6 +4478,12 @@ export async function bootAgentShell() {
     syncFromDaemonSnapshot(snapshot);
   });
   await rpc.connect();
+  refreshDesktopCatalogs();
+  refreshSystemStatus();
+  setInterval(() => {
+    refreshDesktopCatalogs();
+    refreshSystemStatus();
+  }, 15000);
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

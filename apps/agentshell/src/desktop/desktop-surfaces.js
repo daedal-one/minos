@@ -118,8 +118,7 @@ export function initDesktopSurfaces(host) {
     hideLauncher();
 
     const isOrdered = desktopStore.appearanceMode === 'ordered';
-    const usbVol = desktopStore.volumes[0];
-    const usbMounted = Boolean(usbVol?.mounted);
+    const usbVol = desktopStore.volumes.find((v) => v.mounted);
 
     ctxMenuEl.innerHTML = `
       <button type="button" class="ctx-menu-item" data-ctx="toggle-appearance">
@@ -135,13 +134,18 @@ export function initDesktopSurfaces(host) {
         <span class="ctx-menu-item-left">${DESKTOP_ICONS.folder}<span>Apri File (COSMIC Files)</span></span>
       </button>
       <button type="button" class="ctx-menu-item" data-ctx="browser">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.globe}<span>Apri Browser Web</span></span>
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.globe}<span>Apri Browser (Firefox)</span></span>
       </button>
-      <button type="button" class="ctx-menu-item" data-ctx="toggle-usb">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.usb}<span>${
-          usbMounted ? `Apri ${escapeHtml(usbVol.label)} in File` : 'Simula inserimento USB'
-        }</span></span>
+      <button type="button" class="ctx-menu-item" data-ctx="terminal">
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.sparkles}<span>Apri Terminale</span></span>
       </button>
+      ${
+        usbVol
+          ? `<button type="button" class="ctx-menu-item" data-ctx="open-usb">
+              <span class="ctx-menu-item-left">${DESKTOP_ICONS.usb}<span>Apri ${escapeHtml(usbVol.label)} in File</span></span>
+            </button>`
+          : ''
+      }
       <div class="popover-divider"></div>
       <button type="button" class="ctx-menu-item" data-ctx="settings">
         <span class="ctx-menu-item-left">${DESKTOP_ICONS.sliders}<span>Impostazioni MinOS…</span></span>
@@ -150,7 +154,7 @@ export function initDesktopSurfaces(host) {
     `;
 
     const x = Math.min(clientX, window.innerWidth - 264);
-    const y = Math.min(clientY, window.innerHeight - 252);
+    const y = Math.min(clientY, window.innerHeight - 280);
     ctxMenuEl.style.left = `${Math.max(12, x)}px`;
     ctxMenuEl.style.top = `${Math.max(12, y)}px`;
     ctxMenuEl.classList.add('open');
@@ -166,15 +170,11 @@ export function initDesktopSurfaces(host) {
         } else if (act === 'cosmic-files') {
           launchNativeAppInActiveActivity('cosmic-files', null, 'split_detail');
         } else if (act === 'browser') {
-          launchNativeAppInActiveActivity('chromium', null, 'split_detail');
-        } else if (act === 'toggle-usb') {
-          if (!usbMounted) {
-            mountUsbVolumeLocal(desktopStore);
-            renderUsbPill();
-            showToast('Chiavetta USB collegata');
-          } else {
-            launchNativeAppInActiveActivity('cosmic-files', usbVol.mountPoint, 'split_detail');
-          }
+          launchNativeAppInActiveActivity('firefox', null, 'split_detail');
+        } else if (act === 'terminal') {
+          launchNativeAppInActiveActivity('cosmic-term', null, 'split_detail');
+        } else if (act === 'open-usb' && usbVol) {
+          launchNativeAppInActiveActivity('cosmic-files', usbVol.mountPoint, 'split_detail');
         }
       };
     });
@@ -331,56 +331,92 @@ export function initDesktopSurfaces(host) {
           </label>
         </div>
       `;
+    } else if (tab === 'harness') {
+      const harnesses = desktopStore.harnesses?.length
+        ? desktopStore.harnesses
+        : [
+            { id: 'claude-code', binary: 'claude', installed: false, is_external: true, is_default: desktopStore.defaultHarness === 'claude-code' },
+            { id: 'codex', binary: 'codex', installed: false, is_external: true, is_default: desktopStore.defaultHarness === 'codex' },
+            { id: 'gemini', binary: 'gemini', installed: false, is_external: true, is_default: desktopStore.defaultHarness === 'gemini' },
+            { id: 'dsh', binary: 'dsh', installed: false, is_external: true, is_default: desktopStore.defaultHarness === 'dsh' },
+            { id: 'opencode', binary: 'opencode', installed: false, is_external: true, is_default: desktopStore.defaultHarness === 'opencode' },
+            { id: 'mock', binary: 'mock', installed: true, is_external: false, is_default: desktopStore.defaultHarness === 'mock' },
+          ];
+      bodyHtml = `
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Execution Harness (minos-harness)</span><span>Predefinito: ${escapeHtml(desktopStore.defaultHarness)}</span></div>
+          <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+            Seleziona il CLI agent harness usato da <code>minosd</code> per eseguire i turni nelle attività. Se il binario scelto non è installato su <code>$PATH</code>, MinOS instrada automaticamente al primo harness installato.
+          </div>
+          <div class="settings-grid-2">
+            ${harnesses
+              .map(
+                (h) => `
+              <button type="button" class="settings-card-opt ${h.id === desktopStore.defaultHarness ? 'active' : ''}" data-set-harness="${escapeHtml(h.id)}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <span class="settings-opt-title">${escapeHtml(h.id)}</span>
+                  <span class="source-tag" style="${h.installed ? 'color:#7dfce0;' : 'opacity:0.65;'}">${h.installed ? 'Installato' : 'Non trovato'}</span>
+                </div>
+                <div class="settings-opt-sub">Binario: <code>${escapeHtml(h.binary)}</code></div>
+              </button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
     } else if (tab === 'devices') {
       const snap = getSnapshot();
       const activeItems = (snap?.bubbles || []).filter(
         (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
       );
+      const mountedVols = (desktopStore.volumes || []).filter((v) => v.mounted);
       bodyHtml = `
         <div class="settings-section">
           <div class="settings-sec-label"><span>Unità USB &amp; Archiviazione esterna (udisks2)</span></div>
-          <div class="sys-device-row" style="padding:11px 13px;">
-            <div class="sys-row-main">
-              <span class="usb-icon-box">${DESKTOP_ICONS.usb}</span>
-              <div>
-                <div class="sys-row-title">${escapeHtml(usbVol.label)} (${escapeHtml(usbVol.fsType)})</div>
-                <div class="sys-row-sub">${
-                  usbVol.mounted
-                    ? `${formatBytes(usbVol.freeBytes)} liberi · ${escapeHtml(usbVol.mountPoint)}`
-                    : 'Rimossa in sicurezza'
-                }</div>
-              </div>
-            </div>
-            <div style="display:flex;gap:6px;">
-              ${usbVol.mounted ? '<button type="button" class="btn" id="settings-usb-open">Apri in File</button>' : ''}
-              <button type="button" class="btn" id="settings-usb-toggle">${usbVol.mounted ? '⏏ Espelli' : 'Collega'}</button>
-            </div>
-          </div>
+          ${
+            mountedVols.length
+              ? mountedVols
+                  .map(
+                    (vol) => `
+              <div class="sys-device-row" style="padding:11px 13px;">
+                <div class="sys-row-main">
+                  <span class="usb-icon-box">${DESKTOP_ICONS.usb}</span>
+                  <div>
+                    <div class="sys-row-title">${escapeHtml(vol.label)} (${escapeHtml(vol.fsType || 'USB')})</div>
+                    <div class="sys-row-sub">${formatBytes(vol.freeBytes)} liberi · ${escapeHtml(vol.mountPoint)}</div>
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn" data-usb-open="${escapeHtml(vol.mountPoint)}">Apri in File</button>
+                  <button type="button" class="btn" data-usb-eject="${escapeHtml(vol.id)}">⏏ Espelli</button>
+                </div>
+              </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12.5px;color:var(--text-secondary);padding:6px 2px;">Nessuna unità USB montata.</div>'
+          }
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Dispositivi sincronizzati</span></div>
-          <div class="sys-row-list">
-            <div class="sys-device-row"><span class="sys-row-title">Questo computer</span><span class="sys-pill-state" style="color:#7dfce0;">In uso</span></div>
-            <div class="sys-device-row"><span class="sys-row-title">Telefono · Chiamate, messaggi e fotocamera</span><span class="sys-pill-state">Collegato</span></div>
-            <div class="sys-device-row"><span class="sys-row-title">Portatile studio</span><span class="sys-pill-state">In standby</span></div>
-          </div>
-        </div>
-
-        <div class="settings-section">
-          <div class="settings-sec-label"><span>Attività con permessi attivi (${activeItems.length})</span></div>
-          <button type="button" class="btn btn-pop" id="settings-revoke-btn" style="align-self:flex-start;">Sospendi tutti gli accessi automatici</button>
+          <div class="settings-sec-label"><span>Attività con permessi AI attivi (${activeItems.length})</span></div>
+          <button type="button" class="btn btn-pop" id="settings-revoke-btn" style="align-self:flex-start;">Revoca tutti i lease AI</button>
         </div>
       `;
     } else {
+      const appList = (desktopStore.installedApps?.length ? desktopStore.installedApps : NATIVE_APP_CATALOG.filter((a) => a.id !== 'settings')).map((app) => ({
+        id: app.app_id || app.id,
+        name: app.name,
+        badge: app.supports_mcp ? 'Wayland · MCP' : app.badge || 'Wayland',
+        summary: app.summary || '',
+      }));
       bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Applicazioni Wayland native (cosmic-comp)</span></div>
+          <div class="settings-sec-label"><span>Applicazioni Wayland native (${appList.length})</span></div>
           <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-            MinOS avvia le vere applicazioni native su <code>cosmic-comp</code> condividendo tema, accento e sfocatura COSMIC, mentre l’agente opera via MCP o POSIX.
+            MinOS avvia le applicazioni native su <code>cosmic-comp</code> condividendo tema, accento e sfocatura COSMIC.
           </div>
           <div class="settings-grid-2">
-            ${NATIVE_APP_CATALOG.filter((a) => a.id !== 'settings')
+            ${appList
               .map(
                 (app) => `
               <button type="button" class="settings-card-opt" data-launch-native="${escapeHtml(app.id)}">
@@ -400,6 +436,7 @@ export function initDesktopSurfaces(host) {
     const tabTitles = {
       appearance: 'Aspetto e Stile',
       layout: 'Disposizione e Viste',
+      harness: 'AI Harness',
       devices: 'Dispositivi e USB',
       apps: 'Applicazioni Native',
     };
@@ -410,6 +447,7 @@ export function initDesktopSurfaces(host) {
           <div class="settings-brand">Impostazioni MinOS</div>
           <button type="button" class="settings-nav-btn ${tab === 'appearance' ? 'active' : ''}" data-stab="appearance">${DESKTOP_ICONS.sliders}<span>Aspetto e Stile</span></button>
           <button type="button" class="settings-nav-btn ${tab === 'layout' ? 'active' : ''}" data-stab="layout">${DESKTOP_ICONS.grid}<span>Disposizione</span></button>
+          <button type="button" class="settings-nav-btn ${tab === 'harness' ? 'active' : ''}" data-stab="harness">${DESKTOP_ICONS.sparkles}<span>AI Harness</span></button>
           <button type="button" class="settings-nav-btn ${tab === 'devices' ? 'active' : ''}" data-stab="devices">${DESKTOP_ICONS.usb}<span>Dispositivi &amp; USB</span></button>
           <button type="button" class="settings-nav-btn ${tab === 'apps' ? 'active' : ''}" data-stab="apps">${DESKTOP_ICONS.window}<span>Applicazioni</span></button>
         </aside>
@@ -496,30 +534,44 @@ export function initDesktopSurfaces(host) {
         resetOriginalOrganicUi().then(renderSettingsSheet);
       };
     }
-    const usbOpen = settingsBackdropEl.querySelector('#settings-usb-open');
-    if (usbOpen) {
-      usbOpen.onclick = () => {
-        closeSettings();
-        launchNativeAppInActiveActivity('cosmic-files', usbVol.mountPoint, 'split_detail');
+    settingsBackdropEl.querySelectorAll('[data-set-harness]').forEach((b) => {
+      b.onclick = () => {
+        const harness = b.dataset.setHarness;
+        rpc
+          .call('minosd.harness.switch', { harness })
+          .then(() => {
+            desktopStore.defaultHarness = harness;
+            showToast(`Harness predefinito: ${harness}`);
+            renderSettingsSheet();
+          })
+          .catch((err) => showToast(`Errore cambio harness: ${err?.message || err}`));
       };
-    }
-    const usbToggle = settingsBackdropEl.querySelector('#settings-usb-toggle');
-    if (usbToggle) {
-      usbToggle.onclick = () => {
-        if (usbVol.mounted) {
-          rpc.call('minosd.usb.eject', { volume_id: usbVol.id }).catch(() => {});
-          ejectUsbVolumeLocal(desktopStore, usbVol.id);
-          showToast(`${usbVol.label} rimossa in sicurezza`);
-        } else {
-          mountUsbVolumeLocal(desktopStore, usbVol.id);
-          showToast(`${usbVol.label} collegata`);
-        }
+    });
+    settingsBackdropEl.querySelectorAll('[data-usb-open]').forEach((b) => {
+      b.onclick = () => {
+        closeSettings();
+        launchNativeAppInActiveActivity('cosmic-files', b.dataset.usbOpen, 'split_detail');
+      };
+    });
+    settingsBackdropEl.querySelectorAll('[data-usb-eject]').forEach((b) => {
+      b.onclick = () => {
+        const vid = b.dataset.usbEject;
+        rpc.call('minosd.usb.eject', { volume_id: vid }).catch(() => {});
+        ejectUsbVolumeLocal(desktopStore, vid);
+        showToast('Unità rimossa in sicurezza');
         renderUsbPill();
         renderSettingsSheet();
       };
-    }
+    });
     const revBtn = settingsBackdropEl.querySelector('#settings-revoke-btn');
-    if (revBtn) revBtn.onclick = () => showToast('Accessi automatici sospesi');
+    if (revBtn) {
+      revBtn.onclick = () => {
+        rpc
+          .call('minosd.lease.panic_revoke', {})
+          .then(() => showToast('Tutti i lease AI sono stati revocati'))
+          .catch((err) => showToast(`Revoca fallita: ${err?.message || err}`));
+      };
+    }
 
     settingsBackdropEl.querySelectorAll('[data-launch-native]').forEach((b) => {
       b.onclick = () => {
@@ -559,20 +611,36 @@ export function initDesktopSurfaces(host) {
 
   function renderCalendarDrawer() {
     if (!calendarDrawerEl) return;
-    const selDate = desktopStore.selectedCalendarDate || '2026-12-20';
-    const selDayNum = Number(selDate.split('-')[2]) || 20;
-    const evDays = new Set(desktopStore.calendarEvents.map((e) => Number(e.date.split('-')[2])));
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = now.getMonth();
+    const todayNum = now.getDate();
+    const monthNames = [
+      'Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno',
+      'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre',
+    ];
+    const todayIso = `${year}-${String(month + 1).padStart(2, '0')}-${String(todayNum).padStart(2, '0')}`;
+    const selDate = desktopStore.selectedCalendarDate || todayIso;
+    const selDayNum = Number(selDate.split('-')[2]) || todayNum;
+    const monthPrefix = `${year}-${String(month + 1).padStart(2, '0')}-`;
+    const evDays = new Set(
+      desktopStore.calendarEvents
+        .filter((e) => e.date.startsWith(monthPrefix))
+        .map((e) => Number(e.date.split('-')[2]))
+    );
     const dayEvents = desktopStore.calendarEvents.filter((e) => e.date === selDate);
     const unreadAlerts = totalUnreadSystemAlerts(desktopStore);
     const alerts = desktopStore.systemAlerts || [];
 
     const dows = ['L', 'M', 'M', 'G', 'V', 'S', 'D'];
-    const cells = ['<span></span>'];
-    for (let d = 1; d <= 31; d++) {
-      const iso = `2026-12-${String(d).padStart(2, '0')}`;
+    const firstDow = (new Date(year, month, 1).getDay() + 6) % 7; // Monday = 0
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const cells = Array.from({ length: firstDow }, () => '<span></span>');
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${monthPrefix}${String(d).padStart(2, '0')}`;
       const cls = [
         'cal-day',
-        d === 20 ? 'is-today' : '',
+        d === todayNum ? 'is-today' : '',
         iso === selDate ? 'is-selected' : '',
         evDays.has(d) ? 'has-ev' : '',
       ]
@@ -583,8 +651,8 @@ export function initDesktopSurfaces(host) {
 
     calendarDrawerEl.innerHTML = `
       <div class="sys-pop-label">
-        <span>Dicembre 2026</span>
-        <span>${selDayNum === 20 ? 'Oggi · Domenica 20' : `${selDayNum} Dicembre`}</span>
+        <span>${monthNames[month]} ${year}</span>
+        <span>${selDate === todayIso ? `Oggi · ${todayNum} ${monthNames[month]}` : `${selDayNum} ${monthNames[month]}`}</span>
       </div>
       <div class="cal-mini-grid">
         ${dows.map((w) => `<span class="cal-dow">${w}</span>`).join('')}
@@ -661,7 +729,7 @@ export function initDesktopSurfaces(host) {
       b.onclick = () => {
         const ev = desktopStore.calendarEvents.find((x) => x.id === b.dataset.joinCall);
         closeCalendarDrawer();
-        launchNativeAppInActiveActivity('chromium', ev?.url || 'https://meet.jit.si/minos-call', 'split_detail');
+        if (ev?.url) launchNativeAppInActiveActivity('firefox', ev.url, 'split_detail');
       };
     });
     const clearAlertsBtn = calendarDrawerEl.querySelector('#cal-clear-alerts');
@@ -724,8 +792,8 @@ export function initDesktopSurfaces(host) {
 
     commsPopoverEl.innerHTML = `
       <div class="sys-pop-label">
-        <span>Persone · Chat &amp; Chiamate</span>
-        <span>Telefono collegato</span>
+        <span>Messaggi e chiamate</span>
+        <span>${desktopStore.commsThreads.length ? `${desktopStore.commsThreads.length} chat` : 'Nessun canale attivo'}</span>
       </div>
       ${
         missed.length
@@ -739,10 +807,12 @@ export function initDesktopSurfaces(host) {
           : ''
       }
       <div class="sys-row-list">
-        ${desktopStore.commsThreads
-          .map((th) => {
-            const last = th.messages[th.messages.length - 1];
-            return `
+        ${
+          desktopStore.commsThreads.length
+            ? desktopStore.commsThreads
+                .map((th) => {
+                  const last = th.messages[th.messages.length - 1];
+                  return `
             <div class="comms-thread-item">
               <div class="comms-head-row">
                 <div class="sys-row-main">
@@ -760,8 +830,10 @@ export function initDesktopSurfaces(host) {
                 <button type="button" class="btn btn-primary" data-reply-send="${escapeHtml(th.id)}" style="padding:5px 10px;font-size:11.5px;">Invia</button>
               </div>
             </div>`;
-          })
-          .join('')}
+                })
+                .join('')
+            : '<div style="font-size:12px;color:var(--text-secondary);padding:6px 2px;">Nessun messaggio recente. Collega un telefono tramite UXP per ricevere chat e chiamate.</div>'
+        }
       </div>
     `;
 
@@ -781,7 +853,7 @@ export function initDesktopSurfaces(host) {
         if (th) th.unread = 0;
         updateCommsBadge();
         closeCommsPopover();
-        launchNativeAppInActiveActivity('chromium', th?.appUrl || 'https://web.whatsapp.com', 'split_detail');
+        launchNativeAppInActiveActivity('firefox', th?.appUrl || 'https://web.whatsapp.com', 'split_detail');
       };
     });
     commsPopoverEl.querySelectorAll('[data-reply-send]').forEach((b) => {
@@ -1019,7 +1091,9 @@ export function initDesktopSurfaces(host) {
             ${
               appSession.spawn_mode === 'wayland_spawned'
                 ? `Finestra Wayland attiva su cosmic-comp · PID ${escapeHtml(appSession.pid)}`
-                : `Area finestra Wayland gestita da cosmic-comp`
+                : String(appSession.spawn_mode || '').startsWith('spawn_failed:')
+                  ? `Errore avvio applicazione: ${escapeHtml(appSession.spawn_mode.slice('spawn_failed:'.length).trim())}`
+                  : `Area finestra Wayland gestita da cosmic-comp`
             }
           </div>
           <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>

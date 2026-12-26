@@ -1,15 +1,20 @@
 (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropNames = Object.getOwnPropertyNames;
-  var __esm = (fn, res) => function __init() {
-    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  var __esm = (fn, res, err) => function __init() {
+    if (err) throw err[0];
+    try {
+      return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    } catch (e) {
+      throw err = [e], e;
+    }
   };
   var __export = (target, all) => {
     for (var name in all)
       __defProp(target, name, { get: all[name], enumerable: true });
   };
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/core/ui-session.js
+  // apps/agentshell/src/core/ui-session.js
   function storage() {
     try {
       return globalThis.window?.sessionStorage || null;
@@ -52,13 +57,13 @@
   }
   var STORAGE_KEY, memoryToken;
   var init_ui_session = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/core/ui-session.js"() {
+    "apps/agentshell/src/core/ui-session.js"() {
       STORAGE_KEY = "minos.ui.token";
       memoryToken = null;
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/mcp-app-host.js
+  // apps/agentshell/src/genui/mcp-app-host.js
   function sanitizeColor(candidate, fallback) {
     if (typeof candidate === "string") {
       const trimmed = candidate.trim();
@@ -221,7 +226,7 @@
   }
   var SEP1865_PROTOCOL_VERSION, HOST_INFO, IFRAME_SANDBOX_POLICY, MIN_IFRAME_HEIGHT_PX, MAX_IFRAME_HEIGHT_PX, DEFAULT_IFRAME_HEIGHT_PX, VIEW_UUID_PATTERN, HEX_COLOR_PATTERN, DEFAULT_DARK_PALETTE, DEFAULT_LIGHT_PALETTE, FONT_PRESET_MAP, PostMessageTransport, AppBridge;
   var init_mcp_app_host = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/mcp-app-host.js"() {
+    "apps/agentshell/src/genui/mcp-app-host.js"() {
       SEP1865_PROTOCOL_VERSION = "2025-03-26";
       HOST_INFO = Object.freeze({
         name: "MinOS AgentShell",
@@ -895,7 +900,7 @@
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/catalog-lenses.js
+  // apps/agentshell/src/genui/catalog-lenses.js
   function el(doc, tag, attrs = null, ...children) {
     const node = doc.createElement(tag);
     applyAttrs(node, attrs, false);
@@ -2116,7 +2121,7 @@ ${body}`
   }
   var SVG_NS, cardOrderRegistry, pdfToggleRegistry, diffModeRegistry, CATALOG_LABELS;
   var init_catalog_lenses = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/catalog-lenses.js"() {
+    "apps/agentshell/src/genui/catalog-lenses.js"() {
       SVG_NS = "http://www.w3.org/2000/svg";
       cardOrderRegistry = /* @__PURE__ */ new Map();
       pdfToggleRegistry = /* @__PURE__ */ new Map();
@@ -2131,7 +2136,7 @@ ${body}`
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/approval-gate.js
+  // apps/agentshell/src/genui/approval-gate.js
   function createEl(doc, tag, attrs = null, ...children) {
     const node = doc.createElement(tag);
     if (attrs) {
@@ -2429,11 +2434,11 @@ ${body}`
     };
   }
   var init_approval_gate = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/approval-gate.js"() {
+    "apps/agentshell/src/genui/approval-gate.js"() {
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/index.js
+  // apps/agentshell/src/genui/index.js
   var genui_exports = {};
   __export(genui_exports, {
     AppBridge: () => AppBridge,
@@ -2758,7 +2763,7 @@ ${body}`
   }
   var import_meta, GENUI_STYLESHEET_MARKER, mountedBridges, surfaceCleanups, approvalCleanups, registeredCtx;
   var init_genui = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/index.js"() {
+    "apps/agentshell/src/genui/index.js"() {
       init_mcp_app_host();
       init_catalog_lenses();
       init_approval_gate();
@@ -2771,7 +2776,7 @@ ${body}`
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/vt100-terminal.js
+  // apps/agentshell/src/hood-latch/vt100-terminal.js
   function encodeBase64Bytes(bytes) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
     const len = u8.length;
@@ -3040,7 +3045,7 @@ ${body}`
   }
   var ANSI_16_PALETTE, B64_ALPHABET, B64_LOOKUP, UTF8_ENCODER, UTF8_DECODER, STATE_GROUND, STATE_ESC, STATE_CSI, STATE_OSC, STATE_OSC_ESC, STATE_CHARSET, Vt100Screen, TerminalLensView;
   var init_vt100_terminal = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/vt100-terminal.js"() {
+    "apps/agentshell/src/hood-latch/vt100-terminal.js"() {
       ANSI_16_PALETTE = [
         "#1e2430",
         // 0 black
@@ -4114,7 +4119,7 @@ ${body}`
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/trace-inspector.js
+  // apps/agentshell/src/hood-latch/trace-inspector.js
   function inferModelTierForFocus(focusPct) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(focusPct) || 0)));
     if (pct === 0) return "suspended";
@@ -4220,7 +4225,7 @@ ${body}`
   }
   var TRACE_EVENT_KINDS, HARNESS_KINDS, TraceInspectorView;
   var init_trace_inspector = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/trace-inspector.js"() {
+    "apps/agentshell/src/hood-latch/trace-inspector.js"() {
       TRACE_EVENT_KINDS = [
         "turn.start",
         "thought.delta",
@@ -4680,7 +4685,7 @@ ${body}`
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/supervisor-overlay.js
+  // apps/agentshell/src/hood-latch/supervisor-overlay.js
   function formatRelativeOrTime(timestampMs) {
     if (!timestampMs || !Number.isFinite(timestampMs)) return "n/a";
     const d = new Date(timestampMs);
@@ -4701,7 +4706,7 @@ ${body}`
   }
   var SupervisorOverlay;
   var init_supervisor_overlay = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/supervisor-overlay.js"() {
+    "apps/agentshell/src/hood-latch/supervisor-overlay.js"() {
       SupervisorOverlay = class {
         constructor({
           mountRoot = null,
@@ -5400,7 +5405,7 @@ ${err.message}`;
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/index.js
+  // apps/agentshell/src/hood-latch/index.js
   var hood_latch_exports = {};
   __export(hood_latch_exports, {
     HARNESS_KINDS: () => HARNESS_KINDS,
@@ -5807,7 +5812,7 @@ ${err.message}`;
   }
   var import_meta2, hood_latch_default;
   var init_hood_latch = __esm({
-    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/index.js"() {
+    "apps/agentshell/src/hood-latch/index.js"() {
       init_vt100_terminal();
       init_trace_inspector();
       init_supervisor_overlay();
@@ -5817,7 +5822,7 @@ ${err.message}`;
     }
   });
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/adaptation/profile-engine.js
+  // apps/agentshell/src/adaptation/profile-engine.js
   var ERR_GUARDRAIL_CONTRAST = -32010;
   var ERR_PROTECTED_CHROME = -32011;
   var ERR_SANITIZATION_FAILED = -32012;
@@ -6848,7 +6853,7 @@ ${err.message}`;
     }
   };
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/core/rpc-client.js
+  // apps/agentshell/src/core/rpc-client.js
   init_ui_session();
   var PROTOCOL_VERSION = "minosd/v1";
   var POP_UNDO_WINDOW_MS = 8e3;
@@ -8922,7 +8927,7 @@ ${cmdOut}minos$ `;
     }
   };
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/stage/webgl-stage.js
+  // apps/agentshell/src/stage/webgl-stage.js
   var SHADER_PRESET_INDEX = Object.freeze({
     "metaball-aurora": 0,
     "calm-paper": 1,
@@ -9038,7 +9043,7 @@ ${cmdOut}minos$ `;
     }
   };
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/desktop/desktop-store.js
+  // apps/agentshell/src/desktop/desktop-store.js
   var COSMIC_ACCENT_SWATCHES = [
     { id: "cyan", label: "Ciano COSMIC", darkHex: "#63D0DF", lightHex: "#006B77" },
     { id: "blue", label: "Blu", darkHex: "#3B82F6", lightHex: "#1D4ED8" },
@@ -9052,12 +9057,67 @@ ${cmdOut}minos$ `;
   ];
   var NATIVE_APP_CATALOG = [
     {
+      id: "firefox",
+      name: "Firefox",
+      category: "browser",
+      badge: "Browser Wayland",
+      summary: "Apre siti web e applicazioni online nel browser nativo",
+      keywords: ["browser", "firefox", "web", "sito", "internet", "youtube"],
+      supportsMcp: false,
+      defaultSlot: "split_detail",
+      icon: "globe"
+    },
+    {
+      id: "cosmic-files",
+      name: "File (COSMIC Files)",
+      category: "files",
+      badge: "App Wayland",
+      summary: "Esplora cartelle e chiavette USB nell\u2019app File nativa",
+      keywords: ["file", "files", "cosmic-files", "cartelle", "chiavetta", "usb", "disco", "archivio"],
+      supportsMcp: false,
+      defaultSlot: "split_detail",
+      icon: "folder"
+    },
+    {
+      id: "cosmic-term",
+      name: "Terminale (COSMIC Term)",
+      category: "system",
+      badge: "App Wayland",
+      summary: "Terminale nativo Wayland GPU-accelerated",
+      keywords: ["terminal", "terminale", "shell", "bash", "console", "cosmic-term"],
+      supportsMcp: false,
+      defaultSlot: "split_detail",
+      icon: "sparkles"
+    },
+    {
+      id: "cosmic-edit",
+      name: "Editor di testo (COSMIC Edit)",
+      category: "productivity",
+      badge: "App Wayland",
+      summary: "Editor di testo e codice nativo COSMIC",
+      keywords: ["edit", "editor", "testo", "note", "codice", "cosmic-edit"],
+      supportsMcp: false,
+      defaultSlot: "split_detail",
+      icon: "doc"
+    },
+    {
+      id: "cosmic-settings",
+      name: "Impostazioni di sistema",
+      category: "system",
+      badge: "COSMIC",
+      summary: "Configurazione completa di sistema COSMIC & MinOS",
+      keywords: ["cosmic-settings", "sistema", "display", "tastiera", "rete"],
+      supportsMcp: false,
+      defaultSlot: "split_detail",
+      icon: "sliders"
+    },
+    {
       id: "wordcraft",
       name: "WordCraft",
       category: "craft",
       badge: "App Wayland \xB7 MCP",
-      summary: "Editor nativo per documenti, contratti e scrittura assistita",
-      keywords: ["word", "wordcraft", "documento", "scrivi", "testo", "contratto", "doc", "proposta"],
+      summary: "Editor nativo per documenti e scrittura assistita",
+      keywords: ["word", "wordcraft", "documento", "scrivi", "testo", "doc"],
       supportsMcp: true,
       defaultSlot: "split_detail",
       icon: "doc"
@@ -9068,7 +9128,7 @@ ${cmdOut}minos$ `;
       category: "craft",
       badge: "App Wayland \xB7 MCP",
       summary: "Visore ed editor PDF nativo per firma, annotazioni e stampa",
-      keywords: ["pdf", "pdfcraft", "firma", "allegato", "fattura", "budget"],
+      keywords: ["pdf", "pdfcraft", "firma", "allegato"],
       supportsMcp: true,
       defaultSlot: "split_detail",
       icon: "pdf"
@@ -9090,32 +9150,10 @@ ${cmdOut}minos$ `;
       category: "craft",
       badge: "App Wayland \xB7 MCP",
       summary: "Applicazione nativa per grafica vettoriale e diagrammi SVG",
-      keywords: ["vector", "vectorcraft", "svg", "schema", "slide", "diagramma", "logo"],
+      keywords: ["vector", "vectorcraft", "svg", "schema", "diagramma", "logo"],
       supportsMcp: true,
       defaultSlot: "split_detail",
       icon: "vector"
-    },
-    {
-      id: "cosmic-files",
-      name: "File (COSMIC Files)",
-      category: "files",
-      badge: "App Wayland",
-      summary: "Esplora cartelle e chiavette USB nell\u2019app File nativa",
-      keywords: ["file", "files", "cosmic-files", "cartelle", "chiavetta", "usb", "disco", "archivio"],
-      supportsMcp: false,
-      defaultSlot: "split_detail",
-      icon: "folder"
-    },
-    {
-      id: "chromium",
-      name: "Browser Web",
-      category: "browser",
-      badge: "App Wayland",
-      summary: "Apre siti web e applicazioni online nel browser nativo",
-      keywords: ["browser", "chromium", "firefox", "web", "sito", "internet", "youtube"],
-      supportsMcp: false,
-      defaultSlot: "split_detail",
-      icon: "globe"
     },
     {
       id: "mpv",
@@ -9130,56 +9168,14 @@ ${cmdOut}minos$ `;
     },
     {
       id: "settings",
-      name: "Impostazioni",
+      name: "Impostazioni MinOS",
       category: "system",
       badge: "MinOS",
-      summary: "Stile organico o squadrato, disposizione, dispositivi e app",
-      keywords: ["impostazioni", "personalizza", "aspetto", "squadrato", "ordinato", "tema", "stile"],
+      summary: "Stile organico o squadrato, harness AI, dispositivi e app",
+      keywords: ["impostazioni", "personalizza", "aspetto", "squadrato", "ordinato", "tema", "stile", "harness"],
       supportsMcp: false,
       defaultSlot: "split_detail",
       icon: "sliders"
-    }
-  ];
-  var WORKSPACE_RECENT_TARGETS = [
-    {
-      id: "ref-budget-pdf",
-      name: "Budget_Q4_v3.pdf",
-      path: "~/Spazi/Workspace/Email-Davide/Budget_Q4_v3.pdf",
-      appId: "pdfcraft",
-      sizeBytes: 482e4,
-      deviceLabel: "Questo computer"
-    },
-    {
-      id: "ref-proposta-md",
-      name: "Proposta_QueryEngine_2027.md",
-      path: "~/Spazi/Workspace/QueryEngine/Proposta_QueryEngine_2027.md",
-      appId: "wordcraft",
-      sizeBytes: 184e3,
-      deviceLabel: "Questo computer"
-    },
-    {
-      id: "ref-foto-png",
-      name: "Sopralluogo_Studio.png",
-      path: "/uxp/dev/phone/DCIM/Sopralluogo_Studio.png",
-      appId: "photocraft",
-      sizeBytes: 645e4,
-      deviceLabel: "Telefono"
-    },
-    {
-      id: "ref-schema-svg",
-      name: "Architettura_Flusso.svg",
-      path: "~/Spazi/Lavoro/Architettura_Flusso.svg",
-      appId: "vectorcraft",
-      sizeBytes: 92e3,
-      deviceLabel: "Portatile studio"
-    },
-    {
-      id: "ref-fattura-pdf",
-      name: "Fattura_Indexer_042.pdf",
-      path: "~/Spazi/Workspace/Indexer/Fattura_Indexer_042.pdf",
-      appId: "pdfcraft",
-      sizeBytes: 212e4,
-      deviceLabel: "Questo computer"
     }
   ];
   function formatBytes(bytes) {
@@ -9188,6 +9184,13 @@ ${cmdOut}minos$ `;
     if (n >= 1e6) return `${(n / 1e6).toFixed(1).replace(".", ",")} MB`;
     if (n >= 1e3) return `${Math.round(n / 1e3)} KB`;
     return `${n} B`;
+  }
+  function todayIsoDate() {
+    const now = /* @__PURE__ */ new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
   }
   function computeActivityRelevance(activity, isFocused = false) {
     if (!activity || activity.popped || activity.isEmpty) return 15;
@@ -9225,141 +9228,66 @@ ${cmdOut}minos$ `;
       },
       fullStage: false,
       settingsTab: "appearance",
-      // 'appearance' | 'layout' | 'devices' | 'apps'
+      // 'appearance' | 'layout' | 'harness' | 'devices' | 'apps'
       settingsOpen: false,
       calendarDrawerOpen: false,
       commsPopoverOpen: false,
-      selectedCalendarDate: "2026-12-20",
-      volumes: [
-        {
-          id: "usb-kingston-32gb",
-          label: "Kingston 32GB",
-          mountPoint: "/run/media/carlo/Kingston 32GB",
-          device: "/dev/sdb1",
-          fsType: "exFAT",
-          totalBytes: 32e9,
-          freeBytes: 248e8,
-          mounted: true,
-          fileNames: ["Slide_Kickoff_Cliente.pdf"]
-        }
-      ],
-      calendarEvents: [
-        {
-          id: "ev-standup",
-          date: "2026-12-20",
-          time: "12:30",
-          endTime: "13:00",
-          title: "Allineamento Davide \xB7 Budget & QueryEngine",
-          location: "Videochiamata Meet",
-          url: "https://meet.jit.si/minos-davide-q4",
-          color: "#2ef2b8",
-          canJoinCall: true
-        },
-        {
-          id: "ev-review",
-          date: "2026-12-20",
-          time: "15:30",
-          endTime: "16:15",
-          title: "Revisione benchmark latenza",
-          location: "Condivisione schermo",
-          url: "https://meet.jit.si/minos-query-engine",
-          color: "#4f9cff",
-          canJoinCall: true
-        },
-        {
-          id: "ev-dinner",
-          date: "2026-12-20",
-          time: "20:30",
-          endTime: "22:30",
-          title: "Cena sui Navigli",
-          location: "Milano",
-          url: null,
-          color: "#fbbf24",
-          canJoinCall: false
-        }
-      ],
-      // Quiet grouped non-human system alerts (`org.freedesktop.Notifications`), kept under Clock — NEVER mixed into Comms!
-      systemAlerts: [
-        {
-          id: "sys-alert-1",
-          source: "Sistema",
-          time: "11:20",
-          title: "Aggiornamento MinOS scaricato",
-          body: "Verr\xE0 applicato automaticamente al prossimo riavvio.",
-          read: false
-        },
-        {
-          id: "sys-alert-2",
-          source: "Bluetooth",
-          time: "10:05",
-          title: "Batteria tastiera wireless al 18%",
-          body: "Autonomia stimata: ~3 giorni.",
-          read: false
-        }
-      ],
-      // 100% Human-only communications (`comms.*` + `@phone`)
-      commsThreads: [
-        {
-          id: "chat-davide",
-          contact: "Davide R.",
-          avatar: "DR",
-          channel: "WhatsApp \xB7 Telefono",
-          appUrl: "https://web.whatsapp.com",
-          color: "#2ef2b8",
-          time: "11:42",
-          unread: 2,
-          phone: "+39 348 512 9041",
-          messages: [
-            { from: "them", time: "11:40", text: "Ciao Carlo! Hai controllato la riga storage del PDF?" },
-            { from: "them", time: "11:42", text: "Se riesci mettimene una copia sulla chiavetta prima della call." }
-          ]
-        },
-        {
-          id: "chat-marta",
-          contact: "Marta B.",
-          avatar: "MB",
-          channel: "Teams",
-          appUrl: "https://teams.microsoft.com",
-          color: "#4f9cff",
-          time: "10:15",
-          unread: 1,
-          phone: "+39 335 801 4420",
-          messages: [
-            { from: "them", time: "10:15", text: "Ho caricato i 3 vocali della riunione fornitori." }
-          ]
-        },
-        {
-          id: "chat-elena",
-          contact: "Elena",
-          avatar: "EL",
-          channel: "Telegram \xB7 Telefono",
-          appUrl: "https://web.telegram.org",
-          color: "#f472b6",
-          time: "Ieri",
-          unread: 0,
-          phone: "+39 340 229 1183",
-          messages: [
-            { from: "me", time: "19:40", text: "Prenotato per 4 alle 20:30 sui Navigli!" },
-            { from: "them", time: "19:42", text: "Perfetto, a stasera!" }
-          ]
-        }
-      ],
-      callLogs: [
-        { id: "call-1", contact: "Davide R.", kind: "missed", time: "11:38", via: "Telefono" },
-        { id: "call-2", contact: "Marta B.", kind: "incoming", time: "Ieri \xB7 17:10", via: "Teams Audio" }
-      ]
+      selectedCalendarDate: todayIsoDate(),
+      // Real system catalogs populated from `minosd`
+      installedApps: [],
+      harnesses: [],
+      defaultHarness: "claude-code",
+      systemStatus: null,
+      // Real removable USB volumes populated from `minosd.usb.list`
+      volumes: [],
+      // User-managed calendar events & system alerts
+      calendarEvents: [],
+      systemAlerts: [],
+      // Human-only communications (empty until connected)
+      commsThreads: [],
+      callLogs: []
     };
+  }
+  function effectiveAppCatalog(desktopStore) {
+    const installed = Array.isArray(desktopStore?.installedApps) ? desktopStore.installedApps : [];
+    if (!installed.length) return NATIVE_APP_CATALOG;
+    const knownById = new Map(NATIVE_APP_CATALOG.map((a) => [a.id, a]));
+    const merged = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const app of installed) {
+      const id = app.app_id || app.id;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const base = knownById.get(id);
+      merged.push({
+        id,
+        name: app.name || base?.name || id,
+        category: app.category || base?.category || "system",
+        badge: app.supports_mcp ? "App Wayland \xB7 MCP" : base?.badge || "App Wayland",
+        summary: app.summary || base?.summary || "Applicazione Wayland nativa",
+        keywords: base?.keywords || [id.toLowerCase(), (app.name || "").toLowerCase()],
+        supportsMcp: Boolean(app.supports_mcp ?? base?.supportsMcp),
+        defaultSlot: app.default_slot || base?.defaultSlot || "split_detail",
+        icon: base?.icon || (app.category === "browser" ? "globe" : app.category === "files" ? "folder" : app.category === "media" ? "play" : "window")
+      });
+    }
+    if (!seen.has("settings")) {
+      const settingsEntry = knownById.get("settings");
+      if (settingsEntry) merged.push(settingsEntry);
+    }
+    return merged;
   }
   function searchLauncherItems(rawQuery, desktopStore) {
     const q = String(rawQuery || "").trim();
     const lower = q.toLowerCase();
     const results = [];
+    const catalog = effectiveAppCatalog(desktopStore);
     if (!q) {
-      ["cosmic-files", "wordcraft", "pdfcraft", "chromium", "settings"].forEach((id) => {
-        const app = NATIVE_APP_CATALOG.find((a) => a.id === id);
+      ["firefox", "cosmic-files", "cosmic-term", "wordcraft", "pdfcraft", "settings"].forEach((id) => {
+        const app = catalog.find((a) => a.id === id);
         if (app) {
           results.push({
-            type: "native-app",
+            type: app.id === "settings" ? "settings" : "native-app",
             id: `app-${app.id}`,
             appId: app.id,
             target: null,
@@ -9380,10 +9308,10 @@ ${cmdOut}minos$ `;
       results.push({
         type: "native-app",
         id: `url-${normalizedUrl}`,
-        appId: "chromium",
+        appId: "firefox",
         target: normalizedUrl,
         stageSlot: "split_detail",
-        title: isYt ? `Apri YouTube nel Browser: ${q}` : `Apri nel Browser: ${normalizedUrl}`,
+        title: isYt ? `Apri YouTube in Firefox: ${q}` : `Apri in Firefox: ${normalizedUrl}`,
         subtitle: "Finestra Wayland nativa accelerata (VA-API / PiP)",
         badge: "Browser Wayland",
         enterHint: "\u21B5 Apri nel Browser",
@@ -9396,18 +9324,18 @@ ${cmdOut}minos$ `;
       results.push({
         type: "native-app",
         id: `yt-${ytUrl}`,
-        appId: "chromium",
+        appId: "firefox",
         target: ytUrl,
         stageSlot: "split_detail",
         title: searchQ ? `YouTube: \u201C${searchQ}\u201D` : "Apri YouTube",
-        subtitle: "Apre la finestra Wayland nativa del Browser con supporto PiP del compositore",
+        subtitle: "Apre la finestra Wayland nativa di Firefox",
         badge: "App Wayland",
         enterHint: "\u21B5 Apri YouTube",
         icon: "play"
       });
     }
-    for (const app of NATIVE_APP_CATALOG) {
-      const matches = app.name.toLowerCase().includes(lower) || app.id.toLowerCase().includes(lower) || app.keywords.some((k) => k.includes(lower) || lower.length >= 3 && lower.includes(k));
+    for (const app of catalog) {
+      const matches = app.name.toLowerCase().includes(lower) || app.id.toLowerCase().includes(lower) || (app.keywords || []).some((k) => k.includes(lower) || lower.length >= 3 && lower.includes(k));
       if (matches) {
         results.push({
           type: app.id === "settings" ? "settings" : "native-app",
@@ -9423,25 +9351,8 @@ ${cmdOut}minos$ `;
         });
       }
     }
-    for (const f of WORKSPACE_RECENT_TARGETS) {
-      if (f.name.toLowerCase().includes(lower) || f.path.toLowerCase().includes(lower)) {
-        const app = NATIVE_APP_CATALOG.find((a) => a.id === f.appId);
-        results.push({
-          type: "native-app",
-          id: `file-${f.id}`,
-          appId: f.appId,
-          target: f.path,
-          stageSlot: "split_detail",
-          title: f.name,
-          subtitle: `${f.deviceLabel} \xB7 ${formatBytes(f.sizeBytes)} \xB7 ${f.path}`,
-          badge: app?.name || f.appId,
-          enterHint: `\u21B5 Apri in ${app?.name || f.appId}`,
-          icon: app?.icon || "doc"
-        });
-      }
-    }
     const usb = (desktopStore?.volumes || []).find((v) => v.mounted);
-    if (usb && /(usb|chiavetta|kingston)/i.test(lower)) {
+    if (usb && (/(usb|chiavetta)/i.test(lower) || usb.label.toLowerCase().includes(lower))) {
       results.push({
         type: "native-app",
         id: `usb-${usb.id}`,
@@ -9460,7 +9371,7 @@ ${cmdOut}minos$ `;
       id: "ai-intent",
       prompt: q,
       title: `Chiedi a MinOS: \u201C${q}\u201D`,
-      subtitle: "L\u2019agente opera via bash / MCP nell\u2019attivit\xE0 corrente",
+      subtitle: `Esegui tramite harness (${desktopStore?.defaultHarness || "agent"}) nell\u2019attivit\xE0 corrente`,
       badge: "Agente",
       enterHint: "\u21B5 Esegui con MinOS",
       icon: "sparkles"
@@ -9470,7 +9381,7 @@ ${cmdOut}minos$ `;
   function stageCopyToUsbVolume(desktopStore, fileNameOrPath, sizeBytes = 24e5, volumeId = null) {
     const vol = volumeId ? desktopStore.volumes.find((v) => v.id === volumeId && v.mounted) : desktopStore.volumes.find((v) => v.mounted);
     if (!vol) return { ok: false, error: "Nessuna chiavetta USB collegata" };
-    const baseName = String(fileNameOrPath || "").split("/").pop() || "Documento.pdf";
+    const baseName = String(fileNameOrPath || "").split("/").pop() || "Documento";
     const existed = vol.fileNames.includes(baseName);
     if (!existed) {
       vol.fileNames.push(baseName);
@@ -9507,14 +9418,14 @@ ${cmdOut}minos$ `;
     const canJoinCall = Boolean(url) || /call|meet|riunione|video/i.test(cleanTitle);
     const ev = {
       id: `ev-${Date.now()}`,
-      date: date || desktopStore.selectedCalendarDate || "2026-12-20",
+      date: date || desktopStore.selectedCalendarDate || todayIsoDate(),
       time,
       endTime,
       title: cleanTitle,
       location: canJoinCall ? "Videochiamata" : "Promemoria",
-      url: url || (canJoinCall ? "https://meet.jit.si/minos-call" : null),
+      url: url || null,
       color: "#2ef2b8",
-      canJoinCall
+      canJoinCall: Boolean(url)
     };
     desktopStore.calendarEvents.push(ev);
     desktopStore.calendarEvents.sort((a, b) => a.time.localeCompare(b.time));
@@ -9547,7 +9458,7 @@ ${cmdOut}minos$ `;
     return (desktopStore.systemAlerts || []).filter((a) => !a.read).length;
   }
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/desktop/desktop-surfaces.js
+  // apps/agentshell/src/desktop/desktop-surfaces.js
   var escapeHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   var DESKTOP_ICONS = {
     doc: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
@@ -9620,8 +9531,7 @@ ${cmdOut}minos$ `;
       closeCommsPopover();
       hideLauncher();
       const isOrdered = desktopStore.appearanceMode === "ordered";
-      const usbVol = desktopStore.volumes[0];
-      const usbMounted = Boolean(usbVol?.mounted);
+      const usbVol = desktopStore.volumes.find((v) => v.mounted);
       ctxMenuEl.innerHTML = `
       <button type="button" class="ctx-menu-item" data-ctx="toggle-appearance">
         <span class="ctx-menu-item-left">${isOrdered ? DESKTOP_ICONS.organic : DESKTOP_ICONS.grid}<span>${isOrdered ? "Passa a vista organica" : "Passa a vista squadrata e ordinata"}</span></span>
@@ -9634,11 +9544,14 @@ ${cmdOut}minos$ `;
         <span class="ctx-menu-item-left">${DESKTOP_ICONS.folder}<span>Apri File (COSMIC Files)</span></span>
       </button>
       <button type="button" class="ctx-menu-item" data-ctx="browser">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.globe}<span>Apri Browser Web</span></span>
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.globe}<span>Apri Browser (Firefox)</span></span>
       </button>
-      <button type="button" class="ctx-menu-item" data-ctx="toggle-usb">
-        <span class="ctx-menu-item-left">${DESKTOP_ICONS.usb}<span>${usbMounted ? `Apri ${escapeHtml(usbVol.label)} in File` : "Simula inserimento USB"}</span></span>
+      <button type="button" class="ctx-menu-item" data-ctx="terminal">
+        <span class="ctx-menu-item-left">${DESKTOP_ICONS.sparkles}<span>Apri Terminale</span></span>
       </button>
+      ${usbVol ? `<button type="button" class="ctx-menu-item" data-ctx="open-usb">
+              <span class="ctx-menu-item-left">${DESKTOP_ICONS.usb}<span>Apri ${escapeHtml(usbVol.label)} in File</span></span>
+            </button>` : ""}
       <div class="popover-divider"></div>
       <button type="button" class="ctx-menu-item" data-ctx="settings">
         <span class="ctx-menu-item-left">${DESKTOP_ICONS.sliders}<span>Impostazioni MinOS\u2026</span></span>
@@ -9646,7 +9559,7 @@ ${cmdOut}minos$ `;
       </button>
     `;
       const x = Math.min(clientX, window.innerWidth - 264);
-      const y = Math.min(clientY, window.innerHeight - 252);
+      const y = Math.min(clientY, window.innerHeight - 280);
       ctxMenuEl.style.left = `${Math.max(12, x)}px`;
       ctxMenuEl.style.top = `${Math.max(12, y)}px`;
       ctxMenuEl.classList.add("open");
@@ -9661,15 +9574,11 @@ ${cmdOut}minos$ `;
           } else if (act === "cosmic-files") {
             launchNativeAppInActiveActivity("cosmic-files", null, "split_detail");
           } else if (act === "browser") {
-            launchNativeAppInActiveActivity("chromium", null, "split_detail");
-          } else if (act === "toggle-usb") {
-            if (!usbMounted) {
-              mountUsbVolumeLocal(desktopStore);
-              renderUsbPill();
-              showToast("Chiavetta USB collegata");
-            } else {
-              launchNativeAppInActiveActivity("cosmic-files", usbVol.mountPoint, "split_detail");
-            }
+            launchNativeAppInActiveActivity("firefox", null, "split_detail");
+          } else if (act === "terminal") {
+            launchNativeAppInActiveActivity("cosmic-term", null, "split_detail");
+          } else if (act === "open-usb" && usbVol) {
+            launchNativeAppInActiveActivity("cosmic-files", usbVol.mountPoint, "split_detail");
           }
         };
       });
@@ -9812,52 +9721,82 @@ ${cmdOut}minos$ `;
           </label>
         </div>
       `;
+      } else if (tab === "harness") {
+        const harnesses = desktopStore.harnesses?.length ? desktopStore.harnesses : [
+          { id: "claude-code", binary: "claude", installed: false, is_external: true, is_default: desktopStore.defaultHarness === "claude-code" },
+          { id: "codex", binary: "codex", installed: false, is_external: true, is_default: desktopStore.defaultHarness === "codex" },
+          { id: "gemini", binary: "gemini", installed: false, is_external: true, is_default: desktopStore.defaultHarness === "gemini" },
+          { id: "dsh", binary: "dsh", installed: false, is_external: true, is_default: desktopStore.defaultHarness === "dsh" },
+          { id: "opencode", binary: "opencode", installed: false, is_external: true, is_default: desktopStore.defaultHarness === "opencode" },
+          { id: "mock", binary: "mock", installed: true, is_external: false, is_default: desktopStore.defaultHarness === "mock" }
+        ];
+        bodyHtml = `
+        <div class="settings-section">
+          <div class="settings-sec-label"><span>Execution Harness (minos-harness)</span><span>Predefinito: ${escapeHtml(desktopStore.defaultHarness)}</span></div>
+          <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+            Seleziona il CLI agent harness usato da <code>minosd</code> per eseguire i turni nelle attivit\xE0. Se il binario scelto non \xE8 installato su <code>$PATH</code>, MinOS instrada automaticamente al primo harness installato.
+          </div>
+          <div class="settings-grid-2">
+            ${harnesses.map(
+          (h) => `
+              <button type="button" class="settings-card-opt ${h.id === desktopStore.defaultHarness ? "active" : ""}" data-set-harness="${escapeHtml(h.id)}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <span class="settings-opt-title">${escapeHtml(h.id)}</span>
+                  <span class="source-tag" style="${h.installed ? "color:#7dfce0;" : "opacity:0.65;"}">${h.installed ? "Installato" : "Non trovato"}</span>
+                </div>
+                <div class="settings-opt-sub">Binario: <code>${escapeHtml(h.binary)}</code></div>
+              </button>`
+        ).join("")}
+          </div>
+        </div>
+      `;
       } else if (tab === "devices") {
         const snap = getSnapshot();
         const activeItems = (snap?.bubbles || []).filter(
           (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
         );
+        const mountedVols = (desktopStore.volumes || []).filter((v) => v.mounted);
         bodyHtml = `
         <div class="settings-section">
           <div class="settings-sec-label"><span>Unit\xE0 USB &amp; Archiviazione esterna (udisks2)</span></div>
-          <div class="sys-device-row" style="padding:11px 13px;">
-            <div class="sys-row-main">
-              <span class="usb-icon-box">${DESKTOP_ICONS.usb}</span>
-              <div>
-                <div class="sys-row-title">${escapeHtml(usbVol.label)} (${escapeHtml(usbVol.fsType)})</div>
-                <div class="sys-row-sub">${usbVol.mounted ? `${formatBytes(usbVol.freeBytes)} liberi \xB7 ${escapeHtml(usbVol.mountPoint)}` : "Rimossa in sicurezza"}</div>
-              </div>
-            </div>
-            <div style="display:flex;gap:6px;">
-              ${usbVol.mounted ? '<button type="button" class="btn" id="settings-usb-open">Apri in File</button>' : ""}
-              <button type="button" class="btn" id="settings-usb-toggle">${usbVol.mounted ? "\u23CF Espelli" : "Collega"}</button>
-            </div>
-          </div>
+          ${mountedVols.length ? mountedVols.map(
+          (vol) => `
+              <div class="sys-device-row" style="padding:11px 13px;">
+                <div class="sys-row-main">
+                  <span class="usb-icon-box">${DESKTOP_ICONS.usb}</span>
+                  <div>
+                    <div class="sys-row-title">${escapeHtml(vol.label)} (${escapeHtml(vol.fsType || "USB")})</div>
+                    <div class="sys-row-sub">${formatBytes(vol.freeBytes)} liberi \xB7 ${escapeHtml(vol.mountPoint)}</div>
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn" data-usb-open="${escapeHtml(vol.mountPoint)}">Apri in File</button>
+                  <button type="button" class="btn" data-usb-eject="${escapeHtml(vol.id)}">\u23CF Espelli</button>
+                </div>
+              </div>`
+        ).join("") : '<div style="font-size:12.5px;color:var(--text-secondary);padding:6px 2px;">Nessuna unit\xE0 USB montata.</div>'}
         </div>
 
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Dispositivi sincronizzati</span></div>
-          <div class="sys-row-list">
-            <div class="sys-device-row"><span class="sys-row-title">Questo computer</span><span class="sys-pill-state" style="color:#7dfce0;">In uso</span></div>
-            <div class="sys-device-row"><span class="sys-row-title">Telefono \xB7 Chiamate, messaggi e fotocamera</span><span class="sys-pill-state">Collegato</span></div>
-            <div class="sys-device-row"><span class="sys-row-title">Portatile studio</span><span class="sys-pill-state">In standby</span></div>
-          </div>
-        </div>
-
-        <div class="settings-section">
-          <div class="settings-sec-label"><span>Attivit\xE0 con permessi attivi (${activeItems.length})</span></div>
-          <button type="button" class="btn btn-pop" id="settings-revoke-btn" style="align-self:flex-start;">Sospendi tutti gli accessi automatici</button>
+          <div class="settings-sec-label"><span>Attivit\xE0 con permessi AI attivi (${activeItems.length})</span></div>
+          <button type="button" class="btn btn-pop" id="settings-revoke-btn" style="align-self:flex-start;">Revoca tutti i lease AI</button>
         </div>
       `;
       } else {
+        const appList = (desktopStore.installedApps?.length ? desktopStore.installedApps : NATIVE_APP_CATALOG.filter((a) => a.id !== "settings")).map((app) => ({
+          id: app.app_id || app.id,
+          name: app.name,
+          badge: app.supports_mcp ? "Wayland \xB7 MCP" : app.badge || "Wayland",
+          summary: app.summary || ""
+        }));
         bodyHtml = `
         <div class="settings-section">
-          <div class="settings-sec-label"><span>Applicazioni Wayland native (cosmic-comp)</span></div>
+          <div class="settings-sec-label"><span>Applicazioni Wayland native (${appList.length})</span></div>
           <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-            MinOS avvia le vere applicazioni native su <code>cosmic-comp</code> condividendo tema, accento e sfocatura COSMIC, mentre l\u2019agente opera via MCP o POSIX.
+            MinOS avvia le applicazioni native su <code>cosmic-comp</code> condividendo tema, accento e sfocatura COSMIC.
           </div>
           <div class="settings-grid-2">
-            ${NATIVE_APP_CATALOG.filter((a) => a.id !== "settings").map(
+            ${appList.map(
           (app) => `
               <button type="button" class="settings-card-opt" data-launch-native="${escapeHtml(app.id)}">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -9874,6 +9813,7 @@ ${cmdOut}minos$ `;
       const tabTitles = {
         appearance: "Aspetto e Stile",
         layout: "Disposizione e Viste",
+        harness: "AI Harness",
         devices: "Dispositivi e USB",
         apps: "Applicazioni Native"
       };
@@ -9883,6 +9823,7 @@ ${cmdOut}minos$ `;
           <div class="settings-brand">Impostazioni MinOS</div>
           <button type="button" class="settings-nav-btn ${tab === "appearance" ? "active" : ""}" data-stab="appearance">${DESKTOP_ICONS.sliders}<span>Aspetto e Stile</span></button>
           <button type="button" class="settings-nav-btn ${tab === "layout" ? "active" : ""}" data-stab="layout">${DESKTOP_ICONS.grid}<span>Disposizione</span></button>
+          <button type="button" class="settings-nav-btn ${tab === "harness" ? "active" : ""}" data-stab="harness">${DESKTOP_ICONS.sparkles}<span>AI Harness</span></button>
           <button type="button" class="settings-nav-btn ${tab === "devices" ? "active" : ""}" data-stab="devices">${DESKTOP_ICONS.usb}<span>Dispositivi &amp; USB</span></button>
           <button type="button" class="settings-nav-btn ${tab === "apps" ? "active" : ""}" data-stab="apps">${DESKTOP_ICONS.window}<span>Applicazioni</span></button>
         </aside>
@@ -9967,31 +9908,39 @@ ${cmdOut}minos$ `;
           resetOriginalOrganicUi().then(renderSettingsSheet);
         };
       }
-      const usbOpen = settingsBackdropEl.querySelector("#settings-usb-open");
-      if (usbOpen) {
-        usbOpen.onclick = () => {
-          closeSettings();
-          launchNativeAppInActiveActivity("cosmic-files", usbVol.mountPoint, "split_detail");
+      settingsBackdropEl.querySelectorAll("[data-set-harness]").forEach((b) => {
+        b.onclick = () => {
+          const harness = b.dataset.setHarness;
+          rpc.call("minosd.harness.switch", { harness }).then(() => {
+            desktopStore.defaultHarness = harness;
+            showToast(`Harness predefinito: ${harness}`);
+            renderSettingsSheet();
+          }).catch((err) => showToast(`Errore cambio harness: ${err?.message || err}`));
         };
-      }
-      const usbToggle = settingsBackdropEl.querySelector("#settings-usb-toggle");
-      if (usbToggle) {
-        usbToggle.onclick = () => {
-          if (usbVol.mounted) {
-            rpc.call("minosd.usb.eject", { volume_id: usbVol.id }).catch(() => {
-            });
-            ejectUsbVolumeLocal(desktopStore, usbVol.id);
-            showToast(`${usbVol.label} rimossa in sicurezza`);
-          } else {
-            mountUsbVolumeLocal(desktopStore, usbVol.id);
-            showToast(`${usbVol.label} collegata`);
-          }
+      });
+      settingsBackdropEl.querySelectorAll("[data-usb-open]").forEach((b) => {
+        b.onclick = () => {
+          closeSettings();
+          launchNativeAppInActiveActivity("cosmic-files", b.dataset.usbOpen, "split_detail");
+        };
+      });
+      settingsBackdropEl.querySelectorAll("[data-usb-eject]").forEach((b) => {
+        b.onclick = () => {
+          const vid = b.dataset.usbEject;
+          rpc.call("minosd.usb.eject", { volume_id: vid }).catch(() => {
+          });
+          ejectUsbVolumeLocal(desktopStore, vid);
+          showToast("Unit\xE0 rimossa in sicurezza");
           renderUsbPill();
           renderSettingsSheet();
         };
-      }
+      });
       const revBtn = settingsBackdropEl.querySelector("#settings-revoke-btn");
-      if (revBtn) revBtn.onclick = () => showToast("Accessi automatici sospesi");
+      if (revBtn) {
+        revBtn.onclick = () => {
+          rpc.call("minosd.lease.panic_revoke", {}).then(() => showToast("Tutti i lease AI sono stati revocati")).catch((err) => showToast(`Revoca fallita: ${err?.message || err}`));
+        };
+      }
       settingsBackdropEl.querySelectorAll("[data-launch-native]").forEach((b) => {
         b.onclick = () => {
           closeSettings();
@@ -10023,19 +9972,43 @@ ${cmdOut}minos$ `;
     }
     function renderCalendarDrawer() {
       if (!calendarDrawerEl) return;
-      const selDate = desktopStore.selectedCalendarDate || "2026-12-20";
-      const selDayNum = Number(selDate.split("-")[2]) || 20;
-      const evDays = new Set(desktopStore.calendarEvents.map((e) => Number(e.date.split("-")[2])));
+      const now = /* @__PURE__ */ new Date();
+      const year = now.getFullYear();
+      const month = now.getMonth();
+      const todayNum = now.getDate();
+      const monthNames = [
+        "Gennaio",
+        "Febbraio",
+        "Marzo",
+        "Aprile",
+        "Maggio",
+        "Giugno",
+        "Luglio",
+        "Agosto",
+        "Settembre",
+        "Ottobre",
+        "Novembre",
+        "Dicembre"
+      ];
+      const todayIso = `${year}-${String(month + 1).padStart(2, "0")}-${String(todayNum).padStart(2, "0")}`;
+      const selDate = desktopStore.selectedCalendarDate || todayIso;
+      const selDayNum = Number(selDate.split("-")[2]) || todayNum;
+      const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}-`;
+      const evDays = new Set(
+        desktopStore.calendarEvents.filter((e) => e.date.startsWith(monthPrefix)).map((e) => Number(e.date.split("-")[2]))
+      );
       const dayEvents = desktopStore.calendarEvents.filter((e) => e.date === selDate);
       const unreadAlerts = totalUnreadSystemAlerts(desktopStore);
       const alerts = desktopStore.systemAlerts || [];
       const dows = ["L", "M", "M", "G", "V", "S", "D"];
-      const cells = ["<span></span>"];
-      for (let d = 1; d <= 31; d++) {
-        const iso = `2026-12-${String(d).padStart(2, "0")}`;
+      const firstDow = (new Date(year, month, 1).getDay() + 6) % 7;
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const cells = Array.from({ length: firstDow }, () => "<span></span>");
+      for (let d = 1; d <= daysInMonth; d++) {
+        const iso = `${monthPrefix}${String(d).padStart(2, "0")}`;
         const cls = [
           "cal-day",
-          d === 20 ? "is-today" : "",
+          d === todayNum ? "is-today" : "",
           iso === selDate ? "is-selected" : "",
           evDays.has(d) ? "has-ev" : ""
         ].filter(Boolean).join(" ");
@@ -10043,8 +10016,8 @@ ${cmdOut}minos$ `;
       }
       calendarDrawerEl.innerHTML = `
       <div class="sys-pop-label">
-        <span>Dicembre 2026</span>
-        <span>${selDayNum === 20 ? "Oggi \xB7 Domenica 20" : `${selDayNum} Dicembre`}</span>
+        <span>${monthNames[month]} ${year}</span>
+        <span>${selDate === todayIso ? `Oggi \xB7 ${todayNum} ${monthNames[month]}` : `${selDayNum} ${monthNames[month]}`}</span>
       </div>
       <div class="cal-mini-grid">
         ${dows.map((w) => `<span class="cal-dow">${w}</span>`).join("")}
@@ -10100,7 +10073,7 @@ ${cmdOut}minos$ `;
         b.onclick = () => {
           const ev = desktopStore.calendarEvents.find((x) => x.id === b.dataset.joinCall);
           closeCalendarDrawer();
-          launchNativeAppInActiveActivity("chromium", ev?.url || "https://meet.jit.si/minos-call", "split_detail");
+          if (ev?.url) launchNativeAppInActiveActivity("firefox", ev.url, "split_detail");
         };
       });
       const clearAlertsBtn = calendarDrawerEl.querySelector("#cal-clear-alerts");
@@ -10155,8 +10128,8 @@ ${cmdOut}minos$ `;
       const missed = desktopStore.callLogs.filter((c) => c.kind === "missed");
       commsPopoverEl.innerHTML = `
       <div class="sys-pop-label">
-        <span>Persone \xB7 Chat &amp; Chiamate</span>
-        <span>Telefono collegato</span>
+        <span>Messaggi e chiamate</span>
+        <span>${desktopStore.commsThreads.length ? `${desktopStore.commsThreads.length} chat` : "Nessun canale attivo"}</span>
       </div>
       ${missed.length ? `<div class="sys-device-row" style="border-color:rgba(251,113,133,0.35);background:rgba(244,63,94,0.09);">
               <div>
@@ -10166,7 +10139,7 @@ ${cmdOut}minos$ `;
               <button type="button" class="btn btn-primary" data-call-back="${escapeHtml(missed[0].contact)}" style="padding:4px 10px;font-size:11.5px;">Richiama</button>
             </div>` : ""}
       <div class="sys-row-list">
-        ${desktopStore.commsThreads.map((th) => {
+        ${desktopStore.commsThreads.length ? desktopStore.commsThreads.map((th) => {
         const last = th.messages[th.messages.length - 1];
         return `
             <div class="comms-thread-item">
@@ -10186,7 +10159,7 @@ ${cmdOut}minos$ `;
                 <button type="button" class="btn btn-primary" data-reply-send="${escapeHtml(th.id)}" style="padding:5px 10px;font-size:11.5px;">Invia</button>
               </div>
             </div>`;
-      }).join("")}
+      }).join("") : '<div style="font-size:12px;color:var(--text-secondary);padding:6px 2px;">Nessun messaggio recente. Collega un telefono tramite UXP per ricevere chat e chiamate.</div>'}
       </div>
     `;
       commsPopoverEl.querySelectorAll("[data-call-back]").forEach((b) => {
@@ -10205,7 +10178,7 @@ ${cmdOut}minos$ `;
           if (th) th.unread = 0;
           updateCommsBadge();
           closeCommsPopover();
-          launchNativeAppInActiveActivity("chromium", th?.appUrl || "https://web.whatsapp.com", "split_detail");
+          launchNativeAppInActiveActivity("firefox", th?.appUrl || "https://web.whatsapp.com", "split_detail");
         };
       });
       commsPopoverEl.querySelectorAll("[data-reply-send]").forEach((b) => {
@@ -10418,7 +10391,7 @@ ${cmdOut}minos$ `;
 
         <div class="native-window-viewport">
           <div class="native-win-status">
-            ${appSession.spawn_mode === "wayland_spawned" ? `Finestra Wayland attiva su cosmic-comp \xB7 PID ${escapeHtml(appSession.pid)}` : `Area finestra Wayland gestita da cosmic-comp`}
+            ${appSession.spawn_mode === "wayland_spawned" ? `Finestra Wayland attiva su cosmic-comp \xB7 PID ${escapeHtml(appSession.pid)}` : String(appSession.spawn_mode || "").startsWith("spawn_failed:") ? `Errore avvio applicazione: ${escapeHtml(appSession.spawn_mode.slice("spawn_failed:".length).trim())}` : `Area finestra Wayland gestita da cosmic-comp`}
           </div>
           <div class="native-win-cmd"><code>${escapeHtml(cmdPreview)}</code></div>
           <div class="native-win-meta">
@@ -10494,7 +10467,7 @@ ${cmdOut}minos$ `;
     };
   }
 
-  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/app.js
+  // apps/agentshell/src/app.js
   var ICONS = {
     briefcase: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2.5"/><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3h3A2.5 2.5 0 0 1 16 5.5V7"/><line x1="3" y1="12.5" x2="21" y2="12.5"/></svg>`,
     search: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.8"/><line x1="16.2" y1="16.2" x2="20.5" y2="20.5"/></svg>`,
@@ -10512,197 +10485,94 @@ ${cmdOut}minos$ `;
     { color: [0.46, 0.44, 0.95], colorHex: "#7c78f6", glowHex: "#3b2e7e", icon: "plus", preview: "none" }
   ];
   var createRooms = () => ({
-    workspace: {
-      id: "workspace",
-      name: "Workspace",
-      meta: "3 incarichi \xB7 1 in pausa",
-      liveTitle: "In lavorazione\u2026",
-      liveSub: "Incrocio Teams e Mail di Davide",
+    general: {
+      id: "general",
+      name: "Home",
+      meta: "Spazio principale",
+      liveTitle: "In ascolto\u2026",
+      liveSub: "Pronto per lavorare",
       callout: "Torni esattamente\ndove avevi lasciato.",
       inspiration: {
-        title: "In coda",
-        body: "Promemoria: \u201Canalizza report vocali\u201D.",
-        btn: "Avvia in background",
+        title: "Spazio pronto",
+        body: "Scrivi nella barra in basso o apri un\u2019applicazione nativa.",
+        btn: "Apri Terminale",
         launched: false,
-        targetId: "report-vocali"
+        targetId: null
       },
       bubbles: [
         {
-          id: "email-davide",
-          aliases: ["davide", "email-davide"],
+          id: "main-workspace",
+          aliases: ["home", "main"],
           slot: 0,
-          title: "Email Davide",
+          title: "Spazio attivo",
           status: "active",
           statusLabel: "Attivo",
-          icon: "mail",
+          icon: "briefcase",
           color: [0.388, 0.816, 0.875],
           colorHex: "#63d0df",
           glowHex: "#63d0df",
-          focus: 45,
-          progress: 0.68,
+          focus: 60,
+          progress: 0.25,
           preview: "window",
           popped: false,
-          summary: "Conversazione unificata tra Teams e posta + PDF e budget collegati.",
-          defaultView: "emails",
-          emails: [
-            {
-              id: "e1",
-              sender: "Davide R.",
-              source: "Mail \xB7 14:18",
-              subject: "Re: Budget Q4 & deck QueryEngine v3",
-              snippet: "Ti ho allegato il PDF aggiornato: controlli la riga storage prima di gioved\xEC?",
-              unread: true,
-              draft: "Ciao Davide, confermo gioved\xEC mattina. Sul PDF ho evidenziato la riga storage e aggiunto il confronto latenza di QueryEngine."
-            },
-            {
-              id: "e2",
-              sender: "Davide R.",
-              source: "Teams \xB7 14:12",
-              subject: "Conferma veloce su QueryEngine",
-              snippet: "\u201CMi confermi se il deck va fuori entro gioved\xEC cos\xEC avviso il cliente?\u201D",
-              unread: true,
-              draft: "S\xEC, ti confermo: chiudiamo tutto oggi pomeriggio."
-            },
-            {
-              id: "e3",
-              sender: "Marta B.",
-              source: "Mail \xB7 11:42",
-              subject: "Report vocale riunione fornitori",
-              snippet: "Qui trovi la sintesi dei 3 punti aperti da inserire nel riepilogo settimanale.",
-              unread: false,
-              draft: "Grazie Marta, l\u2019ho gi\xE0 collegato alla bozza di gioved\xEC."
-            }
-          ],
-          todos: [
-            { id: "t1", title: "Confermare invio deck QueryEngine entro gioved\xEC", meta: "Chiesto sia su Teams che via Mail", done: true, progress: 1 },
-            { id: "t2", title: "Verificare voce Storage nel PDF Budget Q4", meta: "Segnalato come scostamento +14%", done: false, progress: 0.55 },
-            { id: "t3", title: "Inviare risposta unica a Davide", meta: "Bozza pronta nella vista \u201CUltime email\u201D", done: false, progress: 0.8 }
-          ],
-          chart: {
-            title: "Andamento costi infrastruttura Q4",
-            subtitle: "Vista generata dai numeri del PDF di Davide",
-            unit: "\u20ACk",
-            labels: ["Set", "Ott", "Nov", "Dic", "Gen*", "Feb*"],
-            seriesA: { name: "Attuale", data: [14, 16, 18, 22, 24, 26], color: "#2ef2b8" },
-            seriesB: { name: "Ottimizzato", data: [14, 15, 14, 15, 13, 12], color: "#4f9cff" }
-          },
-          pdf: {
-            filename: "Budget_Q4_v3.pdf",
-            size: "4.8 MB \xB7 4 pagine",
-            compressedSize: "1.1 MB \xB7 3 pagine",
-            rows: [
-              { label: "Compute nodi core", val: "\u20AC 11.400", highlight: false },
-              { label: "Storage replica & backup", val: "\u20AC 6.900 (+14%)", highlight: true },
-              { label: "Rete & traffico CDN", val: "\u20AC 3.700", highlight: false }
-            ],
-            total: "\u20AC 22.000"
-          }
+          summary: "Attivit\xE0 principale collegata al tuo harness AI e alle app Wayland.",
+          defaultView: "todo",
+          todos: []
         },
         {
-          id: "query-engine",
-          aliases: ["query-engine"],
+          id: "research",
+          aliases: ["ricerca"],
           slot: 1,
-          title: "QueryEngine",
+          title: "Ricerca",
           status: "background",
           statusLabel: "In background",
           icon: "search",
           color: [0.31, 0.61, 1],
           colorHex: "#4f9cff",
           glowHex: "#8b5cf6",
-          focus: 30,
-          progress: 0.44,
+          focus: 25,
+          progress: 0.1,
           preview: "search",
           popped: false,
-          summary: "Stiamo chiudendo il benchmark tra due motori di ricerca semantica.",
+          summary: "Spazio dedicato a ricerche, note e documentazione.",
           defaultView: "todo",
-          todos: [
-            { id: "s1", title: "X \xB7 Benchmark latenza su query lunghe (fatto 2/3)", meta: "Opzione B pi\xF9 veloce del 34% sui casi reali", done: false, progress: 0.66 },
-            { id: "s2", title: "Y \xB7 Validare costi indicizzazione mensile", meta: "Stima pronta tra ~6 minuti", done: false, progress: 0.35 },
-            { id: "s3", title: "Z \xB7 Preparare 3 slide di sintesi per Davide", meta: "Si aggiorna appena finisce il test X", done: false, progress: 0.1 },
-            { id: "s4", title: "Raccolta log errori settimana scorsa", meta: "Completata stamattina senza anomalie critiche", done: true, progress: 1 }
-          ],
-          chart: {
-            title: "Confronto latenza media (ms)",
-            subtitle: "Opzione A vs Opzione B su 500 query reali",
-            unit: "ms",
-            labels: ["10", "50", "100", "200", "500", "1k"],
-            seriesA: { name: "Opzione B", data: [42, 48, 54, 62, 74, 88], color: "#4f9cff" },
-            seriesB: { name: "Opzione A", data: [58, 72, 91, 118, 134, 152], color: "#a78bfa" }
-          },
-          emails: [
-            {
-              id: "sb1",
-              sender: "Nota vocale",
-              source: "13:50",
-              subject: "Priorit\xE0 prima della call",
-              snippet: "\u201CVerifica latenza tra opzione A e B prima di rispondere a Davide.\u201D",
-              unread: false,
-              draft: "Appena chiude il test 3/3 allego il grafico direttamente alla bozza per Davide."
-            }
-          ]
+          todos: []
         },
         {
-          id: "report-vocali",
-          aliases: ["idea", "report-vocali"],
+          id: "notes",
+          aliases: ["idee", "note"],
           slot: 2,
-          title: "Report vocali",
+          title: "Note",
           status: "parked",
-          statusLabel: "Parcheggiata",
+          statusLabel: "Pronto",
           icon: "bulb",
           color: [0.98, 0.72, 0.24],
           colorHex: "#fbbf24",
           glowHex: "#f472b6",
-          focus: 10,
-          progress: 0.16,
+          focus: 15,
+          progress: 0.05,
           preview: "graph",
           popped: false,
-          summary: "Idea salvata: trasformare vocali lunghi in decisioni immediate.",
+          summary: "Appunti rapidi e bozze.",
           defaultView: "todo",
-          todos: [
-            { id: "i1", title: "Raggruppare gli ultimi 6 vocali non trascritti", meta: "Pronto ad avviarsi in background", done: false, progress: 0.2 },
-            { id: "i2", title: "Estrarre solo decisioni e scadenze", meta: "Formato elenco ultra-compatto", done: false, progress: 0.05 }
-          ],
-          chart: {
-            title: "Tempo risparmiato sui vocali (min/giorno)",
-            subtitle: "Stima basata sulla tua ultima settimana",
-            unit: "m",
-            labels: ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab"],
-            seriesA: { name: "Con sintesi", data: [4, 5, 3, 6, 4, 2], color: "#fbbf24" },
-            seriesB: { name: "Ascolto pieno", data: [24, 31, 18, 38, 29, 12], color: "#f472b6" }
-          }
+          todos: []
         },
         {
-          id: "indexer",
-          aliases: ["indexer"],
+          id: "slot-3",
           slot: 3,
-          title: "Indexer",
-          status: "paused",
-          statusLabel: "In pausa",
-          icon: "layers",
+          title: "Nuova attivit\xE0",
+          status: "empty",
+          statusLabel: "Disponibile",
+          icon: "plus",
           color: [0.64, 0.9, 0.26],
           colorHex: "#a3e635",
           glowHex: "#6366f1",
-          focus: 15,
-          progress: 0.34,
-          preview: "list",
+          focus: 0,
+          progress: 0,
+          preview: "none",
           popped: false,
-          summary: "Schede browser e ticket team fusi insieme senza disperdersi.",
-          defaultView: "todo",
-          todos: [
-            { id: "w1", title: "Verificare conferma bancaria fattura clienti", meta: "Promemoria morbido alle 17:30", done: false, progress: 0.4 },
-            { id: "w2", title: "Chiudere 2 schede duplicate sul portale", meta: "Archiviabili al volo", done: false, progress: 0.15 }
-          ],
-          pdf: {
-            filename: "Fattura_Indexer_042.pdf",
-            size: "2.1 MB \xB7 2 pagine",
-            compressedSize: "0.6 MB \xB7 1 pagina",
-            rows: [
-              { label: "Canone piattaforma Q4", val: "\u20AC 4.200", highlight: false },
-              { label: "Modulo integrazioni extra", val: "\u20AC 950", highlight: true },
-              { label: "IVA 22%", val: "\u20AC 1.133", highlight: false }
-            ],
-            total: "\u20AC 6.283"
-          }
+          isEmpty: true,
+          summary: "Spazio libero per una nuova attivit\xE0."
         },
         {
           id: "altro",
@@ -10719,115 +10589,98 @@ ${cmdOut}minos$ `;
           preview: "none",
           popped: false,
           isEmpty: true,
-          summary: "Spazio libero per un nuovo incarico."
+          summary: "Spazio libero per una nuova attivit\xE0."
         }
       ]
     },
-    lavoro: {
-      id: "lavoro",
+    work: {
+      id: "work",
       name: "Lavoro",
-      meta: "Architettura & API",
-      liveTitle: "In lavorazione\u2026",
-      liveSub: "Confronto 2 opzioni API",
+      meta: "Progetti & Codice",
+      liveTitle: "In ascolto\u2026",
+      liveSub: "Ambiente di lavoro pronto",
       callout: "Torni esattamente\ndove avevi lasciato.",
       inspiration: {
-        title: "Ispirazione salvata",
-        body: "Nuova idea: \u201Canalizza report vocali\u201D.",
-        btn: "Avvia ricerca in background",
+        title: "Ambiente di lavoro",
+        body: "Avvia un progetto o apri il terminale nativo.",
+        btn: "Apri Terminale",
         launched: false,
-        targetId: "idea-lavoro"
+        targetId: null
       },
       bubbles: [
         {
-          id: "minos-fabric",
-          aliases: ["lav-core", "minos-fabric"],
+          id: "work-core",
+          aliases: ["lavoro", "work"],
           slot: 0,
-          title: "Lavoro",
+          title: "Progetto",
           status: "active",
           statusLabel: "Attivo",
           icon: "briefcase",
           color: [0.16, 0.95, 0.74],
           colorHex: "#2ef2b8",
           glowHex: "#22d3ee",
-          focus: 45,
-          progress: 0.76,
+          focus: 60,
+          progress: 0.2,
           preview: "window",
           popped: false,
-          summary: "Sessione attiva pronta a riprendere esattamente dall\u2019ultimo punto.",
+          summary: "Sessione attiva collegata ai tuoi strumenti locali.",
           defaultView: "todo",
-          todos: [
-            { id: "l1", title: "Scegliere architettura API tra opzione A e B", meta: "Sintesi comparativa pronta", done: false, progress: 0.6 },
-            { id: "l2", title: "Condividere documento finale", meta: "In attesa di conferma", done: false, progress: 0.25 }
-          ],
-          chart: {
-            title: "Throughput API stimato",
-            subtitle: "Richieste/sec sotto carico",
-            unit: "rps",
-            labels: ["100", "250", "500", "1k", "2k", "4k"],
-            seriesA: { name: "Nuova API", data: [120, 290, 560, 1080, 1980, 3420], color: "#2ef2b8" },
-            seriesB: { name: "Attuale", data: [110, 240, 420, 740, 1120, 1480], color: "#4f9cff" }
-          }
+          todos: []
         },
         {
-          id: "cosmic-hud",
-          aliases: ["ricerca-x", "cosmic-hud"],
+          id: "work-docs",
           slot: 1,
-          title: "Ricerca X",
+          title: "Documenti",
           status: "background",
-          statusLabel: "In background",
-          icon: "search",
+          statusLabel: "Pronto",
+          icon: "layers",
           color: [0.32, 0.58, 1],
           colorHex: "#4f9cff",
           glowHex: "#8b5cf6",
-          focus: 25,
-          progress: 0.42,
-          preview: "search",
-          popped: false,
-          summary: "Raccolta fonti e sintesi comparativa attiva in sottofondo.",
-          defaultView: "todo",
-          todos: [{ id: "rx1", title: "Sintesi fonti raccolte (4/6)", meta: "Aggiornamento continuo", done: false, progress: 0.66 }]
-        },
-        {
-          id: "idea-lavoro",
-          slot: 2,
-          title: "Idea",
-          status: "parked",
-          statusLabel: "Parcheggiata",
-          icon: "bulb",
-          color: [0.99, 0.73, 0.22],
-          colorHex: "#fbbf24",
-          glowHex: "#f472b6",
-          focus: 10,
-          progress: 0.14,
-          preview: "graph",
-          popped: false,
-          summary: "Idea salvata pronta da avviare in background.",
-          defaultView: "todo",
-          todos: [{ id: "il1", title: "Analizza report vocali settimanali", meta: "In coda", done: false, progress: 0.1 }]
-        },
-        {
-          id: "mail-lav",
-          slot: 3,
-          title: "Mail",
-          status: "paused",
-          statusLabel: "In pausa",
-          icon: "mail",
-          color: [0.64, 0.89, 0.28],
-          colorHex: "#a3e635",
-          glowHex: "#6366f1",
-          focus: 20,
-          progress: 0.31,
+          focus: 40,
+          progress: 0.1,
           preview: "list",
           popped: false,
-          summary: "Due filoni prioritari raggruppati insieme senza rumore.",
-          defaultView: "emails",
-          emails: [
-            { id: "ml1", sender: "Team Prodotto", source: "Mail \xB7 13:20", subject: "Conferma meeting gioved\xEC", snippet: "Confermato alle 10:30.", unread: true, draft: "Perfetto, ci sono." },
-            { id: "ml2", sender: "Amministrazione", source: "Mail \xB7 10:05", subject: "Fattura fornitore #19", snippet: "In attesa di ok finale.", unread: false, draft: "Ok, procedere al pagamento." }
-          ]
+          summary: "Documenti e specifiche.",
+          defaultView: "todo",
+          todos: []
         },
         {
-          id: "altro-lav",
+          id: "work-slot-2",
+          slot: 2,
+          title: "Altro",
+          status: "empty",
+          statusLabel: "Disponibile",
+          icon: "plus",
+          color: [0.46, 0.44, 0.95],
+          colorHex: "#7c78f6",
+          glowHex: "#3b2e7e",
+          focus: 0,
+          progress: 0,
+          preview: "none",
+          popped: false,
+          isEmpty: true,
+          summary: "Aggiungi una nuova attivit\xE0."
+        },
+        {
+          id: "work-slot-3",
+          slot: 3,
+          title: "Altro",
+          status: "empty",
+          statusLabel: "Disponibile",
+          icon: "plus",
+          color: [0.46, 0.44, 0.95],
+          colorHex: "#7c78f6",
+          glowHex: "#3b2e7e",
+          focus: 0,
+          progress: 0,
+          preview: "none",
+          popped: false,
+          isEmpty: true,
+          summary: "Aggiungi una nuova attivit\xE0."
+        },
+        {
+          id: "work-slot-4",
           slot: 4,
           title: "Altro",
           status: "empty",
@@ -10845,96 +10698,93 @@ ${cmdOut}minos$ `;
         }
       ]
     },
-    personale: {
-      id: "personale",
+    personal: {
+      id: "personal",
       name: "Personale",
-      meta: "2 incarichi attivi",
+      meta: "Spazio personale",
       liveTitle: "In ascolto\u2026",
       liveSub: "Zero notifiche urgenti",
       callout: "Tutto calmo:\ndedicati a ci\xF2 che conta.",
       inspiration: {
-        title: "Idea della sera",
-        body: "Raccogli voli economici per il weekend.",
-        btn: "Avvia in background",
+        title: "Spazio personale",
+        body: "Apri il browser o avvia una nuova nota.",
+        btn: "Apri Firefox",
         launched: false,
-        targetId: "viaggi"
+        targetId: null
       },
       bubbles: [
         {
-          id: "letture-calme",
-          aliases: ["casa", "letture-calme"],
+          id: "personal-home",
+          aliases: ["casa", "personal"],
           slot: 0,
-          title: "Casa",
+          title: "Personale",
           status: "active",
           statusLabel: "Attivo",
           icon: "briefcase",
           color: [0.16, 0.94, 0.72],
           colorHex: "#2ef2b8",
           glowHex: "#22d3ee",
-          focus: 50,
-          progress: 0.62,
+          focus: 100,
+          progress: 0.15,
           preview: "window",
           popped: false,
-          summary: "Scadenze del mese ordinate per priorit\xE0.",
+          summary: "Il tuo spazio personale.",
           defaultView: "todo",
-          todos: [{ id: "c1", title: "Archiviare ricevuta condominio", meta: "1 clic", done: false, progress: 0.5 }]
+          todos: []
         },
         {
-          id: "viaggi",
+          id: "personal-slot-1",
           slot: 1,
-          title: "Weekend",
-          status: "background",
-          statusLabel: "In background",
-          icon: "search",
-          color: [0.32, 0.6, 1],
-          colorHex: "#4f9cff",
-          glowHex: "#8b5cf6",
-          focus: 35,
-          progress: 0.38,
-          preview: "search",
-          popped: false,
-          summary: "Confronto opzioni sotto \u20AC140.",
-          defaultView: "todo",
-          todos: [{ id: "v1", title: "A/R venerd\xEC\u2013domenica \u20AC118", meta: "Miglior prezzo trovato", done: false, progress: 0.7 }]
-        },
-        {
-          id: "libri",
-          slot: 2,
-          title: "Letture",
-          status: "parked",
-          statusLabel: "Parcheggiata",
-          icon: "bulb",
-          color: [0.99, 0.73, 0.22],
-          colorHex: "#fbbf24",
-          glowHex: "#f472b6",
-          focus: 15,
-          progress: 0.22,
-          preview: "graph",
-          popped: false,
-          summary: "3 articoli salvati questa settimana.",
-          defaultView: "todo",
-          todos: [{ id: "lb1", title: "Sintesi articoli pronta in 2 min", meta: "Salvati nel flusso", done: false, progress: 0.3 }]
-        },
-        {
-          id: "amici",
-          slot: 3,
-          title: "Cena",
-          status: "paused",
-          statusLabel: "In pausa",
-          icon: "mail",
-          color: [0.64, 0.89, 0.28],
-          colorHex: "#a3e635",
-          glowHex: "#6366f1",
+          title: "Altro",
+          status: "empty",
+          statusLabel: "Disponibile",
+          icon: "plus",
+          color: [0.46, 0.44, 0.95],
+          colorHex: "#7c78f6",
+          glowHex: "#3b2e7e",
           focus: 0,
-          progress: 0.5,
-          preview: "list",
+          progress: 0,
+          preview: "none",
           popped: false,
-          summary: "4 confermati, manca solo il posto.",
-          defaultView: "todo",
-          todos: [{ id: "am1", title: "Scegliere tra centro o Navigli", meta: "Preferenza comune", done: false, progress: 0.5 }]
+          isEmpty: true,
+          summary: "Spazio libero."
         },
         {
-          id: "altro-per",
+          id: "personal-slot-2",
+          slot: 2,
+          title: "Altro",
+          status: "empty",
+          statusLabel: "Disponibile",
+          icon: "plus",
+          color: [0.46, 0.44, 0.95],
+          colorHex: "#7c78f6",
+          glowHex: "#3b2e7e",
+          focus: 0,
+          progress: 0,
+          preview: "none",
+          popped: false,
+          isEmpty: true,
+          summary: "Spazio libero."
+        },
+        {
+          id: "personal-slot-3",
+          slot: 3,
+          title: "Altro",
+          status: "empty",
+          statusLabel: "Disponibile",
+          icon: "plus",
+          color: [0.46, 0.44, 0.95],
+          colorHex: "#7c78f6",
+          glowHex: "#3b2e7e",
+          focus: 0,
+          progress: 0,
+          preview: "none",
+          popped: false,
+          isEmpty: true,
+          summary: "Spazio libero."
+        },
+        {
+          id: "personal-slot-4",
           slot: 4,
           title: "Altro",
           status: "empty",
@@ -11287,15 +11137,26 @@ ${cmdOut}minos$ `;
     let desktopSurfaces = null;
     const state = {
       rooms: createRooms(),
-      currentRoomId: "workspace",
+      currentRoomId: "general",
+      loggingOut: false,
       detailBubbleId: null,
       detailViewId: "todo",
       detailMix: 0,
       detailTargetMix: 0,
       clusterMix: 1,
-      connectivity: { wifi: true, bluetooth: true, hotspot: false, airplane: false },
-      sound: { volume: 72, muted: false, output: "speakers" },
-      selectedMailId: "e1",
+      connectivity: {
+        available: false,
+        wifi: false,
+        connected: false,
+        connection: null,
+        bluetooth: false,
+        bluetoothAvailable: false,
+        connectedBtDevices: [],
+        wifiNetworks: [],
+        airplane: false
+      },
+      sound: { available: false, volume: 70, muted: false, sinks: [] },
+      selectedMailId: null,
       pdfOpts: { compress: false, highlight: true, dropPage: false, sign: false },
       hoveredBubbleId: null,
       draggingId: null,
@@ -11330,9 +11191,7 @@ ${cmdOut}minos$ `;
       activeInteractiveCleanup: null,
       mountedInteractiveKey: null,
       log: [
-        { time: "14:18", role: "system", text: "Unificati messaggi di Davide da Teams e Mail in un\u2019unica attivit\xE0." },
-        { time: "14:21", role: "user", text: "\u201CTieni QueryEngine sotto controllo in background mentre chiudo Davide.\u201D" },
-        { time: "14:24", role: "system", text: "Selezione modello automatica attiva per le attivit\xE0 in corso." }
+        { time: nowStr(), role: "system", text: "MinOS AgentShell avviato." }
       ],
       reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       shaderPresetIdx: 0,
@@ -11367,7 +11226,7 @@ ${cmdOut}minos$ `;
       reducedMotion: state.reducedMotion,
       nowMs: performance.now()
     });
-    const currentRoom = () => state.rooms[state.currentRoomId] || state.rooms.workspace;
+    const currentRoom = () => state.rooms[state.currentRoomId] || state.rooms.general || Object.values(state.rooms)[0];
     const getBubble = (id) => currentRoom().bubbles.find((b) => b.id === id || b.aliases && b.aliases.includes(id));
     const rpc = new MinosdRpcClient();
     const rpcCallable = Object.assign((method, params) => rpc.call(method, params), {
@@ -12380,6 +12239,16 @@ ${cmdOut}minos$ `;
         desktopSurfaces?.setAppearanceMode(isOrderedMode() ? "organic" : "ordered");
       };
       roomPopover.appendChild(modeBtn);
+      const browserBtn = document.createElement("button");
+      browserBtn.type = "button";
+      browserBtn.className = "room-option";
+      browserBtn.innerHTML = `<span>Firefox</span><span class="room-option-meta">Browser</span>`;
+      browserBtn.onclick = (e) => {
+        e.stopPropagation();
+        roomPopover.classList.remove("open");
+        launchNativeAppInActiveActivity("firefox", null, "split_detail");
+      };
+      roomPopover.appendChild(browserBtn);
       const filesBtn = document.createElement("button");
       filesBtn.type = "button";
       filesBtn.className = "room-option";
@@ -12390,6 +12259,16 @@ ${cmdOut}minos$ `;
         launchNativeAppInActiveActivity("cosmic-files", null, "split_detail");
       };
       roomPopover.appendChild(filesBtn);
+      const termBtn = document.createElement("button");
+      termBtn.type = "button";
+      termBtn.className = "room-option";
+      termBtn.innerHTML = `<span>Terminale</span><span class="room-option-meta">Wayland</span>`;
+      termBtn.onclick = (e) => {
+        e.stopPropagation();
+        roomPopover.classList.remove("open");
+        launchNativeAppInActiveActivity("cosmic-term", null, "split_detail");
+      };
+      roomPopover.appendChild(termBtn);
       const settingsBtn = document.createElement("button");
       settingsBtn.type = "button";
       settingsBtn.className = "room-option";
@@ -12400,6 +12279,30 @@ ${cmdOut}minos$ `;
         desktopSurfaces?.openSettings("appearance");
       };
       roomPopover.appendChild(settingsBtn);
+      const powerDiv = document.createElement("div");
+      powerDiv.className = "popover-divider";
+      roomPopover.appendChild(powerDiv);
+      for (const [act, label, meta] of [
+        ["logout", "Esci dalla sessione", "Logout"],
+        ["suspend", "Sospendi", "Sleep"],
+        ["reboot", "Riavvia", "Reboot"],
+        ["poweroff", "Spegni", "Power"]
+      ]) {
+        const pbtn = document.createElement("button");
+        pbtn.type = "button";
+        pbtn.className = "room-option";
+        pbtn.innerHTML = `<span>${label}</span><span class="room-option-meta">${meta}</span>`;
+        pbtn.onclick = (e) => {
+          e.stopPropagation();
+          roomPopover.classList.remove("open");
+          if (act === "logout") state.loggingOut = true;
+          rpc.call("minosd.system.power", { action: act }).then(() => showToast(`${label} avviato`)).catch((err) => {
+            state.loggingOut = false;
+            showToast(`Errore: ${err?.message || err}`);
+          });
+        };
+        roomPopover.appendChild(pbtn);
+      }
       const sedBtn = document.getElementById("sediment-btn");
       const sedPop = document.getElementById("sediment-popover");
       if (state.sedimentBubbles.length > 0) {
@@ -12416,15 +12319,81 @@ ${cmdOut}minos$ `;
       }
       document.getElementById("log-feed").innerHTML = state.log.slice(-20).map((e) => `<div class="log-entry ${e.role}"><span class="log-time">${e.time}</span>${escapeHtml3(e.text)}</div>`).join("");
     }
+    async function refreshSystemStatus() {
+      try {
+        const sys = await rpc.call("minosd.system.status", {});
+        desktopStore.systemStatus = sys;
+        if (sys?.network) {
+          state.connectivity.available = Boolean(sys.network.available);
+          state.connectivity.wifi = Boolean(sys.network.wifi_enabled);
+          state.connectivity.connected = Boolean(sys.network.connected);
+          state.connectivity.connection = sys.network.connection || null;
+          state.connectivity.airplane = Boolean(sys.network.airplane);
+          state.connectivity.wifiNetworks = Array.isArray(sys.network.wifi_networks) ? sys.network.wifi_networks : [];
+        }
+        if (sys?.bluetooth) {
+          state.connectivity.bluetoothAvailable = Boolean(sys.bluetooth.available);
+          state.connectivity.bluetooth = Boolean(sys.bluetooth.powered);
+          state.connectivity.connectedBtDevices = Array.isArray(sys.bluetooth.connected_devices) ? sys.bluetooth.connected_devices : [];
+        }
+        if (sys?.audio) {
+          state.sound.available = Boolean(sys.audio.available);
+          if (typeof sys.audio.volume_pct === "number") state.sound.volume = sys.audio.volume_pct;
+          state.sound.muted = Boolean(sys.audio.muted);
+          state.sound.sinks = Array.isArray(sys.audio.sinks) ? sys.audio.sinks : [];
+        }
+        if (networkPopover?.classList.contains("open")) renderNetworkPopover();
+        if (audioPopover?.classList.contains("open")) renderAudioPopover();
+      } catch {
+      }
+    }
+    async function refreshDesktopCatalogs() {
+      try {
+        const appRes = await rpc.call("minosd.app.list", {});
+        if (Array.isArray(appRes?.apps)) {
+          desktopStore.installedApps = appRes.apps;
+        }
+      } catch {
+      }
+      try {
+        const usbRes = await rpc.call("minosd.usb.list", {});
+        if (Array.isArray(usbRes?.volumes)) {
+          desktopStore.volumes = usbRes.volumes.map((v) => ({
+            id: v.volume_id,
+            label: v.label,
+            mountPoint: v.mount_point,
+            device: v.device,
+            fsType: v.fs_type,
+            totalBytes: v.total_bytes,
+            freeBytes: v.free_bytes,
+            mounted: true,
+            fileNames: Array.isArray(v.file_names) ? v.file_names : []
+          }));
+          desktopSurfaces?.renderUsbPill();
+        }
+      } catch {
+      }
+      try {
+        const hRes = await rpc.call("minosd.harness.list", {});
+        if (Array.isArray(hRes?.harnesses)) {
+          desktopStore.harnesses = hRes.harnesses;
+          if (hRes.default_harness) desktopStore.defaultHarness = hRes.default_harness;
+        }
+      } catch {
+      }
+    }
     function renderNetworkPopover() {
       if (!networkPopover) return;
       const c = state.connectivity;
       const wifiBtn = document.getElementById("wifi-top-btn");
-      if (wifiBtn) wifiBtn.classList.toggle("is-muted", !c.wifi || c.airplane);
+      if (wifiBtn) wifiBtn.classList.toggle("is-muted", c.available && (!c.connected && !c.wifi || c.airplane));
+      const btNames = (c.connectedBtDevices || []).map((d) => d.name).filter(Boolean);
+      const wifiSub = !c.available ? "NetworkManager non rilevato" : c.airplane ? "Disattivato (Modalit\xE0 aereo)" : c.connected && c.connection ? `${c.connection} \xB7 Connesso` : c.wifi ? "Attivo \xB7 Non connesso" : "Disattivato";
+      const btSub = !c.bluetoothAvailable ? "Controller non rilevato" : c.bluetooth && !c.airplane ? btNames.length ? btNames.join(", ") : "Attivo \xB7 Nessun dispositivo" : "Disattivato";
       networkPopover.innerHTML = `
       <div class="sys-pop-label">
         <span>Connessioni</span>
-        <span>${c.airplane ? "Modalit\xE0 aereo" : c.wifi ? "Online" : "Offline"}</span>
+        <span>${!c.available ? "\u2014" : c.airplane ? "Modalit\xE0 aereo" : c.connected ? "Online" : "Offline"}</span>
       </div>
       <div class="sys-row-list">
         <button type="button" class="sys-toggle-row ${c.wifi && !c.airplane ? "is-on" : ""}" data-net="wifi">
@@ -12434,7 +12403,7 @@ ${cmdOut}minos$ `;
             </span>
             <div>
               <div class="sys-row-title">Wi-Fi</div>
-              <div class="sys-row-sub">${c.wifi && !c.airplane ? "Casa Fibra \xB7 Connesso" : "Disattivato"}</div>
+              <div class="sys-row-sub">${escapeHtml3(wifiSub)}</div>
             </div>
           </div>
           <span class="sys-pill-state">${c.wifi && !c.airplane ? "Attivo" : "Spento"}</span>
@@ -12447,23 +12416,10 @@ ${cmdOut}minos$ `;
             </span>
             <div>
               <div class="sys-row-title">Bluetooth</div>
-              <div class="sys-row-sub">${c.bluetooth && !c.airplane ? "Cuffie &amp; Tastiera collegati" : "Disattivato"}</div>
+              <div class="sys-row-sub">${escapeHtml3(btSub)}</div>
             </div>
           </div>
-          <span class="sys-pill-state">${c.bluetooth && !c.airplane ? "2 attivi" : "Spento"}</span>
-        </button>
-
-        <button type="button" class="sys-toggle-row ${c.hotspot && !c.airplane ? "is-on" : ""}" data-net="hotspot">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Hotspot personale</div>
-              <div class="sys-row-sub">${c.hotspot && !c.airplane ? "Condiviso dal telefono" : "Pronto su richiesta"}</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">${c.hotspot && !c.airplane ? "Attivo" : "Auto"}</span>
+          <span class="sys-pill-state">${c.bluetooth && !c.airplane ? btNames.length ? `${btNames.length} attivi` : "Attivo" : "Spento"}</span>
         </button>
 
         <button type="button" class="sys-toggle-row ${c.airplane ? "is-on" : ""}" data-net="airplane">
@@ -12479,17 +12435,54 @@ ${cmdOut}minos$ `;
           <span class="sys-pill-state">${c.airplane ? "Attiva" : "Spenta"}</span>
         </button>
       </div>
+      ${c.wifi && !c.airplane && c.wifiNetworks?.length ? `<div class="popover-divider"></div>
+             <div class="sys-pop-label"><span>Reti Wi-Fi</span></div>
+             <div class="sys-row-list">
+               ${c.wifiNetworks.slice(0, 5).map(
+        (n) => `
+                 <button type="button" class="sys-toggle-row ${n.active ? "is-on" : ""}" data-wifi-ssid="${escapeHtml3(n.ssid)}">
+                   <div>
+                     <div class="sys-row-title">${escapeHtml3(n.ssid)}</div>
+                     <div class="sys-row-sub">${escapeHtml3(n.security || "Aperta")} \xB7 ${n.signal}%</div>
+                   </div>
+                   <span class="sys-pill-state">${n.active ? "Connesso" : "Connetti"}</span>
+                 </button>`
+      ).join("")}
+             </div>` : ""}
     `;
       networkPopover.querySelectorAll("[data-net]").forEach((el2) => {
-        el2.onclick = () => {
+        el2.onclick = async () => {
           const k = el2.dataset.net;
-          if (k === "airplane") {
-            c.airplane = !c.airplane;
-          } else {
-            if (c.airplane) c.airplane = false;
-            c[k] = !c[k];
+          const action = k === "wifi" ? "wifi_toggle" : k === "bluetooth" ? "bluetooth_toggle" : "airplane_toggle";
+          try {
+            const res = await rpc.call("minosd.system.network", { action });
+            if (res?.network) {
+              c.wifi = Boolean(res.network.wifi_enabled);
+              c.connected = Boolean(res.network.connected);
+              c.connection = res.network.connection || null;
+              c.airplane = Boolean(res.network.airplane);
+              c.wifiNetworks = Array.isArray(res.network.wifi_networks) ? res.network.wifi_networks : [];
+            }
+            if (res?.bluetooth) {
+              c.bluetooth = Boolean(res.bluetooth.powered);
+              c.connectedBtDevices = Array.isArray(res.bluetooth.connected_devices) ? res.bluetooth.connected_devices : [];
+            }
+            renderNetworkPopover();
+          } catch (err) {
+            showToast(`Errore rete: ${err?.message || err}`);
           }
-          renderNetworkPopover();
+        };
+      });
+      networkPopover.querySelectorAll("[data-wifi-ssid]").forEach((el2) => {
+        el2.onclick = async () => {
+          const ssid = el2.dataset.wifiSsid;
+          try {
+            await rpc.call("minosd.system.network", { action: "wifi_connect", ssid });
+            showToast(`Connesso a ${ssid}`);
+            refreshSystemStatus();
+          } catch (err) {
+            showToast(`Connessione a ${ssid} fallita: ${err?.message || err}`);
+          }
         };
       });
     }
@@ -12893,51 +12886,68 @@ ${cmdOut}minos$ `;
       if (audioBtn) audioBtn.classList.toggle("is-muted", s.muted || s.volume === 0);
       audioPopover.innerHTML = `
       <div class="sys-pop-label">
-        <span>Audio</span>
-        <span id="audio-vol-label">${s.muted ? "Muto" : `${s.volume}%`}</span>
+        <span>Audio (PipeWire)</span>
+        <button type="button" class="btn" id="audio-mute-btn" style="padding:2px 8px;font-size:11px;">${s.muted ? "Muto" : `${s.volume}%`}</button>
       </div>
       <input type="range" min="0" max="100" value="${s.muted ? 0 : s.volume}" class="sys-slider" id="audio-vol-slider" aria-label="Volume" />
-      <div class="sys-row-list" style="margin-top:2px;">
-        <button type="button" class="sys-toggle-row ${s.output === "speakers" ? "is-on" : ""}" data-out="speakers">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Altoparlanti computer</div>
-              <div class="sys-row-sub">Audio integrato</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">${s.output === "speakers" ? "In uso" : ""}</span>
-        </button>
-        <button type="button" class="sys-toggle-row ${s.output === "headphones" ? "is-on" : ""}" data-out="headphones">
-          <div class="sys-row-main">
-            <span class="sys-row-icon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
-            </span>
-            <div>
-              <div class="sys-row-title">Cuffie wireless</div>
-              <div class="sys-row-sub">Bluetooth</div>
-            </div>
-          </div>
-          <span class="sys-pill-state">${s.output === "headphones" ? "In uso" : ""}</span>
-        </button>
+      <div class="sys-row-list" style="margin-top:4px;">
+        ${s.sinks?.length ? s.sinks.map(
+        (sink) => `
+                <button type="button" class="sys-toggle-row ${sink.is_default ? "is-on" : ""}" data-sink-id="${sink.id}">
+                  <div class="sys-row-main">
+                    <span class="sys-row-icon">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                    </span>
+                    <div>
+                      <div class="sys-row-title">${escapeHtml3(sink.name)}</div>
+                      <div class="sys-row-sub">Uscita PipeWire #${sink.id}</div>
+                    </div>
+                  </div>
+                  <span class="sys-pill-state">${sink.is_default ? "In uso" : ""}</span>
+                </button>`
+      ).join("") : `<div style="font-size:12px;color:var(--text-secondary);padding:4px 2px;">${s.available ? "Uscita audio predefinita attiva" : "PipeWire non rilevato in questo ambiente"}</div>`}
       </div>
     `;
+      const muteBtn = audioPopover.querySelector("#audio-mute-btn");
+      if (muteBtn) {
+        muteBtn.onclick = async () => {
+          try {
+            const res = await rpc.call("minosd.system.audio", { action: "toggle_mute" });
+            if (res?.audio) {
+              s.volume = res.audio.volume_pct ?? s.volume;
+              s.muted = Boolean(res.audio.muted);
+            } else {
+              s.muted = !s.muted;
+            }
+            renderAudioPopover();
+          } catch (err) {
+            showToast(`Errore audio: ${err?.message || err}`);
+          }
+        };
+      }
       const slider = audioPopover.querySelector("#audio-vol-slider");
       if (slider) {
         slider.oninput = () => {
           s.volume = Number(slider.value);
           s.muted = s.volume === 0;
-          const lbl = audioPopover.querySelector("#audio-vol-label");
-          if (lbl) lbl.textContent = s.muted ? "Muto" : `${s.volume}%`;
+          if (muteBtn) muteBtn.textContent = s.muted ? "Muto" : `${s.volume}%`;
           if (audioBtn) audioBtn.classList.toggle("is-muted", s.muted);
         };
+        slider.onchange = () => {
+          rpc.call("minosd.system.audio", { action: "set_volume", volume_pct: Number(slider.value) }).catch(() => {
+          });
+        };
       }
-      audioPopover.querySelectorAll("[data-out]").forEach((el2) => {
-        el2.onclick = () => {
-          s.output = el2.dataset.out;
-          renderAudioPopover();
+      audioPopover.querySelectorAll("[data-sink-id]").forEach((el2) => {
+        el2.onclick = async () => {
+          const sinkId = Number(el2.dataset.sinkId);
+          try {
+            const res = await rpc.call("minosd.system.audio", { action: "set_sink", sink_id: sinkId });
+            if (res?.audio?.sinks) s.sinks = res.audio.sinks;
+            renderAudioPopover();
+          } catch (err) {
+            showToast(`Errore uscita audio: ${err?.message || err}`);
+          }
         };
       });
     }
@@ -13460,29 +13470,22 @@ ${cmdOut}minos$ `;
           spawn_process: true
         });
         appSession = res?.app || res?.app_session || res;
-      } catch {
-        const sid = `${appId}-${Date.now().toString(36)}`;
-        appSession = {
-          session_id: sid,
-          bubble_id: activity.daemonId || activity.id,
-          app_id: appId,
-          app_name: catalogEntry.name,
-          exec_program: appId,
-          exec_args: target ? [target] : [],
-          target,
-          workspace_dir: `~/Spazi/${currentRoom().name}/${activity.title}`,
-          stage_slot: stageSlot,
-          supports_mcp: Boolean(catalogEntry.supportsMcp),
-          spawn_mode: "compositor_staged",
-          pid: null
-        };
+      } catch (err) {
+        showToast(`Impossibile avviare ${catalogEntry.name}: ${err?.message || err}`);
+        return;
       }
       if (!appSession?.session_id) return;
+      if (String(appSession.spawn_mode || "").startsWith("spawn_failed:")) {
+        showToast(`Avvio di ${appSession.app_name} fallito: ${appSession.spawn_mode.slice("spawn_failed:".length).trim()}`);
+      } else if (appSession.spawn_mode === "wayland_spawned") {
+        showWhisper(`Avviata app Wayland: ${appSession.app_name}`);
+      } else {
+        showWhisper(`Aperta finestra nativa: ${appSession.app_name}`);
+      }
       const tabId = `native-${appSession.session_id}`;
       activity.nativeApps[tabId] = appSession;
       desktopSurfaces?.setFullStage(appSession.stage_slot === "full_stage");
       enterDetailMode(activity.id, tabId);
-      showWhisper(`Aperta finestra nativa: ${appSession.app_name}`);
     }
     function setNativeAppSlot(activity, sessionId, stageSlot) {
       if (!activity) return;
@@ -13665,36 +13668,39 @@ ${cmdOut}minos$ `;
       if (/(youtube|guarda video)/i.test(lower)) {
         const q = text.replace(/su\s+youtube|youtube|guarda\s+video|apri/gi, "").trim();
         const ytUrl = q ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}` : "https://www.youtube.com";
-        launchNativeAppInActiveActivity("chromium", ytUrl, "split_detail");
+        launchNativeAppInActiveActivity("firefox", ytUrl, "split_detail");
         return;
       }
-      if (/(apri browser|sito web|naviga)/i.test(lower)) {
-        launchNativeAppInActiveActivity("chromium", null, "split_detail");
+      if (/(apri browser|apri firefox|firefox|sito web|naviga)/i.test(lower)) {
+        launchNativeAppInActiveActivity("firefox", null, "split_detail");
+        return;
+      }
+      if (/(apri terminale|terminale|cosmic-term)/i.test(lower)) {
+        launchNativeAppInActiveActivity("cosmic-term", null, "split_detail");
         return;
       }
       if (/(chiavetta|usb)/i.test(lower)) {
-        if (/(copia|metti|sposta)/i.test(lower)) {
-          const fname = lower.includes("indexer") ? "Fattura_Indexer_042.pdf" : "Budget_Q4_v3.pdf";
-          desktopSurfaces?.handleUsbCopy(fname);
-          return;
-        }
         const vol = desktopStore.volumes.find((v) => v.mounted);
         launchNativeAppInActiveActivity("cosmic-files", vol?.mountPoint || null, "split_detail");
         return;
       }
-      if (/(wordcraft|scrivi documento|proposta)/i.test(lower)) {
+      if (/(wordcraft|scrivi documento)/i.test(lower)) {
         launchNativeAppInActiveActivity("wordcraft", null, "split_detail");
         return;
       }
-      if (/(photocraft|ritocca|foto)/i.test(lower)) {
+      if (/(pdfcraft)/i.test(lower)) {
+        launchNativeAppInActiveActivity("pdfcraft", null, "split_detail");
+        return;
+      }
+      if (/(photocraft)/i.test(lower)) {
         launchNativeAppInActiveActivity("photocraft", null, "split_detail");
         return;
       }
-      if (/(vectorcraft|vettoriale|diagramma svg)/i.test(lower)) {
+      if (/(vectorcraft)/i.test(lower)) {
         launchNativeAppInActiveActivity("vectorcraft", null, "split_detail");
         return;
       }
-      if (/(cosmic-files|gestore file|cartell|i miei file)/i.test(lower)) {
+      if (/(cosmic-files|gestore file|apri file|i miei file)/i.test(lower)) {
         launchNativeAppInActiveActivity("cosmic-files", null, "split_detail");
         return;
       }
@@ -13703,70 +13709,20 @@ ${cmdOut}minos$ `;
         showWhisper("Tornato alla panoramica.");
         return;
       }
-      if (lower.includes("lavoro") && room.id !== "lavoro") {
-        switchRoom("lavoro");
+      if (lower === "lavoro" && room.id !== "work" && state.rooms.work) {
+        switchRoom("work");
         return;
       }
-      if (lower.includes("personale") && room.id !== "personale") {
-        switchRoom("personale");
+      if (lower === "personale" && room.id !== "personal" && state.rooms.personal) {
+        switchRoom("personal");
         return;
       }
-      if (lower.includes("workspace") && room.id !== "workspace") {
-        switchRoom("workspace");
+      if (lower === "home" && room.id !== "general" && state.rooms.general) {
+        switchRoom("general");
         return;
       }
-      if (lower.includes("archivia") || lower.includes("chiudi")) {
-        const match = room.bubbles.find((b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || b.title.includes("Davide") && lower.includes("davide"))) || getBubble(state.detailBubbleId) || room.bubbles.find((b) => b.status === "active" && !b.popped);
-        if (match) {
-          popBubble(match.id);
-          return;
-        }
-      }
-      if (lower.includes("email") || lower.includes("mail") || lower.includes("messagg")) {
-        const cur = getBubble(state.detailBubbleId);
-        const target = (cur && cur.emails ? cur : null) || room.bubbles.find((b) => !b.popped && b.emails) || room.bubbles[0];
-        enterDetailMode(target.id, "emails");
-        showWhisper("Aperto il flusso unificato di email e messaggi.");
-        rpc.call("minosd.bubble.send", { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {
-        });
-        return;
-      }
-      if (lower.includes("pdf") || lower.includes("documento") || lower.includes("fattura") || lower.includes("comprimi")) {
-        const curP = getBubble(state.detailBubbleId);
-        const target = room.bubbles.find((b) => !b.popped && b.pdf && lower.includes(b.title.toLowerCase())) || (curP && curP.pdf ? curP : null) || room.bubbles.find((b) => !b.popped && b.pdf);
-        if (target) {
-          if (lower.includes("comprimi")) state.pdfOpts.compress = true;
-          if (lower.includes("firma")) state.pdfOpts.sign = true;
-          enterDetailMode(target.id, "pdf");
-          showWhisper(`Aperto ${target.pdf.filename} pronto per modifiche al volo.`);
-          rpc.call("minosd.bubble.send", { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {
-          });
-          return;
-        }
-      }
-      if (lower.includes("grafico") || lower.includes("budget") || lower.includes("dati") || lower.includes("latenza")) {
-        const curC = getBubble(state.detailBubbleId);
-        const target = room.bubbles.find((b) => !b.popped && b.chart && (lower.includes(b.title.toLowerCase()) || lower.includes("latenza") && b.id === "query-engine")) || (curC && curC.chart ? curC : null) || room.bubbles.find((b) => !b.popped && b.chart);
-        if (target) {
-          enterDetailMode(target.id, "chart");
-          showWhisper(`Grafico generato dai dati di ${target.title}.`);
-          rpc.call("minosd.bubble.send", { bubble_id: target.daemonId || target.id, prompt: text }).catch(() => {
-          });
-          return;
-        }
-      }
-      const matched = room.bubbles.find(
-        (b) => !b.isEmpty && !b.popped && (lower.includes(b.title.toLowerCase()) || b.title.includes("Davide") && lower.includes("davide"))
-      );
-      if (matched) {
-        enterDetailMode(matched.id, "todo");
-        showWhisper(`Ecco cosa sta succedendo dentro ${matched.title}.`);
-        rpc.call("minosd.bubble.send", { bubble_id: matched.daemonId || matched.id, prompt: text }).catch(() => {
-        });
-        return;
-      }
-      if (lower.includes("nuova attivit\xE0") || lower.includes("nuovo incarico") || lower.includes("crea") || text.startsWith("+")) {
-        const clean = text.replace(/^\+/, "").replace(/.*?(nuova attività|nuovo incarico|crea)[:\s]*/i, "").trim() || "Nuovo incarico";
+      if (lower.startsWith("nuova attivit\xE0") || lower.startsWith("nuovo incarico") || text.startsWith("+")) {
+        const clean = text.replace(/^\+/, "").replace(/^(nuova attività|nuovo incarico)[:\s]*/i, "").trim() || "Nuova attivit\xE0";
         const slot = room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
         rpc.call("minosd.bubble.create", { room_id: room.id, title: clean.slice(0, 24), prompt: clean }).catch(() => {
         });
@@ -13802,27 +13758,43 @@ ${cmdOut}minos$ `;
         host.customTabs[tabId] = {
           title: text.charAt(0).toUpperCase() + text.slice(1),
           short: text.length > 18 ? `${text.slice(0, 18)}\u2026` : text,
-          html: `<div class="card-label">Risposta</div>
-          <div class="custom-reply-body" style="font-size:14px;line-height:1.55;margin-top:8px;">Elaboro <strong style="color:${host.colorHex};">\u201C${escapeHtml3(text)}\u201D</strong> nel contesto di <strong>${escapeHtml3(host.title)}</strong>\u2026</div>
-          <div class="ghost-chips" style="margin-top:12px;"><button type="button" class="ghost-chip" data-goto="todo">Torna ai task</button></div>`
+          html: `<div class="card-label">In esecuzione \xB7 ${escapeHtml3(host.harness || desktopStore.defaultHarness || "harness")}</div>
+          <div class="custom-reply-body" style="font-size:14px;line-height:1.55;margin-top:8px;">Elaboro <strong style="color:${host.colorHex};">\u201C${escapeHtml3(text)}\u201D</strong> nel contesto di <strong>${escapeHtml3(host.title)}</strong>\u2026</div>`
         };
         if (state.detailBubbleId !== host.id || state.detailTargetMix < 0.5) enterDetailMode(host.id, tabId);
         else {
           openTab(host, tabId);
           renderGenerativePanel();
         }
-        showWhisper("Fatto \u2014 vista generata.");
+        showWhisper("Richiesta inviata all\u2019harness\u2026");
         rpc.call("minosd.bubble.send", { bubble_id: host.daemonId || host.id, prompt: text }).then((res) => {
-          const replyText = res?.assistant_message?.content || res?.reply;
-          if (replyText && host.customTabs[tabId]) {
-            host.customTabs[tabId].html = `<div class="card-label">Risposta \xB7 ${escapeHtml3(host.harness || "MinOS")}</div>
-              <div style="font-size:14px;line-height:1.55;margin-top:8px;">${escapeHtml3(replyText)}</div>
+          const replyText = res?.assistant_text || res?.assistant_message?.content || res?.reply || "";
+          const harnessUsed = res?.harness_executed || res?.harness || host.harness || desktopStore.defaultHarness || "MinOS";
+          const fallbackNote = res?.used_fallback && harnessUsed === "mock" ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:10px;">Nessun CLI harness esterno trovato su <code>$PATH</code> (installa <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>dsh</code> o <code>opencode</code>, oppure configura in Impostazioni \u2192 AI Harness).</div>` : "";
+          const metaLine = [
+            harnessUsed,
+            res?.model_tier ? `tier: ${res.model_tier}` : null,
+            typeof res?.duration_ms === "number" ? `${res.duration_ms} ms` : null
+          ].filter(Boolean).join(" \xB7 ");
+          if (host.customTabs[tabId]) {
+            host.customTabs[tabId].html = `<div class="card-label">Risposta \xB7 ${escapeHtml3(metaLine)}</div>
+              <div style="font-size:14px;line-height:1.6;margin-top:8px;white-space:pre-wrap;">${escapeHtml3(replyText || "Turno completato senza output testuale.")}</div>
+              ${fallbackNote}
               <div class="ghost-chips" style="margin-top:12px;"><button type="button" class="ghost-chip" data-goto="todo">Torna ai task</button></div>`;
             if (state.detailBubbleId === host.id && state.detailViewId === tabId) {
               renderGenerativePanel();
             }
           }
-        }).catch(() => {
+          showWhisper(`Risposta da ${harnessUsed}`);
+        }).catch((err) => {
+          if (host.customTabs[tabId]) {
+            host.customTabs[tabId].html = `<div class="card-label" style="color:#fda4af;">Errore harness</div>
+              <div style="font-size:13.5px;line-height:1.5;margin-top:8px;">${escapeHtml3(err?.message || String(err))}</div>`;
+            if (state.detailBubbleId === host.id && state.detailViewId === tabId) {
+              renderGenerativePanel();
+            }
+          }
+          showToast(`Errore harness: ${err?.message || err}`);
         });
       }
     }
@@ -14028,6 +14000,7 @@ ${cmdOut}minos$ `;
       if (!wasOpen) {
         renderNetworkPopover();
         networkPopover.classList.add("open");
+        refreshSystemStatus();
       }
     };
     document.getElementById("devices-top-btn").onclick = (e) => {
@@ -14047,6 +14020,7 @@ ${cmdOut}minos$ `;
       if (!wasOpen) {
         renderAudioPopover();
         audioPopover.classList.add("open");
+        refreshSystemStatus();
       }
     };
     document.getElementById("sediment-btn").onclick = (e) => {
@@ -14306,7 +14280,45 @@ ${cmdOut}minos$ `;
       renderHud();
       showToast("Avviato in background");
     };
+    if (typeof navigator !== "undefined" && navigator.keyboard?.lock) {
+      navigator.keyboard.lock(["KeyW", "KeyN", "KeyT", "KeyR"]).catch(() => {
+      });
+    }
+    window.addEventListener("beforeunload", (e) => {
+      if (!state.loggingOut) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
     let spaceHeld = false;
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+          const k = e.key.toLowerCase();
+          if (k === "w") {
+            e.preventDefault();
+            e.stopPropagation();
+            const cur = getBubble(state.detailBubbleId);
+            if (cur && state.detailTargetMix > 0.5 && state.detailViewId) {
+              closeTab(cur, state.detailViewId);
+            }
+            return;
+          }
+          if (k === "n" || k === "t" || k === "r") {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+        }
+        if (e.key === "F5") {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      },
+      true
+    );
     window.addEventListener("keydown", (e) => {
       if (e.ctrlKey && e.altKey && (e.code === "KeyR" || e.key.toLowerCase() === "r")) {
         e.preventDefault();
@@ -14504,6 +14516,12 @@ ${cmdOut}minos$ `;
       syncFromDaemonSnapshot(snapshot);
     });
     await rpc.connect();
+    refreshDesktopCatalogs();
+    refreshSystemStatus();
+    setInterval(() => {
+      refreshDesktopCatalogs();
+      refreshSystemStatus();
+    }, 15e3);
   }
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (document.readyState === "loading") {

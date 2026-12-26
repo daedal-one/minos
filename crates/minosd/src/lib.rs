@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod pty;
 pub mod server;
 pub mod store;
+pub mod system;
 pub mod ui_guardrails;
 pub mod uxp;
 

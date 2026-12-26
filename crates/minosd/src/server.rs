@@ -1361,6 +1361,82 @@ pub async fn dispatch_rpc(
             Ok(snap)
         }
 
+        "minosd.harness.list" => Ok(crate::system::list_harnesses(store.default_harness())),
+
+        "minosd.session.set_env" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.session.set_env requires TrustedUi role",
+                ));
+            }
+            let vars: HashMap<String, String> = params
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let applied = store.set_session_env(vars);
+            Ok(json!({ "ok": true, "env": applied }))
+        }
+
+        "minosd.system.status" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.system.status requires TrustedUi role",
+                ));
+            }
+            tokio::task::spawn_blocking(crate::system::get_system_status)
+                .await
+                .map_err(|e| RpcError::new(-32000, format!("system status worker failed: {e}")))
+        }
+
+        "minosd.system.network" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.system.network requires TrustedUi role",
+                ));
+            }
+            let params_cl = params.clone();
+            tokio::task::spawn_blocking(move || crate::system::execute_network_action(&params_cl))
+                .await
+                .map_err(|e| RpcError::new(-32000, format!("system network worker failed: {e}")))?
+        }
+
+        "minosd.system.audio" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.system.audio requires TrustedUi role",
+                ));
+            }
+            let params_cl = params.clone();
+            tokio::task::spawn_blocking(move || crate::system::execute_audio_action(&params_cl))
+                .await
+                .map_err(|e| RpcError::new(-32000, format!("system audio worker failed: {e}")))?
+        }
+
+        "minosd.system.power" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.system.power requires TrustedUi role",
+                ));
+            }
+            let params_cl = params.clone();
+            let runtime_dir = store.session_runtime_dir();
+            tokio::task::spawn_blocking(move || {
+                crate::system::execute_power_action(&params_cl, runtime_dir.as_deref())
+            })
+            .await
+            .map_err(|e| RpcError::new(-32000, format!("system power worker failed: {e}")))?
+        }
+
         "minosd.uxp.action" => {
             if !role.is_trusted_ui() {
                 return Err(RpcError::new(
