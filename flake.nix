@@ -29,6 +29,10 @@
       url = "path:../UXP";
       flake = false;
     };
+    cosmic-greeter = {
+      url = "path:../cosmic-greeter";
+      flake = false;
+    };
   };
 
   outputs =
@@ -41,6 +45,7 @@
       pdfcraft,
       craft-ai-integrations,
       uxp,
+      cosmic-greeter,
     }:
     let
       systems = [
@@ -137,6 +142,84 @@
               --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
               --suffix XDG_DATA_DIRS : "${cosmicFallbackThemes}/share:${pkgs.cosmic-icons}/share"
           '';
+        };
+
+      mkCosmicGreeter =
+        pkgs:
+        let
+          cleanGreeterSrc = pkgs.lib.cleanSourceWith {
+            src = cosmic-greeter;
+            filter = name: _type:
+              let
+                base = baseNameOf (toString name);
+              in
+              !(base == "target" || base == ".git");
+          };
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "cosmic-greeter";
+          version = "1.12.0-minos";
+          src = cleanGreeterSrc;
+
+          cargoLock = {
+            lockFile = "${cosmic-greeter}/Cargo.lock";
+            allowBuiltinFetchGit = true;
+          };
+
+          postPatch = ''
+            substituteInPlace src/greeter.rs --replace-fail '/usr/bin/env' '${pkgs.lib.getExe' pkgs.coreutils "env"}'
+            substituteInPlace src/greeter.rs --replace-fail '"orca"' '"${pkgs.lib.getExe pkgs.orca}"'
+          '';
+
+          buildNoDefaultFeatures = true;
+          cargoBuildFlags = [ "--workspace" ];
+          buildFeatures = [
+            "logind"
+            "systemd"
+            "upower"
+            "networkmanager"
+          ];
+
+          doCheck = false;
+          env.VERGEN_GIT_SHA = "minos";
+
+          nativeBuildInputs = with pkgs; [
+            rustPlatform.bindgenHook
+            cmake
+            just
+            libcosmicAppHook
+          ];
+
+          buildInputs = with pkgs; [
+            cosmic-randr
+            dav1d
+            libinput
+            linux-pam
+            udev
+            orca
+          ];
+
+          dontUseJustBuild = true;
+          dontUseJustCheck = true;
+
+          justFlags = [
+            "--set"
+            "prefix"
+            (placeholder "out")
+            "--set"
+            "cargo-target-dir"
+            "target/${pkgs.stdenv.hostPlatform.rust.cargoShortTarget}"
+          ];
+
+          preFixup = ''
+            libcosmicAppWrapperArgs+=(
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.cosmic-randr ]}
+              --set-default X11_BASE_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/base.xml
+              --set-default X11_BASE_EXTRA_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/extra.xml
+            )
+          '';
+
+          meta.mainProgram = "cosmic-greeter";
         };
 
       mkDistdBoot =
@@ -292,6 +375,7 @@
           inherit (hvf.minos.craftApps.flakePinnedPackages) pdfcraft vectorcraft photocraft wordcraft;
           minos-launcher = mkCosmicCrate pkgs "minos-launcher";
           cosmic-applet-uxp = mkCosmicCrate pkgs "cosmic-applet-uxp";
+          cosmic-greeter = mkCosmicGreeter pkgs;
           # Only the two GUI binaries (`uxp-approve-screen` on VT12 and `uxp-consent-dialog` in
           # COSMIC / AgentShell) draw; `uxp-approve` runs privileged VT/ops helpers unwrapped.
           uxp-approve = (mkCosmicCrate pkgs "uxp-approve").overrideAttrs (old: {

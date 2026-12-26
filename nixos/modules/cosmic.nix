@@ -354,6 +354,7 @@ in
     services.desktopManager.cosmic.enable = true;
     services.desktopManager.cosmic.showExcludedPkgsWarning = lib.mkDefault false;
     services.displayManager.cosmic-greeter.enable = true;
+    services.displayManager.cosmic-greeter.package = lib.mkDefault self.packages.${system}.cosmic-greeter;
 
     # Start MinOS Launcher silently in background on COSMIC login (no duplicate onboarding popup).
     environment.etc."xdg/autostart/com.minos.Launcher.desktop".text = ''
