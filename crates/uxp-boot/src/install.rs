@@ -84,6 +84,7 @@ pub fn seed_initial_install(opts: &SeedInstallOptions) -> Result<SeedInstallResu
         trusted_keys: opts.trusted_keys.clone(),
         current_generation: None,
         hydrate_all_blobs: true,
+        verify_cached_blobs: false,
         now: opts.now,
     })?;
 

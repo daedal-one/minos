@@ -13,7 +13,7 @@
 //! └── blobs/00..ff/<blake3_cid>          # Content-addressed deduplicated store file blobs
 //! ```
 
-use crate::cas_fuse::fetch_upstream_object;
+use crate::cas_fuse::{FetchProgressFn, fetch_upstream_object, fetch_upstream_object_with_progress};
 use crate::erofs::{
     ErofsOptions, ManifestBlob, build_erofs_from_store_paths, extract_cas_redirect_cids,
     validate_erofs_superblock,
@@ -28,15 +28,43 @@ use crate::{
     BootError, atomic_write_bytes, atomic_write_json, atomic_write_private_bytes, decode_hex_32,
     encode_hex, ensure_state_layout, hex32_serde,
 };
-use zeroize::Zeroize;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
+
+const MAX_DECOMPRESSED_METADATA_BYTES: u64 = 512 * 1024 * 1024;
+
+fn gzip_compress_bytes(raw: &[u8]) -> Result<Vec<u8>, BootError> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)
+        .map_err(|e| BootError::ReleaseFormat(format!("gzip compress failed: {e}")))?;
+    enc.finish()
+        .map_err(|e| BootError::ReleaseFormat(format!("gzip finalize failed: {e}")))
+}
+
+fn gzip_decompress_bounded(gz: &[u8], max_bytes: u64) -> Result<Vec<u8>, BootError> {
+    let decoder = GzDecoder::new(gz);
+    let mut out = Vec::new();
+    decoder
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| BootError::ReleaseFormat(format!("invalid gzip metadata stream: {e}")))?;
+    if out.len() as u64 > max_bytes {
+        return Err(BootError::ReleaseFormat(format!(
+            "decompressed metadata exceeded {max_bytes} byte cap"
+        )));
+    }
+    Ok(out)
+}
 
 pub const DEFAULT_CHANNEL: &str = "stable";
 
@@ -166,9 +194,14 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
     let root_cid_hex = encode_hex(&built.root_cid);
     let uki_hash_hex = encode_hex(&uki_hash);
 
-    // 1. Write content-addressed EROFS metadata image
+    // 1. Write content-addressed EROFS metadata image (+ `.erofs.gz` ~15x compressed companion for fast OTA pulls)
     let erofs_rel = format!("images/{root_cid_hex}.erofs");
     atomic_write_bytes(&opts.repo_dir.join(&erofs_rel), &built.erofs_bytes)?;
+    let erofs_gz = gzip_compress_bytes(&built.erofs_bytes)?;
+    atomic_write_bytes(
+        &opts.repo_dir.join(format!("{erofs_rel}.gz")),
+        &erofs_gz,
+    )?;
 
     // 2. Write UKI (and optional rescue UKI, pinning its BLAKE3 digest in ReleaseStatement)
     let uki_rel = format!("ukis/minos-gen{}.efi", opts.generation);
@@ -182,7 +215,7 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
         None
     };
 
-    // 3. Write GenerationManifest
+    // 3. Write GenerationManifest (+ `.json.gz` compressed companion for fast OTA pulls)
     let manifest = GenerationManifest {
         generation: opts.generation,
         arch: opts.arch.clone(),
@@ -198,6 +231,14 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
         .repo_dir
         .join(format!("manifests/{root_cid_hex}.json"));
     atomic_write_json(&manifest_path, &manifest)?;
+    let manifest_raw = fs::read(&manifest_path).map_err(|e| BootError::io(&manifest_path, e))?;
+    let manifest_gz = gzip_compress_bytes(&manifest_raw)?;
+    atomic_write_bytes(
+        &opts
+            .repo_dir
+            .join(format!("manifests/{root_cid_hex}.json.gz")),
+        &manifest_gz,
+    )?;
 
     // 4. Sign and write ReleaseStatement
     let signed = sign_release(
@@ -536,6 +577,9 @@ pub struct PullUpdateOptions {
     /// Fetch all blobs synchronously during staging (recommended for offline fallback reliability).
     /// When false, only metadata (`<root_cid>.erofs`) + UKI are staged and blobs hydrate lazily.
     pub hydrate_all_blobs: bool,
+    /// Re-read and BLAKE3-hash every existing local CAS blob on disk during Phase 1 instead of
+    /// trusting `(exists && st_size == manifest.size)` on the root-owned LUKS2 CAS directory.
+    pub verify_cached_blobs: bool,
     pub now: u64,
 }
 
@@ -549,10 +593,83 @@ pub struct PullUpdateResult {
     pub delta_bytes_fetched: u64,
 }
 
+fn tty_progress_enabled() -> bool {
+    let progress_json = std::env::var_os("UXP_BOOT_PROGRESS_JSON")
+        .is_some_and(|v| v == "1" || v == "true");
+    !progress_json && std::io::stderr().is_terminal()
+}
+
+fn tty_stage_active(stage: &str, detail: &str) {
+    if tty_progress_enabled() {
+        let mut stderr = std::io::stderr();
+        let _ = write!(stderr, "\r  \x1b[1;36m[{stage}]\x1b[0m {detail}\x1b[K");
+        let _ = stderr.flush();
+    }
+}
+
+fn tty_stage_done(stage: &str, summary: &str) {
+    if tty_progress_enabled() {
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(stderr, "\r  \x1b[1;32m[{stage}]\x1b[0m {summary}\x1b[K");
+        let _ = stderr.flush();
+    }
+}
+
+fn render_byte_progress_bar(
+    stage_label: &str,
+    done_bytes: u64,
+    total_bytes: Option<u64>,
+    elapsed: Duration,
+) -> String {
+    let secs = elapsed.as_secs_f64();
+    let rate_mib = if secs > 0.05 {
+        (done_bytes as f64 / (1024.0 * 1024.0)) / secs
+    } else {
+        0.0
+    };
+    if let Some(total) = total_bytes.filter(|&t| t > 0) {
+        let frac = (done_bytes as f64 / total as f64).clamp(0.0, 1.0);
+        const BAR_WIDTH: usize = 20;
+        let filled = ((frac * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
+        let empty = BAR_WIDTH - filled;
+        let eta_str = if done_bytes > 0 && total > done_bytes && secs > 0.3 {
+            let rate_bps = done_bytes as f64 / secs;
+            let rem = ((total - done_bytes) as f64 / rate_bps).round() as u64;
+            format!("ETA {}", format_eta(rem))
+        } else if done_bytes >= total {
+            "done".to_string()
+        } else {
+            "ETA --:--".to_string()
+        };
+        format!(
+            "  \x1b[1;36m[{stage_label}]\x1b[0m \x1b[1;36m[\x1b[0;36m{}\x1b[90m{}\x1b[1;36m]\x1b[0m \x1b[1m{:5.1}%\x1b[0m  {}/{}  {rate_mib:.1} MiB/s  {eta_str}",
+            "█".repeat(filled),
+            "░".repeat(empty),
+            frac * 100.0,
+            format_bytes_human(done_bytes),
+            format_bytes_human(total),
+        )
+    } else {
+        format!(
+            "  \x1b[1;36m[{stage_label}]\x1b[0m {}  {rate_mib:.1} MiB/s",
+            format_bytes_human(done_bytes),
+        )
+    }
+}
+
 /// Check, delta-fetch (preferring LAN UXP peers per-blob, falling back to HTTPS origins),
 /// BLAKE3-verify every artifact, and atomically stage the candidate UKI + `/persist` checkpoint.
 pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResult, BootError> {
     ensure_state_layout(&opts.state_dir)?;
+    let is_tty = tty_progress_enabled();
+
+    tty_stage_active(
+        "1/5",
+        &format!(
+            "Checking signed channel '{}' ({}) across UXP fabric...",
+            opts.channel, opts.arch
+        ),
+    );
     let discovered = check_for_updates(
         &opts.state_dir,
         opts.uxp_root.as_deref(),
@@ -567,6 +684,13 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
     let release = discovered.head.release;
     let target_gen = release.statement.generation;
     if !discovered.is_newer {
+        tty_stage_done(
+            "OK",
+            &format!(
+                "System is already up to date (Generation {target_gen} via {})",
+                discovered.source
+            ),
+        );
         return Ok(PullUpdateResult {
             staged: None,
             checked_generation: target_gen,
@@ -576,19 +700,60 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
             delta_bytes_fetched: 0,
         });
     }
+    tty_stage_done(
+        "1/5",
+        &format!(
+            "Found signed Generation {target_gen} (current watermark: Gen {}) via {}",
+            discovered.current_watermark, discovered.source
+        ),
+    );
 
     let all_sources = discover_hybrid_sources(opts.uxp_root.as_deref(), &opts.sources);
     let root_cid_hex = encode_hex(&release.statement.root_cid);
 
-    // 1. Fetch & verify EROFS metadata image (`BLAKE3(erofs) == release.statement.root_cid`)
+    // 1. Fetch & verify EROFS metadata image (preferring ~15x smaller `.erofs.gz` over network/UXP,
+    //    verifying `BLAKE3(decompressed_erofs) == release.statement.root_cid`).
+    let meta_start = Instant::now();
     let erofs_rel = format!("images/{root_cid_hex}.erofs");
-    let erofs_bytes = fetch_from_any_verified(&all_sources, &erofs_rel, &release.statement.root_cid)?;
+    let erofs_progress = |done: u64, total: Option<u64>| {
+        if is_tty {
+            let line = render_byte_progress_bar(
+                "2/5 Metadata",
+                done,
+                total,
+                meta_start.elapsed(),
+            );
+            let mut stderr = std::io::stderr();
+            let _ = write!(stderr, "\r{line}\x1b[K");
+            let _ = stderr.flush();
+        }
+    };
+    let erofs_cb: Option<FetchProgressFn<'_>> = is_tty.then_some(&erofs_progress);
+    let (erofs_bytes, erofs_wire_bytes) = fetch_verified_metadata_maybe_gzipped(
+        &all_sources,
+        &erofs_rel,
+        &release.statement.root_cid,
+        erofs_cb,
+    )?;
+    tty_stage_active("2/5", "Validating EROFS superblock & CAS inode redirects...");
     validate_erofs_superblock(&erofs_bytes)?;
     let erofs_cids = extract_cas_redirect_cids(&erofs_bytes)?;
 
-    // 2. Fetch GenerationManifest and authenticate its blob list against signed EROFS redirects
+    // 2. Fetch GenerationManifest (preferring `.json.gz` over network/UXP) and authenticate its
+    //    blob list against signed EROFS redirects.
     let manifest_rel = format!("manifests/{root_cid_hex}.json");
-    let manifest_bytes = fetch_first_available(&all_sources, &manifest_rel)?;
+    let mf_start = Instant::now();
+    let mf_progress = |done: u64, total: Option<u64>| {
+        if is_tty {
+            let line = render_byte_progress_bar("2/5 Manifest", done, total, mf_start.elapsed());
+            let mut stderr = std::io::stderr();
+            let _ = write!(stderr, "\r{line}\x1b[K");
+            let _ = stderr.flush();
+        }
+    };
+    let mf_cb: Option<FetchProgressFn<'_>> = is_tty.then_some(&mf_progress);
+    let (manifest_bytes, mf_wire_bytes) =
+        fetch_first_available_maybe_gzipped(&all_sources, &manifest_rel, mf_cb)?;
     let mut manifest: GenerationManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| BootError::ReleaseFormat(format!("invalid generation manifest: {e}")))?;
     if manifest.root_cid != release.statement.root_cid || manifest.generation != target_gen {
@@ -614,6 +779,16 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
             erofs_cids.len()
         )));
     }
+    tty_stage_done(
+        "2/5",
+        &format!(
+            "Verified store metadata ({} blobs, {} logical; {} transferred in {:.1}s)",
+            manifest.blobs.len(),
+            format_bytes_human(manifest.total_logical_bytes),
+            format_bytes_human(erofs_wire_bytes.saturating_add(mf_wire_bytes)),
+            meta_start.elapsed().as_secs_f64(),
+        ),
+    );
 
     let cas = CasStore::new(opts.state_dir.join("cache/uxp/blobs"));
     cas.ensure_shard_dirs()?;
@@ -623,26 +798,75 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
     let mut delta_bytes_fetched = 0u64;
 
     if opts.hydrate_all_blobs && !manifest.blobs.is_empty() {
-        let stats = hydrate_manifest_blobs(&cas, &all_sources, &manifest.blobs)?;
+        let stats = hydrate_manifest_blobs(
+            &cas,
+            &all_sources,
+            &manifest.blobs,
+            opts.verify_cached_blobs,
+        )?;
         delta_blobs_fetched = stats.fetched_blobs;
         reused_blobs = stats.reused_blobs;
         delta_bytes_fetched = stats.fetched_bytes;
     }
 
-    // 3. Fetch & verify candidate UKI (`BLAKE3(uki) == release.statement.uki_hash`)
+    // 3. Fetch & verify candidate UKI (`BLAKE3(uki) == release.statement.uki_hash`) + optional rescue UKI
+    let uki_stage_start = Instant::now();
     let uki_rel = format!("ukis/minos-gen{target_gen}.efi");
-    let uki_bytes = fetch_from_any_verified(&all_sources, &uki_rel, &release.statement.uki_hash)?;
+    let has_rescue = release.statement.rescue_uki_hash.is_some();
+    let uki_label = if has_rescue {
+        "5/5 UKI 1/2 "
+    } else {
+        "5/5 UKI     "
+    };
+    let uki_progress = |done: u64, total: Option<u64>| {
+        if is_tty {
+            let line = render_byte_progress_bar(uki_label, done, total, uki_stage_start.elapsed());
+            let mut stderr = std::io::stderr();
+            let _ = write!(stderr, "\r{line}\x1b[K");
+            let _ = stderr.flush();
+        }
+    };
+    let uki_cb: Option<FetchProgressFn<'_>> = is_tty.then_some(&uki_progress);
+    let uki_bytes = fetch_from_any_verified_with_progress(
+        &all_sources,
+        &uki_rel,
+        &release.statement.uki_hash,
+        uki_cb,
+    )?;
 
     // 3b. If the signed statement pins a rescue UKI digest, verify `ukis/minos-rescue.efi` before
     //     accepting or PE-signing it onto the ESP.
     let verified_rescue_bytes = match release.statement.rescue_uki_hash {
-        Some(ref expected_rescue_hash) => Some(fetch_from_any_verified(
-            &all_sources,
-            "ukis/minos-rescue.efi",
-            expected_rescue_hash,
-        )?),
+        Some(ref expected_rescue_hash) => {
+            let rescue_start = Instant::now();
+            let rescue_progress = |done: u64, total: Option<u64>| {
+                if is_tty {
+                    let line = render_byte_progress_bar(
+                        "5/5 UKI 2/2 ",
+                        done,
+                        total,
+                        rescue_start.elapsed(),
+                    );
+                    let mut stderr = std::io::stderr();
+                    let _ = write!(stderr, "\r{line}\x1b[K");
+                    let _ = stderr.flush();
+                }
+            };
+            let rescue_cb: Option<FetchProgressFn<'_>> = is_tty.then_some(&rescue_progress);
+            Some(fetch_from_any_verified_with_progress(
+                &all_sources,
+                "ukis/minos-rescue.efi",
+                expected_rescue_hash,
+                rescue_cb,
+            )?)
+        }
         None => None,
     };
+
+    tty_stage_active(
+        "5/5",
+        "PE-signing UKIs with device Secure Boot key & snapshotting /persist...",
+    );
 
     // 4. Persist verified EROFS, manifest, and release statement locally before staging UKI on ESP
     atomic_write_bytes(
@@ -685,6 +909,16 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
             &signed_rescue,
         )?;
     }
+
+    tty_stage_done(
+        "5/5",
+        &format!(
+            "Signed & staged Generation {} at {} in {:.1}s (reboot to activate)",
+            staged.staged_generation,
+            staged.uki_dest_path.display(),
+            uki_stage_start.elapsed().as_secs_f64(),
+        ),
+    );
 
     let status = UpdateStatusSnapshot {
         current_generation: opts.current_generation.or(discovered.blessed_generation),
@@ -803,20 +1037,22 @@ fn hydrate_manifest_blobs(
     cas: &CasStore,
     sources: &[String],
     blobs: &[ManifestBlob],
+    verify_cached_blobs: bool,
 ) -> Result<HydrateStats, BootError> {
     let total_blobs = blobs.len();
     let total_bytes: u64 = blobs.iter().map(|b| b.size).sum();
     let progress_json = std::env::var_os("UXP_BOOT_PROGRESS_JSON")
         .is_some_and(|v| v == "1" || v == "true");
     let is_tty = !progress_json && std::io::stderr().is_terminal();
-    let show_progress = !progress_json && ((is_tty && total_blobs >= 16) || total_blobs >= 256);
+    let show_progress = !progress_json && (is_tty || total_blobs >= 256);
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4)
         .min(total_blobs.max(1));
 
-    // Phase 1: Parallel local cache verification.
+    // Phase 1: Parallel local cache check (`stat` size match in <100 ms by default on the
+    // root-owned LUKS2 CAS store, or full BLAKE3 disk scrub when `verify_cached_blobs` is true).
     let verify_next = AtomicUsize::new(0);
     let verify_done_blobs = AtomicUsize::new(0);
     let verify_done_bytes = AtomicU64::new(0);
@@ -827,6 +1063,11 @@ fn hydrate_manifest_blobs(
     let verify_err: Mutex<Option<BootError>> = Mutex::new(None);
     let missing_indices: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     let verify_start = Instant::now();
+    let check_label = if verify_cached_blobs {
+        "3/5 Verifying "
+    } else {
+        "3/5 Cache scan"
+    };
 
     std::thread::scope(|s| {
         if show_progress {
@@ -838,11 +1079,14 @@ fn hydrate_manifest_blobs(
                 let mut last_pct_step = 0usize;
                 while !fin_ref.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(120));
+                    if fin_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let db = db_ref.load(Ordering::Relaxed);
                     let dbytes = dbytes_ref.load(Ordering::Relaxed);
                     if is_tty {
                         let line = render_progress_bar(
-                            "Verifying cache",
+                            check_label,
                             db,
                             total_blobs,
                             dbytes,
@@ -861,7 +1105,7 @@ fn hydrate_manifest_blobs(
                         if pct >= last_pct_step + 25 {
                             last_pct_step = (pct / 25) * 25;
                             let line = render_progress_bar(
-                                "Verifying cache",
+                                check_label.trim(),
                                 db,
                                 total_blobs,
                                 dbytes,
@@ -901,7 +1145,13 @@ fn hydrate_manifest_blobs(
                     match decode_hex_32(&blob.cid) {
                         Ok(expected_cid) => {
                             let local_path = cas.blob_path(&blob.cid);
-                            if local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok() {
+                            let is_cached = if verify_cached_blobs {
+                                local_path.exists() && cas.read_verified_blob(&expected_cid).is_ok()
+                            } else {
+                                fs::metadata(&local_path)
+                                    .is_ok_and(|m| m.is_file() && m.len() == blob.size)
+                            };
+                            if is_cached {
                                 rb_ref.fetch_add(1, Ordering::Relaxed);
                                 rbytes_ref.fetch_add(blob.size, Ordering::Relaxed);
                             } else {
@@ -955,18 +1205,25 @@ fn hydrate_manifest_blobs(
     if show_progress {
         let mut stderr = std::io::stderr();
         let summary = format!(
-            "{rb}/{total_blobs} blobs reused locally ({}), {missing_count} delta blobs to fetch ({})",
+            "{rb}/{total_blobs} blobs reused locally ({}), {missing_count} delta blobs to fetch ({}) [{:.1}s]",
             format_bytes_human(rbytes),
             format_bytes_human(missing_bytes),
+            verify_start.elapsed().as_secs_f64(),
         );
         if is_tty {
-            let _ = writeln!(stderr, "\r  \x1b[1;32m[OK]\x1b[0m Cache check: {summary}\x1b[K");
+            let _ = writeln!(stderr, "\r  \x1b[1;32m[3/5]\x1b[0m Cache check: {summary}\x1b[K");
         } else {
             let _ = writeln!(stderr, "  Cache check: {summary}");
         }
     }
 
     if missing.is_empty() {
+        if show_progress && is_tty {
+            let _ = writeln!(
+                std::io::stderr(),
+                "  \x1b[1;32m[4/5]\x1b[0m All store blobs already present in local CAS"
+            );
+        }
         return Ok(HydrateStats {
             fetched_blobs: 0,
             reused_blobs: rb,
@@ -1030,7 +1287,7 @@ fn hydrate_manifest_blobs(
                     let dbytes = done_bytes_ref.load(Ordering::Relaxed);
                     if is_tty {
                         let line = render_progress_bar(
-                            "Fetching delta ",
+                            "4/5 Delta blobs",
                             db,
                             missing_count,
                             dbytes,
@@ -1049,7 +1306,7 @@ fn hydrate_manifest_blobs(
                         if pct >= last_pct_step + 10 {
                             last_pct_step = (pct / 10) * 10;
                             let line = render_progress_bar(
-                                "Fetching delta",
+                                "4/5 Delta blobs",
                                 db,
                                 missing_count,
                                 dbytes,
@@ -1130,7 +1387,7 @@ fn hydrate_manifest_blobs(
             let mut stderr = std::io::stderr();
             let _ = write!(
                 stderr,
-                "\r  Fetching delta  \x1b[1;36m[\x1b[0;36m{}\x1b[1;36m]\x1b[0m \x1b[1m100.0%\x1b[0m  Flushing to disk...\x1b[K",
+                "\r  4/5 Delta blobs \x1b[1;36m[\x1b[0;36m{}\x1b[1;36m]\x1b[0m \x1b[1m100.0%\x1b[0m  Flushing to disk...\x1b[K",
                 "█".repeat(20)
             );
             let _ = stderr.flush();
@@ -1146,7 +1403,7 @@ fn hydrate_manifest_blobs(
         if is_tty {
             let _ = writeln!(
                 stderr,
-                "\r  \x1b[1;32m[OK]\x1b[0m Downloaded & verified {fb} delta blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)\x1b[K",
+                "\r  \x1b[1;32m[4/5]\x1b[0m Downloaded & verified {fb} delta blobs ({}) in {:.1}s ({rate_mib:.1} MiB/s)\x1b[K",
                 format_bytes_human(fbytes),
                 elapsed.as_secs_f64(),
             );
@@ -1167,12 +1424,43 @@ fn hydrate_manifest_blobs(
     })
 }
 
-fn fetch_first_available(sources: &[String], rel_path: &str) -> Result<Vec<u8>, BootError> {
+fn prefers_compressed_metadata(source: &str) -> bool {
+    let s = source.trim();
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("uxp-sock://")
+        || lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || s.starts_with("/uxp/")
+}
+
+fn fetch_first_available_maybe_gzipped(
+    sources: &[String],
+    rel_path: &str,
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<(Vec<u8>, u64), BootError> {
+    let gz_rel = format!("{rel_path}.gz");
     let mut errs = Vec::new();
     for src in sources {
-        match fetch_upstream_object(src, rel_path) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) => errs.push(format!("{src}: {e}")),
+        let candidates: [(&str, bool); 2] = if prefers_compressed_metadata(src) {
+            [(&gz_rel, true), (rel_path, false)]
+        } else {
+            [(rel_path, false), (&gz_rel, true)]
+        };
+        for (cand_rel, is_gz) in candidates {
+            match fetch_upstream_object_with_progress(src, cand_rel, on_progress) {
+                Ok(wire) => {
+                    let wire_len = wire.len() as u64;
+                    if is_gz {
+                        match gzip_decompress_bounded(&wire, MAX_DECOMPRESSED_METADATA_BYTES) {
+                            Ok(raw) => return Ok((raw, wire_len)),
+                            Err(e) => errs.push(format!("{src} ({cand_rel}): {e}")),
+                        }
+                    } else {
+                        return Ok((wire, wire_len));
+                    }
+                }
+                Err(e) => errs.push(format!("{src} ({cand_rel}): {e}")),
+            }
         }
     }
     if errs.len() == 1 {
@@ -1184,16 +1472,80 @@ fn fetch_first_available(sources: &[String], rel_path: &str) -> Result<Vec<u8>, 
     )))
 }
 
+fn fetch_verified_metadata_maybe_gzipped(
+    sources: &[String],
+    rel_path: &str,
+    expected_cid: &[u8; 32],
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<(Vec<u8>, u64), BootError> {
+    let gz_rel = format!("{rel_path}.gz");
+    let expected_hex = encode_hex(expected_cid);
+    let mut last_integrity = false;
+    let mut errs = Vec::new();
+    for src in sources {
+        let candidates: [(&str, bool); 2] = if prefers_compressed_metadata(src) {
+            [(&gz_rel, true), (rel_path, false)]
+        } else {
+            [(rel_path, false), (&gz_rel, true)]
+        };
+        for (cand_rel, is_gz) in candidates {
+            match fetch_upstream_object_with_progress(src, cand_rel, on_progress) {
+                Ok(wire) => {
+                    let wire_len = wire.len() as u64;
+                    let bytes = if is_gz {
+                        match gzip_decompress_bounded(&wire, MAX_DECOMPRESSED_METADATA_BYTES) {
+                            Ok(raw) => raw,
+                            Err(e) => {
+                                errs.push(format!("{src} ({cand_rel}): {e}"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        wire
+                    };
+                    if blake3::hash(&bytes).as_bytes() == expected_cid {
+                        return Ok((bytes, wire_len));
+                    }
+                    last_integrity = true;
+                    errs.push(format!(
+                        "{src} ({cand_rel}): BLAKE3 mismatch (expected {expected_hex})"
+                    ));
+                }
+                Err(e) => errs.push(format!("{src} ({cand_rel}): {e}")),
+            }
+        }
+    }
+    if last_integrity {
+        return Err(BootError::IntegrityMismatch { cid: expected_hex });
+    }
+    if errs.is_empty() {
+        return Err(BootError::IntegrityMismatch { cid: expected_hex });
+    }
+    Err(BootError::Command(format!(
+        "failed fetching verified {rel_path}: {}",
+        errs.join(" | ")
+    )))
+}
+
 fn fetch_from_any_verified(
     sources: &[String],
     rel_path: &str,
     expected_cid: &[u8; 32],
 ) -> Result<Vec<u8>, BootError> {
+    fetch_from_any_verified_with_progress(sources, rel_path, expected_cid, None)
+}
+
+fn fetch_from_any_verified_with_progress(
+    sources: &[String],
+    rel_path: &str,
+    expected_cid: &[u8; 32],
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<Vec<u8>, BootError> {
     let expected_hex = encode_hex(expected_cid);
     let mut last_integrity = false;
     let mut errs = Vec::new();
     for src in sources {
-        match fetch_upstream_object(src, rel_path) {
+        match fetch_upstream_object_with_progress(src, rel_path, on_progress) {
             Ok(bytes) => {
                 if blake3::hash(&bytes).as_bytes() == expected_cid {
                     return Ok(bytes);
@@ -1294,7 +1646,9 @@ pub fn gc_unpinned_store_objects(state_dir: &Path) -> Result<(usize, u64), BootE
                 continue;
             };
             let stem = name
-                .strip_suffix(".erofs")
+                .strip_suffix(".erofs.gz")
+                .or_else(|| name.strip_suffix(".json.gz"))
+                .or_else(|| name.strip_suffix(".erofs"))
                 .or_else(|| name.strip_suffix(".json"));
             if let Some(cid_hex) = stem
                 && cid_hex.len() == 64
@@ -1385,6 +1739,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: None,
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 1010,
         })
         .unwrap();
@@ -1433,6 +1788,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: Some(1),
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 2010,
         })
         .unwrap();
@@ -1483,6 +1839,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: Some(2),
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 3010,
         })
         .unwrap();
@@ -1570,6 +1927,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: None,
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 1001,
         })
         .unwrap_err();
@@ -1593,6 +1951,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: None,
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 1002,
         })
         .unwrap_err();
@@ -1643,6 +2002,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: None,
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 1001,
         })
         .unwrap();
@@ -1732,6 +2092,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: None,
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 2001,
         })
         .unwrap_err();
@@ -1754,6 +2115,7 @@ mod tests {
             trusted_keys: vec![pubkey],
             current_generation: None,
             hydrate_all_blobs: true,
+            verify_cached_blobs: false,
             now: 2002,
         })
         .unwrap();
@@ -1762,5 +2124,216 @@ mod tests {
             fs::read(esp_dir.join("EFI/Linux/minos-rescue.efi")).unwrap(),
             b"authentic-rescue-uki"
         );
+    }
+
+    #[test]
+    fn publish_writes_gzipped_metadata_and_pull_verifies_gz_only_and_rejects_tampered_gz() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("mnt/state");
+        let esp_dir = tmp.path().join("boot");
+
+        let seed = [0x71; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        let pkg = store_root.join("ddd-repetitive-pkg-1.0");
+        fs::create_dir_all(&pkg).unwrap();
+        for idx in 0..24 {
+            fs::write(
+                pkg.join(format!("module-{idx:02}.bin")),
+                vec![(idx as u8).wrapping_add(0x20); 8192],
+            )
+            .unwrap();
+        }
+
+        let uki = tmp.path().join("uki1.efi");
+        fs::write(&uki, b"signed-uki-gz-test").unwrap();
+
+        let pub1 = publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root,
+            store_paths: vec![pkg],
+            uki_path: uki,
+            rescue_uki_path: None,
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 3000,
+        })
+        .unwrap();
+
+        let erofs_raw = repo_dir.join(format!("images/{}.erofs", pub1.root_cid_hex));
+        let erofs_gz = repo_dir.join(format!("images/{}.erofs.gz", pub1.root_cid_hex));
+        let mf_raw = repo_dir.join(format!("manifests/{}.json", pub1.root_cid_hex));
+        let mf_gz = repo_dir.join(format!("manifests/{}.json.gz", pub1.root_cid_hex));
+
+        assert!(erofs_raw.exists() && erofs_gz.exists());
+        assert!(mf_raw.exists() && mf_gz.exists());
+        assert!(
+            fs::metadata(&erofs_gz).unwrap().len() < fs::metadata(&erofs_raw).unwrap().len(),
+            "compressed EROFS metadata should be smaller than raw EROFS"
+        );
+
+        // Remove raw `.erofs` and `.json` so only `.erofs.gz` and `.json.gz` exist in the repo.
+        let authentic_erofs_gz = fs::read(&erofs_gz).unwrap();
+        fs::remove_file(&erofs_raw).unwrap();
+        fs::remove_file(&mf_raw).unwrap();
+
+        // Tamper with `.erofs.gz` using valid gzip bytes wrapping altered EROFS payload -> must fail closed!
+        let forged_gz = gzip_compress_bytes(b"tampered-decompressed-erofs-payload").unwrap();
+        fs::write(&erofs_gz, &forged_gz).unwrap();
+        let err = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            verify_cached_blobs: false,
+            now: 3001,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, BootError::IntegrityMismatch { .. }),
+            "expected IntegrityMismatch on tampered .erofs.gz, got {err:?}"
+        );
+
+        // Restore authentic `.erofs.gz` -> pull decompresses, verifies BLAKE3 root_cid, and stages cleanly!
+        fs::write(&erofs_gz, &authentic_erofs_gz).unwrap();
+        let pulled = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir,
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            verify_cached_blobs: false,
+            now: 3002,
+        })
+        .unwrap();
+        assert!(pulled.staged.is_some());
+        assert_eq!(pulled.delta_blobs_fetched, 24);
+        assert!(
+            state_dir
+                .join(format!("cache/uxp/images/{}.erofs", pub1.root_cid_hex))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn fast_cache_scan_heals_size_mismatch_and_verify_cache_heals_same_size_corruption() {
+        let tmp = TempDir::new().unwrap();
+        let store_root = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("mnt/state");
+        let esp_dir = tmp.path().join("boot");
+
+        let seed = [0x72; 32];
+        let pubkey = public_key_from_seed(&seed);
+
+        let pkg1 = store_root.join("eee-base-1.0");
+        fs::create_dir_all(&pkg1).unwrap();
+        let authentic_blob = vec![0x5a; 8192];
+        fs::write(pkg1.join("lib.so"), &authentic_blob).unwrap();
+        let blob_cid_hex = encode_hex(blake3::hash(&authentic_blob).as_bytes());
+
+        // Seed local CAS cache prior to pull.
+        ensure_state_layout(&state_dir).unwrap();
+        let cas = CasStore::new(state_dir.join("cache/uxp/blobs"));
+        cas.write_verified_blob(&authentic_blob).unwrap();
+        let cached_path = cas.blob_path(&blob_cid_hex);
+
+        // Truncate cached blob (wrong size): even fast mode (`verify_cached_blobs: false`) detects
+        // `st_size != manifest.size` and re-fetches & heals the blob!
+        fs::write(&cached_path, &authentic_blob[..100]).unwrap();
+
+        let uki1 = tmp.path().join("uki1.efi");
+        fs::write(&uki1, b"uki-gen1").unwrap();
+        publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root: store_root.clone(),
+            store_paths: vec![pkg1.clone()],
+            uki_path: uki1,
+            rescue_uki_path: None,
+            generation: 1,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 4000,
+        })
+        .unwrap();
+
+        let pull1 = pull_and_stage_update(&PullUpdateOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: None,
+            hydrate_all_blobs: true,
+            verify_cached_blobs: false,
+            now: 4001,
+        })
+        .unwrap();
+        assert_eq!(pull1.delta_blobs_fetched, 1);
+        assert_eq!(pull1.reused_blobs, 0);
+        assert_eq!(fs::read(&cached_path).unwrap(), authentic_blob);
+
+        bless_generation(&BlessOptions {
+            state_dir: state_dir.clone(),
+            esp_dir: esp_dir.clone(),
+            generation: 1,
+        })
+        .unwrap();
+
+        // Corrupt 1 byte in-place (preserving exact 8192-byte size), then publish Gen 2 and pull
+        // with `verify_cached_blobs: true` (`--verify-cache`) -> detects BLAKE3 mismatch and heals!
+        let mut same_size_corrupt = authentic_blob.clone();
+        same_size_corrupt[42] ^= 0xff;
+        fs::write(&cached_path, &same_size_corrupt).unwrap();
+
+        let uki2 = tmp.path().join("uki2.efi");
+        fs::write(&uki2, b"uki-gen2").unwrap();
+        publish_release(&PublishOptions {
+            repo_dir: repo_dir.clone(),
+            store_root,
+            store_paths: vec![pkg1],
+            uki_path: uki2,
+            rescue_uki_path: None,
+            generation: 2,
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            publisher_seed: seed,
+            timestamp: 4010,
+        })
+        .unwrap();
+
+        let pull2 = pull_and_stage_update(&PullUpdateOptions {
+            state_dir,
+            esp_dir,
+            uxp_root: None,
+            sources: vec![repo_dir.to_string_lossy().into()],
+            channel: "stable".into(),
+            arch: "x86_64-linux".into(),
+            trusted_keys: vec![pubkey],
+            current_generation: Some(1),
+            hydrate_all_blobs: true,
+            verify_cached_blobs: true,
+            now: 4011,
+        })
+        .unwrap();
+        assert_eq!(pull2.delta_blobs_fetched, 1);
+        assert_eq!(pull2.reused_blobs, 0);
+        assert_eq!(fs::read(&cached_path).unwrap(), authentic_blob);
     }
 }

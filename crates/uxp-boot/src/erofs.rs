@@ -665,7 +665,8 @@ fn ingest_host_tree(
         } else {
             let cid_hex = encode_hex(&blob_cid);
             let dst = cas.blob_path(&cid_hex);
-            let existing_valid = dst.exists() && cas.read_verified_blob(&blob_cid).is_ok();
+            let existing_valid = seen_blobs.contains_key(&cid_hex)
+                || (dst.exists() && cas.read_verified_blob(&blob_cid).is_ok());
             if !existing_valid {
                 cas.write_verified_blob(&data)?;
             }

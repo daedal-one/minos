@@ -884,16 +884,28 @@ pub fn build_readdir_entries(resolver: &CasResolver, nodeid: u64) -> Vec<(u64, u
     out
 }
 
+/// Optional progress callback `(bytes_done, total_bytes_if_known)` invoked during large object fetches.
+pub type FetchProgressFn<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
+
 /// Fetch a relative repository path (e.g. `channels/x86_64-linux/stable.json` or `blobs/ab/<cid>`)
 /// from a live `uxp-agent` control socket (`uxp-sock://<sock>::home/<prefix>` or
 /// `uxp-sock://<sock>::peer/<peer>/<prefix>`), an HTTPS URL (`http://` requires
 /// `UXP_CAS_ALLOW_INSECURE_HTTP=1`), a mounted `/uxp` path, or a local directory.
 pub fn fetch_upstream_object(source: &str, rel_path: &str) -> Result<Vec<u8>, BootError> {
+    fetch_upstream_object_with_progress(source, rel_path, None)
+}
+
+/// Fetch a relative repository path while reporting live byte progress via `on_progress`.
+pub fn fetch_upstream_object_with_progress(
+    source: &str,
+    rel_path: &str,
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<Vec<u8>, BootError> {
     let allow_insecure = std::env::var("UXP_CAS_ALLOW_INSECURE_HTTP")
         .ok()
         .as_deref()
         == Some("1");
-    fetch_upstream_object_with_options(source, rel_path, allow_insecure)
+    fetch_upstream_object_with_options_and_progress(source, rel_path, allow_insecure, on_progress)
 }
 
 /// Variant of `fetch_upstream_object` accepting an explicit insecure-HTTP override for tests.
@@ -902,11 +914,20 @@ pub fn fetch_upstream_object_with_options(
     rel_path: &str,
     allow_insecure_http: bool,
 ) -> Result<Vec<u8>, BootError> {
+    fetch_upstream_object_with_options_and_progress(source, rel_path, allow_insecure_http, None)
+}
+
+pub fn fetch_upstream_object_with_options_and_progress(
+    source: &str,
+    rel_path: &str,
+    allow_insecure_http: bool,
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<Vec<u8>, BootError> {
     let trimmed = source.trim().trim_end_matches('/');
     let clean_rel = rel_path.trim_start_matches('/');
 
     if let Some(rest) = trimmed.strip_prefix("uxp-sock://") {
-        return fetch_via_uxp_agent_socket(rest, clean_rel);
+        return fetch_via_uxp_agent_socket_with_progress(rest, clean_rel, on_progress);
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -949,6 +970,10 @@ pub fn fetch_upstream_object_with_options(
                 stderr.trim()
             )));
         }
+        if let Some(cb) = on_progress {
+            let n = out.stdout.len() as u64;
+            cb(n, Some(n));
+        }
         return Ok(out.stdout);
     }
 
@@ -958,6 +983,22 @@ pub fn fetch_upstream_object_with_options(
         PathBuf::from(trimmed)
     };
     let full = local_base.join(clean_rel);
+    if let Some(cb) = on_progress {
+        let mut f = File::open(&full).map_err(|e| BootError::io(&full, e))?;
+        let total = f.metadata().ok().map(|m| m.len());
+        let cap = total.and_then(|t| usize::try_from(t).ok()).unwrap_or(0);
+        let mut out = Vec::with_capacity(cap);
+        let mut buf = vec![0u8; 2 * 1024 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| BootError::io(&full, e))?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            cb(out.len() as u64, total);
+        }
+        return Ok(out);
+    }
     fs::read(&full).map_err(|e| BootError::io(&full, e))
 }
 
@@ -990,10 +1031,166 @@ fn parse_uxp_sock_target<'a>(target: &'a str, clean_rel: &str) -> Result<SockTar
 }
 
 #[cfg(unix)]
-fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, BootError> {
-    use std::os::unix::fs::FileTypeExt;
+const UXP_FETCH_MAX_AGENT_LINE_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(unix)]
+const UXP_FETCH_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(unix)]
+const UXP_FETCH_MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(unix)]
+const UXP_FETCH_PARALLEL_STREAMS: usize = 4;
+
+#[cfg(unix)]
+fn fetch_single_uxp_chunk(
+    stream: &mut std::os::unix::net::UnixStream,
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    sock_path: &Path,
+    parsed_target: &SockTarget<'_>,
+    clean_rel: &str,
+    offset: u64,
+    length: u64,
+) -> Result<(Vec<u8>, Option<u64>), BootError> {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use std::io::{BufRead, Read, Write};
+
+    let req = match parsed_target {
+        SockTarget::Home(full_path) => serde_json::json!({
+            "cmd": "home_read",
+            "path": full_path,
+            "offset": offset,
+            "length": length,
+        }),
+        SockTarget::Peer { peer, full_path } => serde_json::json!({
+            "cmd": "read",
+            "peer": peer,
+            "path": full_path,
+            "offset": offset,
+            "length": length,
+        }),
+    };
+
+    let mut reply = String::new();
+    let mut chunk_err = None;
+    let mut chunk_reply: Option<serde_json::Value> = None;
+
+    for attempt in 0..4u32 {
+        let mut line =
+            serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
+        line.push('\n');
+        let io_res: Result<serde_json::Value, BootError> = (|| {
+            stream
+                .write_all(line.as_bytes())
+                .map_err(|e| BootError::io(sock_path, e))?;
+            stream.flush().map_err(|e| BootError::io(sock_path, e))?;
+
+            reply.clear();
+            let n = reader
+                .take(UXP_FETCH_MAX_AGENT_LINE_BYTES)
+                .read_line(&mut reply)
+                .map_err(|e| BootError::io(sock_path, e))?;
+            if n == 0 {
+                return Err(BootError::Command(format!(
+                    "UXP fetch {clean_rel}: uxp-agent closed socket unexpectedly at offset {offset}"
+                )));
+            }
+            if reply.len() as u64 >= UXP_FETCH_MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
+                return Err(BootError::Command(
+                    "uxp-agent response exceeded 32 MiB line limit".into(),
+                ));
+            }
+
+            let parsed: serde_json::Value = serde_json::from_str(reply.trim()).map_err(|e| {
+                BootError::Command(format!("invalid uxp-agent JSON reply: {e}"))
+            })?;
+            if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err = parsed
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("uxp-agent read error");
+                return Err(BootError::Command(format!("UXP fetch {clean_rel}: {err}")));
+            }
+            Ok(parsed)
+        })();
+
+        match io_res {
+            Ok(parsed) => {
+                chunk_reply = Some(parsed);
+                break;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let permanent = msg.contains("No such file")
+                    || msg.contains("not found")
+                    || msg.contains("capability denied")
+                    || msg.contains("exceeded ");
+                chunk_err = Some(e);
+                if permanent || attempt == 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300 * (1u64 << attempt)));
+                if sock_path.exists()
+                    && let Ok(fresh) = std::os::unix::net::UnixStream::connect(sock_path)
+                {
+                    let _ = fresh.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                    let _ = fresh.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                    if let Ok(cloned) = fresh.try_clone() {
+                        *stream = fresh;
+                        *reader = std::io::BufReader::new(cloned);
+                    }
+                }
+            }
+        }
+    }
+
+    let parsed = match chunk_reply {
+        Some(v) => v,
+        None => return Err(chunk_err.unwrap()),
+    };
+    let result = parsed
+        .get("result")
+        .ok_or_else(|| BootError::Command("missing result in uxp-agent reply".into()))?;
+    let b64 = result
+        .get("data_b64")
+        .or_else(|| Some(result))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BootError::Command("missing data_b64 in uxp-agent reply".into()))?;
+    let chunk = B64
+        .decode(b64.trim())
+        .map_err(|e| BootError::Command(format!("invalid base64 payload from uxp-agent: {e}")))?;
+    let reported_total = result.get("total_size").and_then(|v| v.as_u64());
+    Ok((chunk, reported_total))
+}
+
+#[cfg(unix)]
+fn connect_uxp_socket_pair(
+    sock_path: &Path,
+) -> Result<
+    (
+        std::os::unix::net::UnixStream,
+        std::io::BufReader<std::os::unix::net::UnixStream>,
+    ),
+    BootError,
+> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    let stream = UnixStream::connect(sock_path).map_err(|e| BootError::io(sock_path, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let read_stream = stream
+        .try_clone()
+        .map_err(|e| BootError::io(sock_path, e))?;
+    Ok((stream, std::io::BufReader::new(read_stream)))
+}
+
+#[cfg(unix)]
+fn fetch_via_uxp_agent_socket_with_progress(
+    spec: &str,
+    clean_rel: &str,
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<Vec<u8>, BootError> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     let (sock_str, target) = spec
         .split_once("::")
@@ -1008,147 +1205,203 @@ fn fetch_via_uxp_agent_socket(spec: &str, clean_rel: &str) -> Result<Vec<u8>, Bo
     }
 
     let parsed_target = parse_uxp_sock_target(target, clean_rel)?;
-    let mut stream = UnixStream::connect(sock_path).map_err(|e| BootError::io(sock_path, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    fetch_via_uxp_agent_stream(&mut stream, sock_path, &parsed_target, clean_rel)
+    let (mut stream0, mut reader0) = connect_uxp_socket_pair(sock_path)?;
+
+    // Fetch chunk 0 first to learn `total_size` and short-circuit single-chunk objects in 1 RTT.
+    let (chunk0, reported_total) = fetch_single_uxp_chunk(
+        &mut stream0,
+        &mut reader0,
+        sock_path,
+        &parsed_target,
+        clean_rel,
+        0,
+        UXP_FETCH_CHUNK_BYTES,
+    )?;
+
+    let Some(total) = reported_total else {
+        if let Some(cb) = on_progress {
+            let n = chunk0.len() as u64;
+            cb(n, Some(n));
+        }
+        return Ok(chunk0);
+    };
+    if total > UXP_FETCH_MAX_OBJECT_BYTES {
+        return Err(BootError::Command(format!(
+            "UXP fetch {clean_rel}: object size {total} exceeds 512 MiB safety cap"
+        )));
+    }
+    let chunk0_len = chunk0.len() as u64;
+    if let Some(cb) = on_progress {
+        cb(chunk0_len.min(total), Some(total));
+    }
+    if chunk0_len >= total || chunk0.is_empty() {
+        if chunk0_len != total {
+            return Err(BootError::Command(format!(
+                "UXP fetch {clean_rel}: truncated stream ({chunk0_len} of {total} bytes)"
+            )));
+        }
+        return Ok(chunk0);
+    }
+
+    // Multi-chunk object (e.g. 87 MiB UKI or 141 MiB EROFS): pipeline up to 4 concurrent range
+    // streams over `uxp-agent`'s pooled QUIC connection directly into disjoint output slices.
+    let total_usize = usize::try_from(total)
+        .map_err(|_| BootError::Command("object size overflows usize".into()))?;
+    let mut out = vec![0u8; total_usize];
+    let c0_usize = chunk0.len();
+    out[..c0_usize].copy_from_slice(&chunk0);
+    drop(chunk0);
+
+    let step_usize = UXP_FETCH_CHUNK_BYTES as usize;
+    let mut jobs: Vec<(u64, &mut [u8])> = Vec::new();
+    let mut cur_off = c0_usize;
+    let mut rest_slice = &mut out[c0_usize..];
+    while !rest_slice.is_empty() {
+        let take_len = rest_slice.len().min(step_usize);
+        let (head, tail) = rest_slice.split_at_mut(take_len);
+        jobs.push((cur_off as u64, head));
+        cur_off += take_len;
+        rest_slice = tail;
+    }
+
+    let worker_count = jobs.len().clamp(1, UXP_FETCH_PARALLEL_STREAMS);
+    let next_job = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(chunk0_len);
+    let abort = AtomicBool::new(false);
+    let first_err: Mutex<Option<BootError>> = Mutex::new(None);
+    let jobs_mutex: Vec<(u64, Mutex<Option<&mut [u8]>>)> = jobs
+        .into_iter()
+        .map(|(off, slice)| (off, Mutex::new(Some(slice))))
+        .collect();
+    let first_conn = Mutex::new(Some((stream0, reader0)));
+
+    std::thread::scope(|s| {
+        for worker_id in 0..worker_count {
+            let next_ref = &next_job;
+            let done_ref = &done_bytes;
+            let abort_ref = &abort;
+            let err_ref = &first_err;
+            let jobs_ref = &jobs_mutex;
+            let first_conn_ref = &first_conn;
+            let target_ref = &parsed_target;
+
+            s.spawn(move || {
+                let conn_pair = if worker_id == 0 {
+                    first_conn_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                } else {
+                    connect_uxp_socket_pair(sock_path).ok()
+                };
+                let Some((mut stream, mut reader)) = conn_pair else {
+                    // If opening an extra parallel control connection fails, existing workers drain all jobs.
+                    return;
+                };
+
+                loop {
+                    if abort_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs_ref.len() {
+                        break;
+                    }
+                    let (offset, ref slot_mu) = jobs_ref[idx];
+                    let Some(dest_slice) = slot_mu
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    let want_len = dest_slice.len() as u64;
+                    match fetch_single_uxp_chunk(
+                        &mut stream,
+                        &mut reader,
+                        sock_path,
+                        target_ref,
+                        clean_rel,
+                        offset,
+                        want_len,
+                    ) {
+                        Ok((bytes, _)) if bytes.len() == dest_slice.len() => {
+                            dest_slice.copy_from_slice(&bytes);
+                            let now_done =
+                                done_ref.fetch_add(want_len, Ordering::Relaxed) + want_len;
+                            if let Some(cb) = on_progress {
+                                cb(now_done.min(total), Some(total));
+                            }
+                        }
+                        Ok((bytes, _)) => {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            let mut g = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(BootError::Command(format!(
+                                    "UXP fetch {clean_rel}: short chunk at offset {offset} (got {}, expected {})",
+                                    bytes.len(),
+                                    dest_slice.len()
+                                )));
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            let mut g = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    if done_bytes.load(Ordering::Relaxed) != total {
+        return Err(BootError::Command(format!(
+            "UXP fetch {clean_rel}: incomplete parallel stream ({} of {total} bytes)",
+            done_bytes.load(Ordering::Relaxed)
+        )));
+    }
+    Ok(out)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn fetch_via_uxp_agent_stream(
     stream: &mut std::os::unix::net::UnixStream,
     sock_path: &Path,
     parsed_target: &SockTarget<'_>,
     clean_rel: &str,
 ) -> Result<Vec<u8>, BootError> {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use std::io::{BufRead, BufReader, Read, Write};
-
-    const MAX_AGENT_LINE_BYTES: u64 = 32 * 1024 * 1024;
-    const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-    const MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
-
     let read_stream = stream
         .try_clone()
         .map_err(|e| BootError::io(sock_path, e))?;
-    let mut reader = BufReader::new(read_stream);
+    let mut reader = std::io::BufReader::new(read_stream);
 
     let mut out = Vec::new();
     let mut offset: u64 = 0;
     let mut expected_total: Option<u64> = None;
-    let mut reply = String::new();
 
     loop {
-        let req = match parsed_target {
-            SockTarget::Home(full_path) => serde_json::json!({
-                "cmd": "home_read",
-                "path": full_path,
-                "offset": offset,
-                "length": CHUNK_BYTES,
-            }),
-            SockTarget::Peer { peer, full_path } => serde_json::json!({
-                "cmd": "read",
-                "peer": peer,
-                "path": full_path,
-                "offset": offset,
-                "length": CHUNK_BYTES,
-            }),
-        };
+        let (chunk, reported_total) = fetch_single_uxp_chunk(
+            stream,
+            &mut reader,
+            sock_path,
+            parsed_target,
+            clean_rel,
+            offset,
+            UXP_FETCH_CHUNK_BYTES,
+        )?;
 
-        let mut chunk_err = None;
-        let mut chunk_reply: Option<serde_json::Value> = None;
-        for attempt in 0..4u32 {
-            let mut line =
-                serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
-            line.push('\n');
-            let io_res: Result<serde_json::Value, BootError> = (|| {
-                stream
-                    .write_all(line.as_bytes())
-                    .map_err(|e| BootError::io(sock_path, e))?;
-                stream.flush().map_err(|e| BootError::io(sock_path, e))?;
-
-                reply.clear();
-                let n = (&mut reader)
-                    .take(MAX_AGENT_LINE_BYTES)
-                    .read_line(&mut reply)
-                    .map_err(|e| BootError::io(sock_path, e))?;
-                if n == 0 {
-                    return Err(BootError::Command(format!(
-                        "UXP fetch {clean_rel}: uxp-agent closed socket unexpectedly at offset {offset}"
-                    )));
-                }
-                if reply.len() as u64 >= MAX_AGENT_LINE_BYTES && !reply.ends_with('\n') {
-                    return Err(BootError::Command(
-                        "uxp-agent response exceeded 32 MiB line limit".into(),
-                    ));
-                }
-
-                let parsed: serde_json::Value = serde_json::from_str(reply.trim()).map_err(|e| {
-                    BootError::Command(format!("invalid uxp-agent JSON reply: {e}"))
-                })?;
-                if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                    let err = parsed
-                        .get("error")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("uxp-agent read error");
-                    return Err(BootError::Command(format!("UXP fetch {clean_rel}: {err}")));
-                }
-                Ok(parsed)
-            })();
-
-            match io_res {
-                Ok(parsed) => {
-                    chunk_reply = Some(parsed);
-                    break;
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let permanent = msg.contains("No such file")
-                        || msg.contains("not found")
-                        || msg.contains("capability denied")
-                        || msg.contains("exceeded ");
-                    chunk_err = Some(e);
-                    if permanent || attempt == 3 {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(300 * (1u64 << attempt)));
-                    // Reopen control socket if the previous socket read timed out or closed mid-line.
-                    if sock_path.exists() {
-                        if let Ok(fresh) = std::os::unix::net::UnixStream::connect(sock_path) {
-                            let _ = fresh.set_read_timeout(Some(std::time::Duration::from_secs(60)));
-                            let _ = fresh.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-                            if let Ok(cloned) = fresh.try_clone() {
-                                *stream = fresh;
-                                reader = BufReader::new(cloned);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let parsed = match chunk_reply {
-            Some(v) => v,
-            None => return Err(chunk_err.unwrap()),
-        };
-        let result = parsed
-            .get("result")
-            .ok_or_else(|| BootError::Command("missing result in uxp-agent reply".into()))?;
-        let b64 = result
-            .get("data_b64")
-            .or_else(|| Some(result))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| BootError::Command("missing data_b64 in uxp-agent reply".into()))?;
-        let chunk = B64.decode(b64.trim()).map_err(|e| {
-            BootError::Command(format!("invalid base64 payload from uxp-agent: {e}"))
-        })?;
-
-        let reported_total = result.get("total_size").and_then(|v| v.as_u64());
         let Some(total) = reported_total.or(expected_total) else {
-            // Legacy peer/agent without range-read `total_size` metadata returns full payload in 1 shot.
             return Ok(chunk);
         };
-        if total > MAX_OBJECT_BYTES {
+        if total > UXP_FETCH_MAX_OBJECT_BYTES {
             return Err(BootError::Command(format!(
                 "UXP fetch {clean_rel}: object size {total} exceeds 512 MiB safety cap"
             )));
@@ -1162,7 +1415,7 @@ fn fetch_via_uxp_agent_stream(
             break;
         }
         offset = offset.saturating_add(chunk.len() as u64);
-        if offset > MAX_OBJECT_BYTES {
+        if offset > UXP_FETCH_MAX_OBJECT_BYTES {
             return Err(BootError::Command(format!(
                 "UXP fetch {clean_rel}: streamed bytes exceeded 512 MiB safety cap"
             )));
@@ -1173,19 +1426,23 @@ fn fetch_via_uxp_agent_stream(
         }
     }
 
-    if let Some(total) = expected_total {
-        if out.len() as u64 != total {
-            return Err(BootError::Command(format!(
-                "UXP fetch {clean_rel}: truncated stream ({} of {total} bytes)",
-                out.len()
-            )));
-        }
+    if let Some(total) = expected_total
+        && out.len() as u64 != total
+    {
+        return Err(BootError::Command(format!(
+            "UXP fetch {clean_rel}: truncated stream ({} of {total} bytes)",
+            out.len()
+        )));
     }
     Ok(out)
 }
 
 #[cfg(not(unix))]
-fn fetch_via_uxp_agent_socket(_spec: &str, _clean_rel: &str) -> Result<Vec<u8>, BootError> {
+fn fetch_via_uxp_agent_socket_with_progress(
+    _spec: &str,
+    _clean_rel: &str,
+    _on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<Vec<u8>, BootError> {
     Err(BootError::Command("uxp-sock requires Unix domain sockets".into()))
 }
 
@@ -2544,5 +2801,133 @@ mod tests {
         assert_eq!(req_count, 3);
         assert_eq!(fetched.len(), payload.len());
         assert_eq!(fetched, *payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_via_uxp_agent_socket_pipelines_parallel_chunks_with_progress() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Keep Unix socket path short (< 104 bytes on macOS) via `/tmp`.
+        let sock_dir = tempfile::Builder::new()
+            .prefix("uxp-par-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_path = sock_dir.path().join("ctl.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // 25 MiB + 777 bytes -> 4 chunks (3 x 8 MiB + 1 remainder), exercising 1 initial RTT
+        // + 3 concurrent worker range reads across pooled control connections.
+        let total_len: usize = 25 * 1024 * 1024 + 777;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 11) ^ (i >> 3)) & 0xFF) as u8)
+                .collect(),
+        );
+
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let total_requests = Arc::new(AtomicUsize::new(0));
+        let server_done = Arc::new( std::sync::atomic::AtomicBool::new(false) );
+
+        let srv_payload = Arc::clone(&payload);
+        let srv_conns = Arc::clone(&accepted_conns);
+        let srv_reqs = Arc::clone(&total_requests);
+        let srv_done = Arc::clone(&server_done);
+
+        let accept_thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !srv_done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if srv_done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        srv_conns.fetch_add(1, Ordering::SeqCst);
+                        let p = Arc::clone(&srv_payload);
+                        let reqs = Arc::clone(&srv_reqs);
+                        workers.push(std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                let Ok(n) = reader.read_line(&mut line) else {
+                                    break;
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                reqs.fetch_add(1, Ordering::SeqCst);
+                                let req: serde_json::Value =
+                                    serde_json::from_str(line.trim()).unwrap();
+                                assert_eq!(req["cmd"], "read");
+                                assert_eq!(req["peer"], "mac");
+                                assert_eq!(req["path"], "fs/os/ukis/minos-gen12.efi");
+                                let offset = req["offset"].as_u64().unwrap() as usize;
+                                let length = req["length"].as_u64().unwrap() as usize;
+                                // Small delay so parallel worker sockets overlap in flight.
+                                std::thread::sleep(Duration::from_millis(15));
+                                let start = offset.min(p.len());
+                                let end = start.saturating_add(length).min(p.len());
+                                let resp = serde_json::json!({
+                                    "ok": true,
+                                    "result": {
+                                        "data_b64": B64.encode(&p[start..end]),
+                                        "total_size": p.len() as u64,
+                                    }
+                                });
+                                let mut out = serde_json::to_string(&resp).unwrap();
+                                out.push('\n');
+                                if stream.write_all(out.as_bytes()).is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                            }
+                        }));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let progress_events: Mutex<Vec<(u64, Option<u64>)>> = Mutex::new(Vec::new());
+        let progress_cb = |done: u64, total: Option<u64>| {
+            progress_events.lock().unwrap().push((done, total));
+        };
+        let source = format!("uxp-sock://{}::peer/mac/fs/os", sock_path.display());
+        let fetched = fetch_upstream_object_with_progress(
+            &source,
+            "ukis/minos-gen12.efi",
+            Some(&progress_cb),
+        )
+        .unwrap();
+
+        server_done.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+        accept_thread.join().unwrap();
+
+        assert_eq!(fetched.len(), payload.len());
+        assert_eq!(fetched, *payload);
+        assert_eq!(total_requests.load(Ordering::SeqCst), 4);
+        assert!(
+            accepted_conns.load(Ordering::SeqCst) >= 2,
+            "expected multiple parallel control socket streams, got {}",
+            accepted_conns.load(Ordering::SeqCst)
+        );
+        let events = progress_events.into_inner().unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(
+            events
+                .iter()
+                .any(|&(done, tot)| done == total_len as u64 && tot == Some(total_len as u64)),
+            "expected final progress callback to reach total size, got {events:?}"
+        );
     }
 }
