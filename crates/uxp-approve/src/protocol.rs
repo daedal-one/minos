@@ -33,6 +33,8 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Ask {
+    /// One-click Allow / Deny confirmation in the user's graphical session dialog.
+    Confirm,
     Pin,
     Passphrase,
     /// Choose a new one, typed twice.

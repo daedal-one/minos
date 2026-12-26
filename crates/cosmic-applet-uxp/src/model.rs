@@ -202,6 +202,10 @@ pub struct AgentPeer {
     pub device_id: String,
     #[serde(default)]
     pub alias: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
 }
 
 /// The parts of `uxp-agent`'s `status` that the applet shows.

@@ -1,6 +1,6 @@
 [package]
 name = "uxp-approve"
-description = "MinOS approval screen: shows requests of the key service where no program of the user can interfere"
+description = "MinOS graphical consent dialog (COSMIC & AgentShell) and Ctrl+Alt+Shift+Esc fleet diagnostic console"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,11 @@ path = "src/main.rs"
 [[bin]]
 name = "uxp-approve-screen"
 path = "src/bin/screen.rs"
+required-features = ["cosmic-ui"]
+
+[[bin]]
+name = "uxp-consent-dialog"
+path = "src/bin/consent_dialog.rs"
 required-features = ["cosmic-ui"]
 
 [dependencies]

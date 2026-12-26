@@ -1,20 +1,15 @@
 (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropNames = Object.getOwnPropertyNames;
-  var __esm = (fn, res, err) => function __init() {
-    if (err) throw err[0];
-    try {
-      return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
-    } catch (e) {
-      throw err = [e], e;
-    }
+  var __esm = (fn, res) => function __init() {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
   };
   var __export = (target, all) => {
     for (var name in all)
       __defProp(target, name, { get: all[name], enumerable: true });
   };
 
-  // minos/apps/agentshell/src/core/ui-session.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/core/ui-session.js
   function storage() {
     try {
       return globalThis.window?.sessionStorage || null;
@@ -57,13 +52,13 @@
   }
   var STORAGE_KEY, memoryToken;
   var init_ui_session = __esm({
-    "minos/apps/agentshell/src/core/ui-session.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/core/ui-session.js"() {
       STORAGE_KEY = "minos.ui.token";
       memoryToken = null;
     }
   });
 
-  // minos/apps/agentshell/src/genui/mcp-app-host.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/mcp-app-host.js
   function sanitizeColor(candidate, fallback) {
     if (typeof candidate === "string") {
       const trimmed = candidate.trim();
@@ -226,7 +221,7 @@
   }
   var SEP1865_PROTOCOL_VERSION, HOST_INFO, IFRAME_SANDBOX_POLICY, MIN_IFRAME_HEIGHT_PX, MAX_IFRAME_HEIGHT_PX, DEFAULT_IFRAME_HEIGHT_PX, VIEW_UUID_PATTERN, HEX_COLOR_PATTERN, DEFAULT_DARK_PALETTE, DEFAULT_LIGHT_PALETTE, FONT_PRESET_MAP, PostMessageTransport, AppBridge;
   var init_mcp_app_host = __esm({
-    "minos/apps/agentshell/src/genui/mcp-app-host.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/mcp-app-host.js"() {
       SEP1865_PROTOCOL_VERSION = "2025-03-26";
       HOST_INFO = Object.freeze({
         name: "MinOS AgentShell",
@@ -900,7 +895,7 @@
     }
   });
 
-  // minos/apps/agentshell/src/genui/catalog-lenses.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/catalog-lenses.js
   function el(doc, tag, attrs = null, ...children) {
     const node = doc.createElement(tag);
     applyAttrs(node, attrs, false);
@@ -2121,7 +2116,7 @@ ${body}`
   }
   var SVG_NS, cardOrderRegistry, pdfToggleRegistry, diffModeRegistry, CATALOG_LABELS;
   var init_catalog_lenses = __esm({
-    "minos/apps/agentshell/src/genui/catalog-lenses.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/catalog-lenses.js"() {
       SVG_NS = "http://www.w3.org/2000/svg";
       cardOrderRegistry = /* @__PURE__ */ new Map();
       pdfToggleRegistry = /* @__PURE__ */ new Map();
@@ -2136,7 +2131,7 @@ ${body}`
     }
   });
 
-  // minos/apps/agentshell/src/genui/approval-gate.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/approval-gate.js
   function createEl(doc, tag, attrs = null, ...children) {
     const node = doc.createElement(tag);
     if (attrs) {
@@ -2434,11 +2429,11 @@ ${body}`
     };
   }
   var init_approval_gate = __esm({
-    "minos/apps/agentshell/src/genui/approval-gate.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/approval-gate.js"() {
     }
   });
 
-  // minos/apps/agentshell/src/genui/index.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/index.js
   var genui_exports = {};
   __export(genui_exports, {
     AppBridge: () => AppBridge,
@@ -2763,7 +2758,7 @@ ${body}`
   }
   var import_meta, GENUI_STYLESHEET_MARKER, mountedBridges, surfaceCleanups, approvalCleanups, registeredCtx;
   var init_genui = __esm({
-    "minos/apps/agentshell/src/genui/index.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/genui/index.js"() {
       init_mcp_app_host();
       init_catalog_lenses();
       init_approval_gate();
@@ -2776,7 +2771,7 @@ ${body}`
     }
   });
 
-  // minos/apps/agentshell/src/hood-latch/vt100-terminal.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/vt100-terminal.js
   function encodeBase64Bytes(bytes) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
     const len = u8.length;
@@ -3045,7 +3040,7 @@ ${body}`
   }
   var ANSI_16_PALETTE, B64_ALPHABET, B64_LOOKUP, UTF8_ENCODER, UTF8_DECODER, STATE_GROUND, STATE_ESC, STATE_CSI, STATE_OSC, STATE_OSC_ESC, STATE_CHARSET, Vt100Screen, TerminalLensView;
   var init_vt100_terminal = __esm({
-    "minos/apps/agentshell/src/hood-latch/vt100-terminal.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/vt100-terminal.js"() {
       ANSI_16_PALETTE = [
         "#1e2430",
         // 0 black
@@ -4119,7 +4114,7 @@ ${body}`
     }
   });
 
-  // minos/apps/agentshell/src/hood-latch/trace-inspector.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/trace-inspector.js
   function inferModelTierForFocus(focusPct) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(focusPct) || 0)));
     if (pct === 0) return "suspended";
@@ -4225,7 +4220,7 @@ ${body}`
   }
   var TRACE_EVENT_KINDS, HARNESS_KINDS, TraceInspectorView;
   var init_trace_inspector = __esm({
-    "minos/apps/agentshell/src/hood-latch/trace-inspector.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/trace-inspector.js"() {
       TRACE_EVENT_KINDS = [
         "turn.start",
         "thought.delta",
@@ -4685,7 +4680,7 @@ ${body}`
     }
   });
 
-  // minos/apps/agentshell/src/hood-latch/supervisor-overlay.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/supervisor-overlay.js
   function formatRelativeOrTime(timestampMs) {
     if (!timestampMs || !Number.isFinite(timestampMs)) return "n/a";
     const d = new Date(timestampMs);
@@ -4706,7 +4701,7 @@ ${body}`
   }
   var SupervisorOverlay;
   var init_supervisor_overlay = __esm({
-    "minos/apps/agentshell/src/hood-latch/supervisor-overlay.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/supervisor-overlay.js"() {
       SupervisorOverlay = class {
         constructor({
           mountRoot = null,
@@ -5405,7 +5400,7 @@ ${err.message}`;
     }
   });
 
-  // minos/apps/agentshell/src/hood-latch/index.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/index.js
   var hood_latch_exports = {};
   __export(hood_latch_exports, {
     HARNESS_KINDS: () => HARNESS_KINDS,
@@ -5812,7 +5807,7 @@ ${err.message}`;
   }
   var import_meta2, hood_latch_default;
   var init_hood_latch = __esm({
-    "minos/apps/agentshell/src/hood-latch/index.js"() {
+    "../../tmp/minos-as-repro/minos/apps/agentshell/src/hood-latch/index.js"() {
       init_vt100_terminal();
       init_trace_inspector();
       init_supervisor_overlay();
@@ -5822,7 +5817,7 @@ ${err.message}`;
     }
   });
 
-  // minos/apps/agentshell/src/adaptation/profile-engine.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/adaptation/profile-engine.js
   var ERR_GUARDRAIL_CONTRAST = -32010;
   var ERR_PROTECTED_CHROME = -32011;
   var ERR_SANITIZATION_FAILED = -32012;
@@ -6853,7 +6848,7 @@ ${err.message}`;
     }
   };
 
-  // minos/apps/agentshell/src/core/rpc-client.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/core/rpc-client.js
   init_ui_session();
   var PROTOCOL_VERSION = "minosd/v1";
   var POP_UNDO_WINDOW_MS = 8e3;
@@ -8927,7 +8922,7 @@ ${cmdOut}minos$ `;
     }
   };
 
-  // minos/apps/agentshell/src/stage/webgl-stage.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/stage/webgl-stage.js
   var SHADER_PRESET_INDEX = Object.freeze({
     "metaball-aurora": 0,
     "calm-paper": 1,
@@ -9043,7 +9038,7 @@ ${cmdOut}minos$ `;
     }
   };
 
-  // minos/apps/agentshell/src/desktop/desktop-store.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/desktop/desktop-store.js
   var COSMIC_ACCENT_SWATCHES = [
     { id: "cyan", label: "Ciano COSMIC", darkHex: "#63D0DF", lightHex: "#006B77" },
     { id: "blue", label: "Blu", darkHex: "#3B82F6", lightHex: "#1D4ED8" },
@@ -9552,7 +9547,7 @@ ${cmdOut}minos$ `;
     return (desktopStore.systemAlerts || []).filter((a) => !a.read).length;
   }
 
-  // minos/apps/agentshell/src/desktop/desktop-surfaces.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/desktop/desktop-surfaces.js
   var escapeHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   var DESKTOP_ICONS = {
     doc: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
@@ -10499,7 +10494,7 @@ ${cmdOut}minos$ `;
     };
   }
 
-  // minos/apps/agentshell/src/app.js
+  // ../../tmp/minos-as-repro/minos/apps/agentshell/src/app.js
   var ICONS = {
     briefcase: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2.5"/><path d="M8 7V5.5A2.5 2.5 0 0 1 10.5 3h3A2.5 2.5 0 0 1 16 5.5V7"/><line x1="3" y1="12.5" x2="21" y2="12.5"/></svg>`,
     search: `<svg class="bubble-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.8"/><line x1="16.2" y1="16.2" x2="20.5" y2="20.5"/></svg>`,
@@ -12678,18 +12673,29 @@ ${cmdOut}minos$ `;
         <div class="sys-row-list">
           ${d.consents.slice(0, 5).map(
         (g) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
-              <span>${escapeHtml3(g.peer_label)} \xB7 ${escapeHtml3(g.service_label)}</span>
-              <button type="button" class="sys-chip" data-uxp-revoke-consent="${escapeHtml3(g.id)}" style="padding:2px 8px;font-size:10.5px;">Revoca</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml3(g.peer_label)} \xB7 ${escapeHtml3(g.service_label)}</span>
+              <button type="button" class="sys-chip" data-uxp-revoke-consent="${escapeHtml3(g.id)}" style="flex-shrink:0;padding:2px 8px;font-size:10.5px;">Revoca</button>
             </div>`
       ).join("")}
         </div>` : "";
+      const formatLeaseLabel = (l) => {
+        const raw = String(l.principal || "agent").trim();
+        const tools = Array.isArray(l.allowed_tools) && l.allowed_tools.length ? l.allowed_tools.length === 1 && l.allowed_tools[0] === "*" ? "tutti i tool" : l.allowed_tools.slice(0, 2).join(", ") : "MCP";
+        if (raw.startsWith("minos-bubble:")) {
+          const parts = raw.slice("minos-bubble:".length).split(":");
+          const ws = parts[0] || "bubble";
+          const harness = parts[1] ? ` \xB7 ${parts[1]}` : "";
+          return `${ws}${harness} \xB7 ${tools}`;
+        }
+        return `${raw} \xB7 ${tools}`;
+      };
       const leases = d.active_leases || [];
       const leasesHtml = leases.length ? leases.slice(0, 4).map(
         (l) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml3(l.principal || "agent")} \xB7 ${escapeHtml3((l.allowed_tools || []).join(", ") || "MCP")}</span>
-            <button type="button" class="sys-chip" data-uxp-revoke-lease="${escapeHtml3(l.lease_id)}" style="padding:2px 8px;font-size:10.5px;">Revoca</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml3(formatLeaseLabel(l))}</span>
+            <button type="button" class="sys-chip" data-uxp-revoke-lease="${escapeHtml3(l.lease_id)}" style="flex-shrink:0;padding:2px 8px;font-size:10.5px;">Revoca</button>
           </div>`
       ).join("") : activeBubbles.length ? activeBubbles.slice(0, 3).map(
         (b) => `<div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:6px 9px;border-radius:9px;background:rgba(255,255,255,0.04);">
@@ -12824,7 +12830,7 @@ ${cmdOut}minos$ `;
       devicesPopover.querySelectorAll("[data-uxp-enrol-allow]").forEach((el2) => {
         el2.onclick = () => runUxpAction(
           { action: "approve_enrol", id: el2.dataset.uxpEnrolAllow },
-          "Approvazione in corso \u2014 se richiesto premi Ctrl+Alt+Shift+Esc per il PIN\u2026",
+          "Approvazione in corso \u2014 conferma nella finestra di dialogo se richiesto\u2026",
           "Dispositivo associato"
         );
       });
@@ -12834,7 +12840,7 @@ ${cmdOut}minos$ `;
       devicesPopover.querySelectorAll("[data-uxp-consent-allow]").forEach((el2) => {
         el2.onclick = () => runUxpAction(
           { action: "consent_approve", id: el2.dataset.uxpConsentAllow },
-          "Conferma permesso \u2014 se richiesto premi Ctrl+Alt+Shift+Esc per il PIN\u2026",
+          "Conferma permesso \u2014 conferma nella finestra di dialogo se richiesto\u2026",
           "Accesso consentito"
         );
       });

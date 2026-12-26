@@ -48,7 +48,7 @@ impl Form {
     pub fn push(&mut self, purpose: Purpose, text: &str) {
         for c in text.chars() {
             let fits = match purpose {
-                Purpose::Request(Ask::Wait) => false,
+                Purpose::Request(Ask::Wait | Ask::Confirm) => false,
                 p if p.is_pin() => c.is_ascii_digit(),
                 _ => !c.is_control(),
             };
@@ -66,6 +66,9 @@ impl Form {
 
     /// The finished entry, or `None` with `error` or a second round.
     pub fn submit(&mut self, purpose: Purpose) -> Option<Secret> {
+        if purpose == Purpose::Request(Ask::Confirm) {
+            return Some(Secret::new("confirm".into()));
+        }
         if self.typed.is_empty() || purpose == Purpose::Request(Ask::Wait) {
             return None;
         }

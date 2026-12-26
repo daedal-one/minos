@@ -134,6 +134,7 @@ fn acceptable(ask: crate::protocol::Ask, secret: &Secret) -> bool {
     use crate::protocol::Ask;
     let s = secret.expose();
     match ask {
+        Ask::Confirm => !s.trim().is_empty(),
         Ask::Pin => !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
         Ask::NewPin => s.len() >= 6 && s.bytes().all(|b| b.is_ascii_digit()),
         Ask::Passphrase | Ask::NewPassphrase => !s.is_empty(),

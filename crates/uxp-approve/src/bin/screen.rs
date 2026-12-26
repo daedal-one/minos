@@ -1,175 +1,82 @@
-//! The approval screen. Runs alone in its own compositor on its own terminal.
+//! The `Ctrl+Alt+Shift+Esc` MinOS Fleet Diagnostic & Recovery Console.
+//!
+//! Runs in its own isolated Wayland compositor (`cage`) on VT12 so operators can inspect
+//! deployment state, machine/TPM/Secure Boot posture, UXP fabric connectivity, and invoke
+//! recovery actions even if a graphical session is unresponsive or at the login greeter.
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::futures::SinkExt;
+use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::{
     Alignment, Background, Color, Event, Length, Subscription, event, mouse, touch,
 };
-use cosmic::widget::{button, column, container, row, scrollable, space, text};
+use cosmic::widget::{button, column, container, divider, row, scrollable, text};
 use cosmic::{Element, theme};
 use std::time::{Duration, Instant};
-use tokio::io::BufReader;
-use tokio::sync::mpsc;
-use uxp_approve::form::{Form, Purpose};
-use uxp_approve::protocol::{Ask, FromScreen, Item, Lines, SOCKET_DIR, Secret, Status, View, send};
+use uxp_approve::diagnostics::{
+    FleetDiagnostics, OpsRequest, OpsResponse, RecoveryAction, collect_fleet_diagnostics,
+    request_ops,
+};
+use uxp_approve::protocol::{SOCKET_DIR, Secret};
 
-/// Unlike any desktop's, and looked for by the test.
-const BACKGROUND: Color = Color::from_rgb8(0x0b, 0x4a, 0x3a);
-/// Left alone, the screen closes, since nothing else can be shown meanwhile.
-const IDLE: Duration = Duration::from_secs(120);
-const CLOSE_AFTER: Duration = Duration::from_millis(1500);
-/// When one request replaces another, what the user is still typing was meant for the first.
-const PAUSE: Duration = Duration::from_millis(1500);
+/// Signature deep-emerald engineering console backdrop (`#0b4a3a`).
+const CONSOLE_BG: Color = Color::from_rgb8(0x0b, 0x4a, 0x3a);
+/// Auto-return to the user's session if left unattended for 5 minutes.
+const IDLE_CLOSE: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 enum Message {
-    Connected(mpsc::UnboundedSender<FromScreen>),
-    View(View),
-    Disconnected,
-    /// Typed text; a secret so that it never shows up in a log.
-    Text(Secret),
-    Erase,
-    Submit,
-    Refuse,
-    Close,
-    ToggleKeyboard,
-    ToggleShift,
-    ToggleSymbols,
-    ToggleReveal,
+    Refresh,
+    SnapshotLoaded(Box<FleetDiagnostics>),
+    TriggerAction(RecoveryAction),
+    CancelConfirm,
+    ActionFinished {
+        ok: bool,
+        message: String,
+    },
+    ToggleRecoveryKey,
+    RecoveryKeyLoaded(Result<Secret, String>),
     Activity,
     Tick,
+    Close,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Layer {
-    Lower,
-    Upper,
-    Symbols,
-}
-
-struct Screen {
+struct FleetConsole {
     core: Core,
-    broker: Option<mpsc::UnboundedSender<FromScreen>>,
-    view: Option<View>,
-    form: Form,
-    keyboard: bool,
-    layer: Layer,
-    reveal: bool,
+    diag: Option<FleetDiagnostics>,
+    loading: bool,
+    action_busy: Option<RecoveryAction>,
+    pending_confirm: Option<RecoveryAction>,
+    banner: Option<(bool, String)>,
+    recovery_key: Option<Secret>,
+    loading_key: bool,
     last_activity: Instant,
-    paused_until: Option<Instant>,
-    close_at: Option<Instant>,
+    _broker_hold: Option<std::os::unix::net::UnixStream>,
 }
 
-impl Screen {
-    fn item(&self) -> Option<&Item> {
-        self.view.as_ref()?.items.first()
-    }
-
-    /// What the user is typing now, if anything.
-    fn purpose(&self) -> Option<Purpose> {
-        let view = self.view.as_ref()?;
-        view.user.as_ref()?;
-        if view.phrase.is_none() {
-            return Some(Purpose::Phrase);
-        }
-        let item = view.items.first()?;
-        (item.status != Status::Checking).then_some(Purpose::Request(item.request.ask))
-    }
-
-    fn paused(&self) -> bool {
-        self.paused_until.is_some_and(|t| Instant::now() < t)
-    }
-
-    fn tell(&self, message: FromScreen) {
-        if let Some(broker) = &self.broker {
-            let _ = broker.send(message);
-        }
-    }
-
-    fn show(&mut self, view: View) {
-        let before = self.item().map(|i| i.id);
-        let now = view.items.first().map(|i| i.id);
-        if before != now {
-            self.form = Form::default();
-            self.reveal = false;
-        }
-        if before.is_some() && before != now {
-            match now {
-                Some(_) => self.paused_until = Some(Instant::now() + PAUSE),
-                None => self.close_at = Some(Instant::now() + CLOSE_AFTER),
-            }
-        }
-        if now.is_some() {
-            self.close_at = None;
-        }
-        self.view = Some(view);
-    }
-
-    fn submit(&mut self) {
-        let Some(purpose) = self.purpose() else {
-            return;
-        };
-        let Some(entry) = self.form.submit(purpose) else {
-            return;
-        };
-        match purpose {
-            Purpose::Phrase => {
-                self.keyboard = false;
-                self.tell(FromScreen::SetPhrase {
-                    phrase: entry.expose().to_owned(),
-                });
-            }
-            Purpose::Request(_) => {
-                if let Some(id) = self.item().map(|i| i.id) {
-                    self.tell(FromScreen::Answer { id, secret: entry });
-                }
-            }
-        }
+impl FleetConsole {
+    fn fetch_snapshot_task(&mut self) -> Task<Message> {
+        self.loading = true;
+        cosmic::task::future(async move {
+            let snap = match request_ops(&OpsRequest::Snapshot).await {
+                Ok(OpsResponse::Snapshot { diagnostics }) => diagnostics,
+                _ => Box::new(collect_fleet_diagnostics().await),
+            };
+            cosmic::Action::App(Message::SnapshotLoaded(snap))
+        })
     }
 }
 
-/// The connection to the broker. It ends when the broker does.
-fn connection() -> impl cosmic::iced::futures::Stream<Item = Message> {
-    cosmic::iced::stream::channel(16, async |mut ui| {
-        if let Ok(stream) =
-            tokio::net::UnixStream::connect(format!("{SOCKET_DIR}/screen.sock")).await
-        {
-            let (input, mut out) = stream.into_split();
-            let mut lines = Lines::new(BufReader::new(input));
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let _ = ui.send(Message::Connected(tx)).await;
-            loop {
-                tokio::select! {
-                    view = lines.next::<View>() => match view {
-                        Ok(Some(view)) => { let _ = ui.send(Message::View(view)).await; }
-                        _ => break,
-                    },
-                    message = rx.recv() => {
-                        let Some(message) = message else { break };
-                        if send(&mut out, &message).await.is_err() { break }
-                    }
-                }
-            }
-        }
-        let _ = ui.send(Message::Disconnected).await;
-        std::future::pending::<()>().await;
-    })
-}
-
-fn on_event(event: Event, _: event::Status, _: cosmic::iced::window::Id) -> Option<Message> {
+fn on_input_event(event: Event, _: event::Status, _: cosmic::iced::window::Id) -> Option<Message> {
     match event {
         Event::Keyboard(keyboard::Event::KeyPressed {
-            key,
-            text,
-            modifiers,
-            ..
+            key, modifiers, ..
         }) => match key {
-            Key::Named(Named::Enter) => Some(Message::Submit),
-            Key::Named(Named::Backspace) => Some(Message::Erase),
             Key::Named(Named::Escape) if modifiers.is_empty() => Some(Message::Close),
-            _ if modifiers.control() || modifiers.logo() => None,
-            _ => text.map(|t| Message::Text(Secret::new(t.to_string()))),
+            Key::Character(ref c) if modifiers.is_empty() && (c == "r" || c == "R") => {
+                Some(Message::Refresh)
+            }
+            _ => Some(Message::Activity),
         },
         Event::Mouse(mouse::Event::ButtonPressed(_))
         | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Activity),
@@ -177,15 +84,43 @@ fn on_event(event: Event, _: event::Status, _: cosmic::iced::window::Id) -> Opti
     }
 }
 
-impl cosmic::Application for Screen {
+fn kv_line<'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    row::with_capacity(2)
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(container(text::caption(label)).width(Length::Fixed(132.0)))
+        .push(container(text::heading(value).wrapping(Wrapping::WordOrGlyph)).width(Length::Fill))
+        .into()
+}
+
+fn console_card<'a>(
+    title: &'a str,
+    body: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let inner = column::with_capacity(3)
+        .spacing(10)
+        .width(Length::Fill)
+        .push(text::title4(title))
+        .push(divider::horizontal::default())
+        .push(body);
+    container(inner)
+        .padding(18)
+        .width(Length::Fill)
+        .class(theme::Container::Card)
+        .into()
+}
+
+impl cosmic::Application for FleetConsole {
     type Executor = cosmic::executor::Default;
     type Flags = ();
     type Message = Message;
-    const APP_ID: &'static str = "com.minos.Approve";
+    const APP_ID: &'static str = "com.minos.FleetDiagnostics";
 
     fn core(&self) -> &Core {
         &self.core
     }
+
     fn core_mut(&mut self) -> &mut Core {
         &mut self.core
     }
@@ -194,79 +129,115 @@ impl cosmic::Application for Screen {
         core.window.show_headerbar = false;
         core.window.content_container = false;
         core.window.sharp_corners = true;
-        let screen = Self {
+
+        // Hold `screen.sock` while open so `uxp-approve-broker` suppresses duplicate SAK starts.
+        let hold =
+            std::os::unix::net::UnixStream::connect(format!("{SOCKET_DIR}/screen.sock")).ok();
+
+        let mut app = Self {
             core,
-            broker: None,
-            view: None,
-            form: Form::default(),
-            keyboard: false,
-            layer: Layer::Lower,
-            reveal: false,
+            diag: None,
+            loading: false,
+            action_busy: None,
+            pending_confirm: None,
+            banner: None,
+            recovery_key: None,
+            loading_key: false,
             last_activity: Instant::now(),
-            paused_until: None,
-            close_at: None,
+            _broker_hold: hold,
         };
-        (screen, Task::none())
+        let task = app.fetch_snapshot_task();
+        (app, task)
     }
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            Subscription::run(connection),
-            event::listen_with(on_event),
-            cosmic::iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick),
+            event::listen_with(on_input_event),
+            cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::Tick),
         ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        if !matches!(
-            message,
-            Message::Connected(_) | Message::View(_) | Message::Tick
-        ) {
+        if !matches!(message, Message::Tick | Message::SnapshotLoaded(_)) {
             self.last_activity = Instant::now();
         }
         match message {
-            Message::Connected(broker) => self.broker = Some(broker),
-            Message::View(view) => self.show(view),
-            Message::Disconnected | Message::Close => return cosmic::iced::exit(),
-            Message::Text(_) | Message::Erase | Message::Submit | Message::Refuse
-                if self.paused() => {}
-            Message::Text(t) => {
-                if let Some(purpose) = self.purpose() {
-                    self.form.push(purpose, t.expose());
-                }
-                if self.layer == Layer::Upper {
-                    self.layer = Layer::Lower;
-                }
-            }
-            Message::Erase => self.form.erase(),
-            Message::Submit => self.submit(),
-            Message::Refuse => {
-                if let Some(id) = self.item().map(|i| i.id) {
-                    self.tell(FromScreen::Refuse { id });
-                }
-            }
-            Message::ToggleKeyboard => self.keyboard = !self.keyboard,
-            Message::ToggleShift => {
-                self.layer = if self.layer == Layer::Upper {
-                    Layer::Lower
-                } else {
-                    Layer::Upper
-                }
-            }
-            Message::ToggleSymbols => {
-                self.layer = if self.layer == Layer::Symbols {
-                    Layer::Lower
-                } else {
-                    Layer::Symbols
-                }
-            }
-            Message::ToggleReveal => self.reveal = !self.reveal,
+            Message::Close => return cosmic::iced::exit(),
             Message::Activity => {}
             Message::Tick => {
-                if self.close_at.is_some_and(|t| Instant::now() >= t)
-                    || self.last_activity.elapsed() > IDLE
-                {
+                if self.last_activity.elapsed() > IDLE_CLOSE {
                     return cosmic::iced::exit();
+                }
+            }
+            Message::Refresh => {
+                if !self.loading {
+                    return self.fetch_snapshot_task();
+                }
+            }
+            Message::SnapshotLoaded(diag) => {
+                self.loading = false;
+                if !diag.can_reveal_recovery_key {
+                    self.recovery_key = None;
+                }
+                self.diag = Some(*diag);
+            }
+            Message::CancelConfirm => {
+                self.pending_confirm = None;
+            }
+            Message::TriggerAction(action) => {
+                if self.action_busy.is_some() {
+                    return Task::none();
+                }
+                if action.needs_confirmation() && self.pending_confirm != Some(action) {
+                    self.pending_confirm = Some(action);
+                    return Task::none();
+                }
+                self.pending_confirm = None;
+                self.action_busy = Some(action);
+                self.banner = Some((true, format!("Running {}…", action.label())));
+                return cosmic::task::future(async move {
+                    let (ok, message) = match request_ops(&OpsRequest::Action { action }).await {
+                        Ok(OpsResponse::ActionResult { ok, message }) => (ok, message),
+                        Ok(OpsResponse::Error { message }) => (false, message),
+                        Ok(_) => (false, "Unexpected response from ops daemon.".into()),
+                        Err(e) => (false, format!("Ops daemon unavailable: {e}")),
+                    };
+                    cosmic::Action::App(Message::ActionFinished { ok, message })
+                });
+            }
+            Message::ActionFinished { ok, message } => {
+                self.action_busy = None;
+                self.banner = Some((ok, message));
+                return self.fetch_snapshot_task();
+            }
+            Message::ToggleRecoveryKey => {
+                if self.recovery_key.is_some() {
+                    self.recovery_key = None;
+                    return Task::none();
+                }
+                if self.loading_key {
+                    return Task::none();
+                }
+                self.loading_key = true;
+                return cosmic::task::future(async move {
+                    let res = match request_ops(&OpsRequest::RevealRecoveryKey).await {
+                        Ok(OpsResponse::RecoveryKey { key }) => Ok(key),
+                        Ok(OpsResponse::Error { message }) => Err(message),
+                        Ok(_) => Err("Unexpected response.".into()),
+                        Err(e) => Err(format!("Ops daemon unavailable: {e}")),
+                    };
+                    cosmic::Action::App(Message::RecoveryKeyLoaded(res))
+                });
+            }
+            Message::RecoveryKeyLoaded(res) => {
+                self.loading_key = false;
+                match res {
+                    Ok(secret) => {
+                        self.recovery_key = Some(secret);
+                    }
+                    Err(err) => {
+                        self.banner = Some((false, err));
+                    }
                 }
             }
         }
@@ -274,29 +245,100 @@ impl cosmic::Application for Screen {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut page = column::with_capacity(4)
+        let subtitle = match &self.diag {
+            Some(d) => format!(
+                "{} ({}) · Kernel {} · Uptime {} · Active session: {} ({}{})",
+                d.hostname,
+                d.arch,
+                d.kernel,
+                d.uptime,
+                d.active_user,
+                d.session_desktop,
+                if d.session_locked { ", locked" } else { "" },
+            ),
+            None => "Collecting live machine, deployment, and UXP fabric telemetry…".into(),
+        };
+
+        let header_actions = row::with_capacity(2)
             .spacing(10)
-            .align_x(Alignment::Center)
-            .max_width(600);
-        page = page.push(text::caption("MinOS approval screen"));
-        let phrase = self.view.as_ref().and_then(|v| v.phrase.as_deref());
-        if let Some(phrase) = phrase {
-            page = page.push(text::title3(phrase)).push(text::caption(
-                "Your phrase. If it is missing or wrong, this is not the real screen.",
-            ));
-        }
-        page = page.push(
-            container(self.view_card())
-                .padding(24)
+            .align_y(Alignment::Center)
+            .push(
+                button::standard(if self.loading {
+                    "Refreshing…"
+                } else {
+                    "Refresh (R)"
+                })
+                .on_press(Message::Refresh),
+            )
+            .push(button::suggested("Return to Session (Esc)").on_press(Message::Close));
+
+        let header = row::with_capacity(2)
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(
+                column::with_capacity(2)
+                    .spacing(4)
+                    .width(Length::Fill)
+                    .push(text::title3("MinOS Fleet Diagnostic & Recovery Console"))
+                    .push(text::caption(subtitle).wrapping(Wrapping::WordOrGlyph)),
+            )
+            .push(container(header_actions).width(Length::Shrink));
+
+        let mut page = column::with_capacity(5)
+            .spacing(14)
+            .max_width(1060)
+            .width(Length::Fill)
+            .push(header);
+
+        if let Some((ok, ref msg)) = self.banner {
+            let prefix = if ok { "Status" } else { "Alert" };
+            page = page.push(
+                container(
+                    text::heading(format!("{prefix}: {msg}")).wrapping(Wrapping::WordOrGlyph),
+                )
+                .padding([10, 14])
                 .width(Length::Fill)
                 .class(theme::Container::Card),
-        );
-        let page = container(page).center_x(Length::Fill).padding(12);
-        container(scrollable(page))
-            .center(Length::Fill)
+            );
+        }
+
+        if let Some(ref d) = self.diag {
+            let left_col = column::with_capacity(2)
+                .spacing(14)
+                .width(Length::FillPortion(1))
+                .push(self.view_deployment_card(d))
+                .push(self.view_machine_card(d));
+
+            let right_col = column::with_capacity(2)
+                .spacing(14)
+                .width(Length::FillPortion(1))
+                .push(self.view_uxp_card(d))
+                .push(self.view_recovery_card(d));
+
+            page = page.push(
+                row::with_capacity(2)
+                    .spacing(14)
+                    .width(Length::Fill)
+                    .push(left_col)
+                    .push(right_col),
+            );
+        } else {
+            page = page.push(
+                container(text::body("Loading telemetry…"))
+                    .padding(24)
+                    .width(Length::Fill)
+                    .class(theme::Container::Card),
+            );
+        }
+
+        let centered = container(page).center_x(Length::Fill).padding(20);
+        container(scrollable(centered))
+            .width(Length::Fill)
+            .height(Length::Fill)
             .class(theme::Container::custom(|theme| {
                 cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(BACKGROUND)),
+                    background: Some(Background::Color(CONSOLE_BG)),
                     text_color: Some(theme.cosmic().on_bg_color().into()),
                     ..Default::default()
                 }
@@ -305,263 +347,179 @@ impl cosmic::Application for Screen {
     }
 }
 
-impl Screen {
-    fn view_card(&self) -> Element<'_, Message> {
-        let mut card = column::with_capacity(16).spacing(12).width(Length::Fill);
-        let Some(view) = &self.view else {
-            return card.push(text::body("One moment…")).into();
-        };
-        let Some(user) = &view.user else {
-            return card
-                .push(text::title4("Nothing to approve"))
-                .push(text::body(
-                    "Log in first. Requests are shown to the user they are for.",
-                ))
-                .push(button::standard("Close").on_press(Message::Close))
-                .into();
-        };
-        if self.purpose() == Some(Purpose::Phrase) {
-            card = card
-                .push(text::title4("Choose your phrase"))
-                .push(text::body(
-                    "A few words that only you know, such as “blue goat on a bicycle”. This screen \
-                     always shows them. A program that imitates it cannot, so never type your PIN \
-                     where your phrase is missing. Do not use a password.",
-                ))
-                .push(self.view_entry(true));
-            card = self.push_keys(card);
-            let mut buttons = row::with_capacity(3).spacing(8);
-            buttons = buttons.push(button::suggested("Save").on_press(Message::Submit));
-            return card
-                .push(buttons.push(button::standard("Not now").on_press(Message::Close)))
-                .into();
-        }
-        let Some(item) = view.items.first() else {
-            let title = match &view.notice {
-                Some(notice) => notice.as_str(),
-                None if self.close_at.is_some() => "This request has ended",
-                None => "Nothing is waiting",
-            };
-            return card
-                .push(text::title4(title))
-                .push(button::suggested("Close").on_press(Message::Close))
-                .into();
-        };
-
-        let request = &item.request;
-        card = card.push(text::caption(match view.items.len() {
-            1 => format!("For {}", user.name),
-            n => format!("For {} · 1 of {n}", user.name),
-        }));
-        card = card.push(text::title4(&request.title));
-        for d in &request.details {
-            card = card.push(
-                row::with_capacity(2)
-                    .spacing(12)
-                    .push(text::body(&d.label).width(Length::Fixed(140.0)))
-                    .push(text::heading(&d.value).width(Length::Fill)),
-            );
-        }
-        if let Some(code) = &request.code {
-            card = card
-                .push(text::body(
-                    "Check that the other device shows the same code:",
-                ))
-                .push(text::title2(code));
-        }
-        if self.paused() {
-            return card
-                .push(text::body(
-                    "The previous request has ended. This is another one.",
-                ))
-                .into();
-        }
-        match &item.status {
-            Status::Checking => return card.push(text::body("Checking…")).into(),
-            Status::Wrong { message } if self.form.error.is_none() => {
-                card = card.push(text::heading(message))
-            }
-            _ => {}
-        }
-        let what = match (request.ask, self.form.repeating()) {
-            (Ask::Pin, _) => "Type your PIN to approve.",
-            (Ask::Passphrase, _) => "Type your passphrase to approve.",
-            (Ask::NewPin, false) => "Choose a PIN with six or more digits.",
-            (Ask::NewPassphrase, false) => "Choose a passphrase.",
-            (Ask::NewPin | Ask::NewPassphrase, true) => "Type it again.",
-            (Ask::Wait, _) => "Use your fingerprint or security key.",
-        };
-        card = card.push(text::body(request.hint.as_deref().unwrap_or(what)));
-        if request.hint.is_some() && self.form.repeating() {
-            card = card.push(text::body(what));
-        }
-        let approve = button::suggested(if request.ask.is_new() {
-            "Continue"
+impl FleetConsole {
+    fn view_deployment_card<'a>(&self, d: &'a FleetDiagnostics) -> Element<'a, Message> {
+        let failures = if d.boot_failures.is_empty() {
+            "None recorded".into()
         } else {
-            "Approve"
-        })
-        .on_press_maybe((!self.form.typed().is_empty()).then_some(Message::Submit));
-        let refuse = button::destructive("Refuse").on_press(Message::Refuse);
-        let later = button::standard("Decide later").on_press(Message::Close);
-        if request.ask != Ask::Wait {
-            card = card.push(self.view_entry(self.reveal));
-        }
-        // Beside the number pad, so that all of it fits on a low screen.
-        if request.ask.is_pin() {
-            let buttons = column::with_capacity(4)
-                .spacing(8)
-                .push(approve)
-                .push(refuse)
-                .push(later);
-            return card
-                .push(
-                    row::with_capacity(2)
-                        .spacing(24)
-                        .push(self.view_pad())
-                        .push(buttons),
-                )
-                .into();
-        }
-        let mut buttons = row::with_capacity(4).spacing(8);
-        if request.ask != Ask::Wait {
-            card = self.push_keys(card);
-            buttons = buttons.push(approve);
-        }
-        card.push(buttons.push(refuse).push(space::horizontal()).push(later))
-            .into()
+            d.boot_failures.join(", ")
+        };
+        let body = column::with_capacity(6)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(kv_line("Booted Generation", d.current_generation.clone()))
+            .push(kv_line("Root EROFS CID", d.root_cid.clone()))
+            .push(kv_line("OTA Staging", d.staged_update.clone()))
+            .push(kv_line("Rollback Target", d.rollback_generation.clone()))
+            .push(kv_line("Boot Assessment", d.boot_blessed.clone()))
+            .push(kv_line("Boot Failure Logs", failures));
+        console_card("Deployment & Boot Integrity", body)
     }
 
-    fn view_pad(&self) -> Element<'_, Message> {
-        column::with_capacity(4)
-            .spacing(4)
-            .width(Length::Fixed(280.0))
-            .push(key_row(&["1", "2", "3"]))
-            .push(key_row(&["4", "5", "6"]))
-            .push(key_row(&["7", "8", "9"]))
+    fn view_machine_card<'a>(&self, d: &'a FleetDiagnostics) -> Element<'a, Message> {
+        let nets = if d.network_interfaces.is_empty() {
+            "No active network interfaces".into()
+        } else {
+            d.network_interfaces.join("\n")
+        };
+        let body = column::with_capacity(8)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(kv_line("Machine ID", d.machine_id.clone()))
+            .push(kv_line("Secure Boot", d.secure_boot.clone()))
+            .push(kv_line("TPM 2.0", d.tpm2_posture.clone()))
+            .push(kv_line("Vault Escrow", d.vault_escrow.clone()))
+            .push(kv_line("CPU & Load", d.cpu_summary.clone()))
+            .push(kv_line("Memory", d.memory_summary.clone()))
+            .push(kv_line("State Volume", d.storage_summary.clone()))
+            .push(kv_line("Network", nets));
+        console_card("Machine, Hardware Security & Network", body)
+    }
+
+    fn view_uxp_card<'a>(&self, d: &'a FleetDiagnostics) -> Element<'a, Message> {
+        let mut body = column::with_capacity(10)
+            .spacing(8)
+            .width(Length::Fill)
+            .push(kv_line(
+                "Node Identity",
+                format!("{} ({})", d.uxp_device_name, d.uxp_device_id),
+            ))
+            .push(kv_line("Fabric ID", d.uxp_fabric_id.clone()))
+            .push(kv_line("QUIC Endpoint", d.uxp_listen_addr.clone()))
+            .push(kv_line("Key Service", d.keyd_posture.clone()))
+            .push(kv_line(
+                "Active Consents",
+                format!("{} granted", d.uxp_consents_count),
+            ));
+
+        body = body.push(divider::horizontal::light());
+        if d.uxp_peers.is_empty() {
+            body = body.push(text::caption("Paired Peers: None"));
+        } else {
+            body = body.push(text::caption(format!("Paired Peers ({}):", d.uxp_peers.len())));
+            for p in &d.uxp_peers {
+                let status = if p.online {
+                    match p.rtt_ms {
+                        Some(ms) => format!("Online · {ms} ms · {}", p.endpoint),
+                        None => format!("Online · {}", p.endpoint),
+                    }
+                } else {
+                    format!("Offline · {}", p.endpoint)
+                };
+                body = body.push(kv_line("Peer", format!("{} ({status})", p.alias)));
+            }
+        }
+
+        body = body.push(divider::horizontal::light());
+        let units_line = d
+            .units
+            .iter()
+            .map(|u| {
+                let short = u.unit.trim_end_matches(".service");
+                format!("{short}: {}", u.state)
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        body = body.push(text::caption(units_line).wrapping(Wrapping::WordOrGlyph));
+
+        console_card("UXP Fabric & Core Services", body)
+    }
+
+    fn view_recovery_card<'a>(&'a self, d: &'a FleetDiagnostics) -> Element<'a, Message> {
+        let busy = self.action_busy.is_some();
+
+        let action_btn = |action: RecoveryAction, destructive: bool| -> Element<'_, Message> {
+            let mut b = if destructive {
+                button::destructive(action.label())
+            } else {
+                button::standard(action.label())
+            };
+            if !busy {
+                b = b.on_press(Message::TriggerAction(action));
+            }
+            b.into()
+        };
+
+        let mut body = column::with_capacity(7)
+            .spacing(10)
+            .width(Length::Fill)
+            .push(text::caption(
+                "Maintenance & emergency recovery actions execute through the privileged system ops broker:",
+            ))
             .push(
                 row::with_capacity(2)
-                    .spacing(4)
-                    .push(key("0", Message::Text(Secret::new("0".into())), 1))
-                    .push(key("Delete", Message::Erase, 2)),
+                    .spacing(8)
+                    .push(action_btn(RecoveryAction::CheckOtaUpdate, false))
+                    .push(action_btn(RecoveryAction::RestartUxpStack, false)),
             )
-            .into()
-    }
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .push(action_btn(RecoveryAction::EscrowAndReseal, false))
+                    .push(action_btn(RecoveryAction::RestartGraphicalSession, false)),
+            )
+            .push(
+                row::with_capacity(2)
+                    .spacing(8)
+                    .push(action_btn(RecoveryAction::RebootSystem, true))
+                    .push(action_btn(RecoveryAction::RebootFirmwareSetup, true)),
+            );
 
-    fn view_entry(&self, reveal: bool) -> Element<'_, Message> {
-        let typed = self.form.typed();
-        let shown = if reveal {
-            typed.to_owned()
-        } else {
-            "●".repeat(typed.chars().count())
-        };
-        let field = container(text::title4(shown + "▏"))
-            .padding([10, 14])
-            .width(Length::Fill)
-            .class(theme::Container::Secondary);
-        match self.form.error {
-            None => field.into(),
-            Some(error) => column::with_capacity(2)
-                .spacing(6)
-                .push(field)
-                .push(text::heading(error))
-                .into(),
-        }
-    }
-
-    fn push_keys<'a>(
-        &'a self,
-        card: cosmic::widget::Column<'a, Message, cosmic::Theme, cosmic::Renderer>,
-    ) -> cosmic::widget::Column<'a, Message, cosmic::Theme, cosmic::Renderer> {
-        let mut toggles = row::with_capacity(2).spacing(8);
-        toggles = toggles.push(
-            button::text(if self.keyboard {
-                "Hide keyboard"
-            } else {
-                "Show keyboard"
-            })
-            .on_press(Message::ToggleKeyboard),
-        );
-        if self.purpose() != Some(Purpose::Phrase) {
-            toggles = toggles.push(
-                button::text(if self.reveal {
-                    "Hide text"
-                } else {
-                    "Show text"
-                })
-                .on_press(Message::ToggleReveal),
+        if let Some(confirm_act) = self.pending_confirm {
+            body = body.push(divider::horizontal::light()).push(
+                row::with_capacity(3)
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .push(
+                        container(
+                            text::heading(format!("Confirm {}?", confirm_act.label()))
+                                .wrapping(Wrapping::WordOrGlyph),
+                        )
+                        .width(Length::Fill),
+                    )
+                    .push(button::standard("Cancel").on_press(Message::CancelConfirm))
+                    .push(
+                        button::destructive("Confirm")
+                            .on_press(Message::TriggerAction(confirm_act)),
+                    ),
             );
         }
-        let card = card.push(toggles);
-        if !self.keyboard {
-            return card;
+
+        if d.can_reveal_recovery_key {
+            body = body.push(divider::horizontal::light());
+            let lbl = if self.recovery_key.is_some() {
+                "Hide LUKS2 Recovery Key"
+            } else if self.loading_key {
+                "Loading…"
+            } else {
+                "Reveal LUKS2 Recovery Key"
+            };
+            body = body.push(button::standard(lbl).on_press(Message::ToggleRecoveryKey));
+            if let Some(ref secret) = self.recovery_key {
+                body = body.push(
+                    container(
+                        text::monotext(secret.expose().to_owned())
+                            .wrapping(Wrapping::WordOrGlyph),
+                    )
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .class(theme::Container::List),
+                );
+            }
         }
-        let rows: [&[&str]; 3] = match self.layer {
-            Layer::Lower => [
-                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-                &["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-                &["z", "x", "c", "v", "b", "n", "m"],
-            ],
-            Layer::Upper => [
-                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-                &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
-                &["Z", "X", "C", "V", "B", "N", "M"],
-            ],
-            Layer::Symbols => [
-                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-                &["!", "@", "#", "$", "%", "&", "*", "(", ")", "'"],
-                &["-", "_", "=", "+", "/", ":", ";", "?"],
-            ],
-        };
-        let shift = row::with_capacity(9)
-            .spacing(4)
-            .width(Length::Fill)
-            .push(key("Shift", Message::ToggleShift, 2))
-            .push(key_row(rows[2]).width(Length::FillPortion(7)))
-            .push(key("Delete", Message::Erase, 2));
-        let bottom = row::with_capacity(4)
-            .spacing(4)
-            .width(Length::Fill)
-            .push(key(
-                if self.layer == Layer::Symbols {
-                    "abc"
-                } else {
-                    "123"
-                },
-                Message::ToggleSymbols,
-                2,
-            ))
-            .push(key(",", Message::Text(Secret::new(",".into())), 1))
-            .push(key("Space", Message::Text(Secret::new(" ".into())), 6))
-            .push(key(".", Message::Text(Secret::new(".".into())), 1));
-        card.push(
-            column::with_capacity(4)
-                .spacing(4)
-                .push(key_row(rows[0]))
-                .push(key_row(rows[1]))
-                .push(shift)
-                .push(bottom),
-        )
+
+        console_card("Recovery & Fleet Maintenance", body)
     }
-}
-
-fn key_row<'a>(
-    keys: &[&'static str],
-) -> cosmic::widget::Row<'a, Message, cosmic::Theme, cosmic::Renderer> {
-    keys.iter().fold(
-        row::with_capacity(keys.len())
-            .spacing(4)
-            .width(Length::Fill),
-        |r, k| r.push(key(k, Message::Text(Secret::new((*k).into())), 1)),
-    )
-}
-
-fn key<'a>(label: &'static str, message: Message, portion: u16) -> Element<'a, Message> {
-    button::custom(container(text::body(label)).center_x(Length::Fill))
-        .width(Length::FillPortion(portion))
-        .padding([12, 2])
-        .class(theme::Button::Standard)
-        .on_press(message)
-        .into()
 }
 
 fn main() -> cosmic::iced::Result {
@@ -570,5 +528,5 @@ fn main() -> cosmic::iced::Result {
         .transparent(false)
         .client_decorations(true)
         .resizable(None);
-    cosmic::app::run::<Screen>(settings, ())
+    cosmic::app::run::<FleetConsole>(settings, ())
 }
