@@ -36,28 +36,53 @@ pub fn parse_cmdline_file(path: &Path) -> Result<BootCmdline, BootError> {
 pub fn parse_cmdline(input: &str) -> Result<BootCmdline, BootError> {
     let mut generation: Option<u64> = None;
     let mut root_cid: Option<[u8; 32]> = None;
-    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
-    let mut offline_fallback = false;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut offline_fallback: Option<bool> = None;
 
     for token in split_cmdline_tokens(input) {
         if let Some(val) = token.strip_prefix("minos.gen=") {
+            if generation.is_some() {
+                return Err(BootError::Cmdline(
+                    "duplicate parameter minos.gen is forbidden".into(),
+                ));
+            }
             let parsed = val.parse::<u64>().map_err(|_| {
                 BootError::Cmdline(format!("invalid minos.gen value {val:?}: expected unsigned integer"))
             })?;
             generation = Some(parsed);
         } else if let Some(val) = token.strip_prefix("minos.cid=") {
+            if root_cid.is_some() {
+                return Err(BootError::Cmdline(
+                    "duplicate parameter minos.cid is forbidden".into(),
+                ));
+            }
             root_cid = Some(decode_hex_32(val).map_err(|e| {
                 BootError::Cmdline(format!("invalid minos.cid value: {e}"))
             })?);
         } else if let Some(val) = token.strip_prefix("minos.state=") {
+            if state_dir.is_some() {
+                return Err(BootError::Cmdline(
+                    "duplicate parameter minos.state is forbidden".into(),
+                ));
+            }
             if val.is_empty() {
                 return Err(BootError::Cmdline("minos.state must not be empty".into()));
             }
-            state_dir = PathBuf::from(val);
+            state_dir = Some(PathBuf::from(val));
         } else if token == "minos.offline_fallback" {
-            offline_fallback = true;
+            if offline_fallback.is_some() {
+                return Err(BootError::Cmdline(
+                    "duplicate parameter minos.offline_fallback is forbidden".into(),
+                ));
+            }
+            offline_fallback = Some(true);
         } else if let Some(val) = token.strip_prefix("minos.offline_fallback=") {
-            offline_fallback = match val {
+            if offline_fallback.is_some() {
+                return Err(BootError::Cmdline(
+                    "duplicate parameter minos.offline_fallback is forbidden".into(),
+                ));
+            }
+            let parsed = match val {
                 "1" | "true" | "yes" => true,
                 "0" | "false" | "no" => false,
                 other => {
@@ -66,6 +91,7 @@ pub fn parse_cmdline(input: &str) -> Result<BootCmdline, BootError> {
                     )));
                 }
             };
+            offline_fallback = Some(parsed);
         }
     }
 
@@ -77,8 +103,8 @@ pub fn parse_cmdline(input: &str) -> Result<BootCmdline, BootError> {
     Ok(BootCmdline {
         generation,
         root_cid,
-        state_dir,
-        offline_fallback,
+        state_dir: state_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR)),
+        offline_fallback: offline_fallback.unwrap_or(false),
     })
 }
 
@@ -147,5 +173,31 @@ mod tests {
         assert!(parse_cmdline(&format!("minos.gen=abc minos.cid={SAMPLE_CID}")).is_err());
         assert!(parse_cmdline("minos.gen=42 minos.cid=deadbeef").is_err());
         assert!(parse_cmdline(&format!("minos.gen=42 minos.cid={SAMPLE_CID} minos.offline_fallback=maybe")).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_minos_identity_params_from_appended_addons() {
+        let other_cid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        assert!(
+            parse_cmdline(&format!("minos.gen=42 minos.cid={SAMPLE_CID} minos.gen=1")).is_err()
+        );
+        assert!(
+            parse_cmdline(&format!(
+                "minos.gen=42 minos.cid={SAMPLE_CID} minos.cid={other_cid}"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_cmdline(&format!(
+                "minos.gen=42 minos.cid={SAMPLE_CID} minos.state=/mnt/state minos.state=/tmp/evil"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_cmdline(&format!(
+                "minos.gen=42 minos.cid={SAMPLE_CID} minos.offline_fallback=0 minos.offline_fallback=1"
+            ))
+            .is_err()
+        );
     }
 }
