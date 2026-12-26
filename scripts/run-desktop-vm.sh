@@ -30,6 +30,14 @@ if [ "${MINOS_SKIP_BUILD:-0}" != "1" ]; then
             | docker --context "$context" exec -i "$container" tar -C /tmp/UXP -xf -
         uxp_override="--override-input uxp path:/tmp/UXP --no-write-lock-file"
     fi
+    if [ -d "$minos_repo/../cosmic-greeter" ]; then
+        echo "Syncing cosmic-greeter sources to $container..."
+        docker --context "$context" exec "$container" sh -c 'rm -rf /tmp/cosmic-greeter && mkdir -p /tmp/cosmic-greeter'
+        COPYFILE_DISABLE=1 tar -C "$minos_repo/../cosmic-greeter" --no-xattrs \
+            --exclude=target --exclude=.git -cf - . \
+            | docker --context "$context" exec -i "$container" tar -C /tmp/cosmic-greeter -xf -
+        uxp_override="$uxp_override --override-input cosmic-greeter path:/tmp/cosmic-greeter --no-write-lock-file"
+    fi
 
     echo "Building MinOS graphical COSMIC HVF artifacts (.#desktop-hvf-artifacts)..."
     docker --context "$context" exec "$container" sh -c "

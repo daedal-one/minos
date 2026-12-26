@@ -11,6 +11,7 @@ set -euo pipefail
 
 MINOS_REPO="$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)"
 UXP_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../UXP" && pwd -P)"
+COSMIC_GREETER_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../cosmic-greeter" && pwd -P)"
 PUBLISHER_DIR="${MINOS_OS_PUBLISHER_DIR:-$HOME/.config/uxp/os-publisher}"
 REPO_DIR="${UXP_SHARE_DIR:-$HOME/UXP-Shared}/os"
 OUT_ISO="$MINOS_REPO/minos-installer-x86_64.iso"
@@ -68,6 +69,7 @@ if [ -z "$REMOTE_HOST" ]; then
   ISO_OUT="$(MINOS_INSTALLER_REPO="$REPO_ABS" nix build --no-link --print-out-paths --impure \
     --no-write-lock-file \
     --override-input uxp "path:$UXP_REPO" \
+    --override-input cosmic-greeter "path:$COSMIC_GREETER_REPO" \
     "path:$MINOS_REPO#packages.x86_64-linux.installer-iso"
   )"
   cp -f "$ISO_OUT"/iso/*.iso "$OUT_ISO"
@@ -77,9 +79,10 @@ else
   REMOTE_REPO="$(ssh "$REMOTE_HOST" 'mkdir -p "$HOME/.cache/minos-os-repo" && printf "%s" "$HOME/.cache/minos-os-repo"')"
   REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
-  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' && chmod 0700 '$REMOTE_BASE'"
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/cosmic-greeter-src' && chmod 0700 '$REMOTE_BASE'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
+  rsync -az --delete --exclude target --exclude .git "$COSMIC_GREETER_REPO/" "$REMOTE_HOST:$REMOTE_BASE/cosmic-greeter-src/"
   LOCAL_GEN="$(sed -n 's/.*"latest_generation"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$REPO_ABS/channels/x86_64-linux/stable.json" 2>/dev/null | head -n1)"
   REMOTE_GEN="$(ssh "$REMOTE_HOST" "sed -n 's/.*\"latest_generation\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' '$REMOTE_REPO/channels/x86_64-linux/stable.json' 2>/dev/null | head -n1")"
   LOCAL_GEN="${LOCAL_GEN:-0}"
@@ -109,6 +112,7 @@ REMOTE_DIR="$1"
 REPO_CACHE="$2"
 MINOS_INSTALLER_REPO="$REPO_CACHE" nix build --no-link --print-out-paths --impure --max-jobs 1 --cores 4 \
   --override-input uxp "path:$REMOTE_DIR/uxp-src" \
+  --override-input cosmic-greeter "path:$REMOTE_DIR/cosmic-greeter-src" \
   --no-write-lock-file \
   "path:$REMOTE_DIR/minos#packages.x86_64-linux.installer-iso"
 REMOTE_EOF

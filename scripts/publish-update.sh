@@ -19,6 +19,11 @@ if [ -d "$MINOS_REPO/../uxp-src" ]; then
 else
   UXP_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../UXP" && pwd -P)"
 fi
+if [ -d "$MINOS_REPO/../cosmic-greeter-src" ]; then
+  COSMIC_GREETER_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../cosmic-greeter-src" && pwd -P)"
+else
+  COSMIC_GREETER_REPO="$(CDPATH= cd -P -- "$MINOS_REPO/../cosmic-greeter" && pwd -P)"
+fi
 GEN=""
 PUBLISHER_DIR="${MINOS_OS_PUBLISHER_DIR:-$HOME/.config/uxp/os-publisher}"
 REPO_DIR="${UXP_SHARE_DIR:-$HOME/UXP-Shared}/os"
@@ -96,7 +101,7 @@ if [ -z "$REMOTE_HOST" ]; then
   trap 'rm -rf "$WORK"' EXIT
 
   echo "[1/3] Building MinOS bare-metal closure, initrd, and uxp-boot for $ARCH..."
-  NIX_FLAGS=(--impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --max-jobs 1 --cores 4)
+  NIX_FLAGS=(--impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --override-input cosmic-greeter "path:$COSMIC_GREETER_REPO" --max-jobs 1 --cores 4)
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#packages.$ARCH.uxp-boot" --out-link "$WORK/uxp-boot"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#packages.$ARCH.bare-metal-erofs" --out-link "$WORK/erofs"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.system.build.toplevel" --out-link "$WORK/toplevel"
@@ -111,10 +116,10 @@ if [ -z "$REMOTE_HOST" ]; then
   [ "$ARCH" = "aarch64-linux" ] && KERNEL_IMG="$WORK/kernel/Image"
 
   echo "[2/3] Assembling canonical UKIs for generation $GEN (cid=$ROOT_CID)..."
-  STUB_DRV="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemd.outPath")"
+  STUB_DRV="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --override-input cosmic-greeter "path:$COSMIC_GREETER_REPO" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemd.outPath")"
   nix build "${NIX_FLAGS[@]}" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.pkgs.systemdUkify" --out-link "$WORK/ukify"
-  BASE_PARAMS="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --apply 'ps: builtins.concatStringsSep " " (builtins.filter (p: !(builtins.substring 0 10 p == "minos.gen=") && !(builtins.substring 0 10 p == "minos.cid=")) ps)' "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelParams")"
-  UNAME_VER="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel.modDirVersion")"
+  BASE_PARAMS="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --override-input cosmic-greeter "path:$COSMIC_GREETER_REPO" --apply 'ps: builtins.concatStringsSep " " (builtins.filter (p: !(builtins.substring 0 10 p == "minos.gen=") && !(builtins.substring 0 10 p == "minos.cid=")) ps)' "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelParams")"
+  UNAME_VER="$(nix eval --raw --impure --no-write-lock-file --override-input uxp "path:$UXP_REPO" --override-input cosmic-greeter "path:$COSMIC_GREETER_REPO" "path:$MINOS_REPO#nixosConfigurations.minos-bare-metal-${ARCH%-linux}.config.boot.kernelPackages.kernel.modDirVersion")"
   STUB="$STUB_DRV/lib/systemd/boot/efi/linux${EFI_ARCH}.efi.stub"
   SDBOOT="$STUB_DRV/lib/systemd/boot/efi/systemd-boot${EFI_ARCH}.efi"
   CMDLINE="init=$(readlink -f "$WORK/toplevel")/init $BASE_PARAMS minos.gen=$GEN minos.cid=$ROOT_CID"
@@ -178,9 +183,10 @@ else
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
   REMOTE_BASE="$(ssh "$REMOTE_HOST" "umask 077 && mktemp -d /tmp/minos-release-build-XXXXXX")"
   trap 'ssh "$REMOTE_HOST" "rm -rf '\''$REMOTE_KEYS'\'' '\''$REMOTE_BASE'\''" >/dev/null 2>&1 || true' EXIT ERR INT TERM
-  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' && chmod 0700 '$REMOTE_BASE' '$REMOTE_KEYS'"
+  ssh "$REMOTE_HOST" "mkdir -p '$REMOTE_BASE/minos' '$REMOTE_BASE/uxp-src' '$REMOTE_BASE/cosmic-greeter-src' && chmod 0700 '$REMOTE_BASE' '$REMOTE_KEYS'"
   rsync -az --delete --exclude target --exclude .git --exclude .vm --exclude .keys --exclude .update-repo --exclude '*.iso' "$MINOS_REPO/" "$REMOTE_HOST:$REMOTE_BASE/minos/"
   rsync -az --delete --exclude '*/target' --exclude .git --exclude 'uxp-macos/.build' --exclude 'uxp-macos/build' "$UXP_REPO/" "$REMOTE_HOST:$REMOTE_BASE/uxp-src/"
+  rsync -az --delete --exclude target --exclude .git "$COSMIC_GREETER_REPO/" "$REMOTE_HOST:$REMOTE_BASE/cosmic-greeter-src/"
   rsync -az --chmod=F600,D700 "$PUBLISHER_DIR/" "$REMOTE_HOST:$REMOTE_KEYS/"
   if [ -d "$REPO_DIR" ] && ! ssh "$REMOTE_HOST" "[ -f '$REMOTE_REPO/channels/$ARCH/$CHANNEL.json' ]"; then
     echo "Seeding remote repo cache ($REMOTE_HOST:$REMOTE_REPO) from local $REPO_DIR..."
