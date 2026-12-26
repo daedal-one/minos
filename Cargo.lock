@@ -6035,6 +6035,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "fips204",
+ "flate2",
  "getrandom 0.3.4",
  "libc",
  "serde",

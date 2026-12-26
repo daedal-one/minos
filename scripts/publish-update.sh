@@ -191,10 +191,101 @@ else
   # Immediately scrub the OS Publisher seed from the remote builder after signing
   ssh "$REMOTE_HOST" "rm -rf '$REMOTE_KEYS'"
 
-  echo "Syncing published Generation $GEN repository to local $REPO_DIR..."
-  mkdir -p "$REPO_DIR"
+  echo "Syncing published Generation $GEN delta to local $REPO_DIR..."
+  mkdir -p "$REPO_DIR/channels/$ARCH" "$REPO_DIR/releases" "$REPO_DIR/manifests" "$REPO_DIR/images" "$REPO_DIR/ukis" "$REPO_DIR/blobs"
   chmod -f u+w "$REPO_DIR/ukis/"*.efi 2>/dev/null || true
-  rsync -a --chmod=Du+rwx,Fu+rw "${RSYNC_PROGRESS[@]}" "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
+
+  # 1. Fetch tiny release statement + publisher key first to learn Generation $GEN's root_cid
+  rsync -rlzW --chmod=Du+rwx,Fu+rw \
+    "$REMOTE_HOST:$REMOTE_REPO/publisher.pub" \
+    "$REPO_DIR/publisher.pub"
+  rsync -rlzW --chmod=Du+rwx,Fu+rw \
+    "$REMOTE_HOST:$REMOTE_REPO/releases/gen-$GEN.json" \
+    "$REPO_DIR/releases/gen-$GEN.json"
+
+  ROOT_CID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["statement"]["root_cid"])' "$REPO_DIR/releases/gen-$GEN.json")"
+
+  # 2. Fetch the generation manifest (+ compressed `.json.gz` companion) if not already present locally
+  if [ ! -s "$REPO_DIR/manifests/$ROOT_CID.json.gz" ]; then
+    rsync -rlW --chmod=Du+rwx,Fu+rw \
+      "$REMOTE_HOST:$REMOTE_REPO/manifests/$ROOT_CID.json.gz" \
+      "$REPO_DIR/manifests/$ROOT_CID.json.gz" 2>/dev/null || true
+  fi
+  if [ ! -s "$REPO_DIR/manifests/$ROOT_CID.json" ]; then
+    if [ -s "$REPO_DIR/manifests/$ROOT_CID.json.gz" ]; then
+      gzip -dc "$REPO_DIR/manifests/$ROOT_CID.json.gz" > "$REPO_DIR/manifests/$ROOT_CID.json.tmp" \
+        && mv "$REPO_DIR/manifests/$ROOT_CID.json.tmp" "$REPO_DIR/manifests/$ROOT_CID.json"
+    else
+      rsync -rlzW --chmod=Du+rwx,Fu+rw \
+        "$REMOTE_HOST:$REMOTE_REPO/manifests/$ROOT_CID.json" \
+        "$REPO_DIR/manifests/$ROOT_CID.json"
+    fi
+  fi
+
+  # 3. Compute exact missing CAS blobs + generation artifacts locally in <0.7s so rsync never
+  # crawls 100k+ historical blobs across old generations and progress reflects true delta bytes.
+  EFI_ARCH="x64"
+  [ "$ARCH" = "aarch64-linux" ] && EFI_ARCH="aa64"
+  DELTA_LIST="$(mktemp /tmp/minos-sync-delta-XXXXXX)"
+  python3 - "$REPO_DIR" "$ROOT_CID" "$GEN" "$EFI_ARCH" > "$DELTA_LIST" <<'PY'
+import json, os, sys
+
+repo_dir, root_cid, gen, efi_arch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+manifest_path = os.path.join(repo_dir, "manifests", f"{root_cid}.json")
+with open(manifest_path, "r", encoding="utf-8") as f:
+    manifest = json.load(f)
+
+needed = []
+erofs_gz_rel = f"images/{root_cid}.erofs.gz"
+if not os.path.isfile(os.path.join(repo_dir, erofs_gz_rel)):
+    needed.append(erofs_gz_rel)
+
+erofs_rel = f"images/{root_cid}.erofs"
+erofs_local = os.path.join(repo_dir, erofs_rel)
+if not (os.path.isfile(erofs_local) and os.path.getsize(erofs_local) == manifest.get("erofs_size", -1)):
+    needed.append(erofs_rel)
+
+for rel in (f"ukis/minos-gen{gen}.efi", "ukis/minos-rescue.efi", f"ukis/systemd-boot{efi_arch}.efi"):
+    needed.append(rel)
+
+have_blobs = set()
+blobs_root = os.path.join(repo_dir, "blobs")
+if os.path.isdir(blobs_root):
+    for shard in os.scandir(blobs_root):
+        if shard.is_dir(follow_symlinks=False):
+            for entry in os.scandir(shard.path):
+                if not entry.name.startswith("."):
+                    have_blobs.add(entry.name)
+
+missing_blobs = 0
+missing_blob_bytes = 0
+for b in manifest.get("blobs", []):
+    cid = b["cid"]
+    if cid in have_blobs:
+        continue
+    sz = b["size"]
+    needed.append(f"blobs/{cid[:2]}/{cid}")
+    missing_blobs += 1
+    missing_blob_bytes += sz
+
+sys.stderr.write(
+    f"  Delta for Gen {gen}: {missing_blobs}/{len(manifest.get('blobs', []))} new CAS blobs "
+    f"({missing_blob_bytes / (1024 * 1024):.1f} MiB) + EROFS/UKIs\n"
+)
+for item in needed:
+    print(item)
+PY
+
+  if [ -s "$DELTA_LIST" ]; then
+    rsync -rlzW --chmod=Du+rwx,Fu+rw --files-from="$DELTA_LIST" "${RSYNC_PROGRESS[@]}" \
+      "$REMOTE_HOST:$REMOTE_REPO/" "$REPO_DIR/"
+  fi
+  rm -f "$DELTA_LIST"
+
+  # 4. Publish channel pointer atomically LAST once every blob, EROFS image, and UKI is on disk
+  rsync -rlzW --chmod=Du+rwx,Fu+rw \
+    "$REMOTE_HOST:$REMOTE_REPO/channels/$ARCH/$CHANNEL.json" \
+    "$REPO_DIR/channels/$ARCH/$CHANNEL.json"
 fi
 
 if [ -n "$SYNC_DEST" ]; then
