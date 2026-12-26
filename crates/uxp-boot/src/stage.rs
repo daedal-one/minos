@@ -75,6 +75,7 @@ pub fn stage_update(opts: &StageUpdateOptions) -> Result<StageUpdateResult, Boot
     let signed_uki_bytes =
         crate::secure_boot::sign_efi_with_device_key_if_available(&opts.state_dir, &opts.uki_bytes)?;
     let uki_dest_path = stage_uki_atomically(&opts.esp_dir, new_gen, &signed_uki_bytes)?;
+    let _ = crate::kargs::propagate_cached_addon_to_uki(&opts.state_dir, &uki_dest_path);
 
     // Persist watermark ONLY after checkpoint + optional sbsign + ESP UKI staging all succeed,
     // preventing permanent rollback-watermark lockout if /boot is unmounted or full.

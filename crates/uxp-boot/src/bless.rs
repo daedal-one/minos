@@ -136,10 +136,40 @@ fn bless_esp_uki(efi_linux_dir: &Path, generation: u64) -> Result<PathBuf, BootE
 
     if let Some(cand) = candidate {
         fs::rename(&cand, &blessed_path).map_err(|e| BootError::io(&blessed_path, e))?;
+        consolidate_blessed_extra_dirs(efi_linux_dir, generation);
         sync_dir(efi_linux_dir)?;
     }
 
     Ok(blessed_path)
+}
+
+/// Consolidate any `minos-gen<N>+*.efi.extra.d` directories into `minos-gen<N>.efi.extra.d`
+/// regardless of how many boot-count renames (`+3` -> `+2-1`) `systemd-boot` performed.
+fn consolidate_blessed_extra_dirs(efi_linux_dir: &Path, generation: u64) {
+    let canonical_name = format!("minos-gen{generation}.efi.extra.d");
+    let canonical_path = efi_linux_dir.join(&canonical_name);
+    let Ok(entries) = fs::read_dir(efi_linux_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(uki_name) = name_str.strip_suffix(".extra.d") else {
+            continue;
+        };
+        if let Some((gen_id, has_tries)) = parse_uki_filename(uki_name)
+            && gen_id == generation
+            && has_tries
+        {
+            let counted_dir = entry.path();
+            if !canonical_path.exists() {
+                let _ = fs::rename(&counted_dir, &canonical_path);
+            } else {
+                let _ = fs::remove_dir_all(&counted_dir);
+            }
+        }
+    }
 }
 
 fn prune_old_ukis(
@@ -158,6 +188,16 @@ fn prune_old_ukis(
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        if let Some(uki_name) = name_str.strip_suffix(".extra.d") {
+            if let Some((gen_id, _)) = parse_uki_filename(uki_name)
+                && gen_id < current_gen
+                && !retained.contains(&gen_id)
+                && entry.path().is_dir()
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+            continue;
+        }
         let Some((gen_id, _)) = parse_uki_filename(name_str) else {
             // Never remove minos-rescue.efi or unrelated EFI files.
             continue;
@@ -165,6 +205,10 @@ fn prune_old_ukis(
         if gen_id < current_gen && !retained.contains(&gen_id) {
             let path = entry.path();
             fs::remove_file(&path).map_err(|e| BootError::io(&path, e))?;
+            let extra_dir = efi_linux_dir.join(format!("{name_str}.extra.d"));
+            if extra_dir.is_dir() {
+                let _ = fs::remove_dir_all(&extra_dir);
+            }
             pruned.push(path);
         }
     }

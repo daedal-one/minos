@@ -1247,6 +1247,10 @@ pub fn gc_unpinned_store_objects(state_dir: &Path) -> Result<(usize, u64), BootE
         keep_blobs.extend(erofs_cids);
     }
 
+    let (ext_erofs, ext_blobs) = crate::ext::collect_pinned_extension_objects(state_dir);
+    keep_root_cids.extend(ext_erofs);
+    keep_blobs.extend(ext_blobs);
+
     let mut removed_count = 0usize;
     let mut freed_bytes = 0u64;
 

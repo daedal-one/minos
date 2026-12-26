@@ -53,7 +53,11 @@ let
   baseKernelParams = lib.concatStringsSep " " (
     [ "init=${toplevel}/init" ]
     ++ (lib.filter (
-      p: !(lib.hasPrefix "minos.gen=" p) && !(lib.hasPrefix "minos.cid=" p)
+      p:
+      !(lib.hasPrefix "minos.gen=" p)
+      && !(lib.hasPrefix "minos.cid=" p)
+      && !(lib.hasPrefix "minos.state=" p)
+      && !(lib.hasPrefix "minos.offline_fallback" p)
     ) bareMetalConfig.boot.kernelParams)
   );
 
@@ -63,6 +67,8 @@ let
       p:
       !(lib.hasPrefix "minos.gen=" p)
       && !(lib.hasPrefix "minos.cid=" p)
+      && !(lib.hasPrefix "minos.state=" p)
+      && !(lib.hasPrefix "minos.offline_fallback" p)
       && p != "quiet"
       && p != "splash"
     ) bareMetalConfig.boot.kernelParams)
@@ -76,7 +82,7 @@ let
       }
       ''
         ROOT_CID="$(cat ${erofsBundle}/root-cid)"
-        CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID"
+        CMDLINE="${baseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.state=/mnt/state minos.offline_fallback=0"
         grep -Ev '^(PRETTY_NAME|SORT_KEY|VERSION_ID)=' "${osReleaseFile}" > "$TMPDIR/os-release-gen" || true
         cat >> "$TMPDIR/os-release-gen" <<'EOF'
 PRETTY_NAME="MinOS (Generation ${toString generation})"
@@ -102,7 +108,7 @@ EOF
       }
       ''
         ROOT_CID="$(cat ${erofsBundle}/root-cid)"
-        CMDLINE="${rescueBaseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.rescue=1 plymouth.enable=0 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none"
+        CMDLINE="${rescueBaseKernelParams} minos.gen=${toString generation} minos.cid=$ROOT_CID minos.state=/mnt/state minos.offline_fallback=0 minos.rescue=1 plymouth.enable=0 rd.systemd.unit=rescue.target rd.luks.options=tpm2-device=none"
         cat > "$TMPDIR/os-release-rescue" <<'EOF'
 ID=minos-rescue
 NAME="MinOS Rescue"

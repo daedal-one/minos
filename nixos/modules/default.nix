@@ -10,6 +10,7 @@
     (import ./minosd.nix { inherit self; })
     (import ./updates.nix { inherit self; })
     (import ./bare-metal.nix { inherit self; })
+    (import ./machine-config.nix { inherit self; })
     ./boot-splash.nix
     ./app-store.nix
     ./browser.nix

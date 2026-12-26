@@ -51,6 +51,9 @@ BOOT & LIFECYCLE COMMANDS:
   prepare-firmware-setup  Set UEFI OsIndications so the next reboot enters UEFI Firmware Settings
   cap-tpm2-pcr      Extend a TPM2 PCR with a rescue-mode cap digest (blocks PCR-sealed unlock)
   gc                Garbage-collect unpinned CAS blobs and EROFS images
+  machine-config    Restore or sync per-machine /etc config (hostname, localtime, locale, keymap)
+  kargs             Manage locally PE-signed .addon.efi kernel parameters (list/append/remove/clear/sync)
+  ext               Manage publisher-signed EROFS system extensions (publish/enable/disable/list/status/activate)
 
 HYBRID OTA UPDATE COMMANDS:
   check-update    Query LAN UXP peers (/uxp/dev/*/fs/os) and HTTPS channels for updates
@@ -136,6 +139,9 @@ fn run_cli(args: &[String]) -> Result<(), BootError> {
         "check-platform" => cmd_check_platform(&args[1..]),
         "prepare-firmware-setup" => cmd_prepare_firmware_setup(&args[1..]),
         "gc" => cmd_gc(&args[1..]),
+        "machine-config" => cmd_machine_config(&args[1..]),
+        "kargs" => cmd_kargs(&args[1..]),
+        "ext" => cmd_ext(&args[1..]),
         other => Err(BootError::Cmdline(format!(
             "unknown command {other:?} (run `uxp-boot --help`)"
         ))),
@@ -625,6 +631,7 @@ fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
     let mut pubkey_paths: Vec<PathBuf> = Vec::new();
     let mut current_generation: Option<u64> = None;
     let mut hydrate_all_blobs = true;
+    let mut verify_cached_blobs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -651,9 +658,10 @@ fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
                 );
             }
             "--lazy-blobs" => hydrate_all_blobs = false,
+            "--verify-cache" => verify_cached_blobs = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: uxp-boot pull-update --pubkey FILE... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--esp DIR] [--lazy-blobs]"
+                    "Usage: uxp-boot pull-update --pubkey FILE... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--esp DIR] [--lazy-blobs] [--verify-cache]"
                 );
                 return Ok(());
             }
@@ -677,6 +685,7 @@ fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
         trusted_keys,
         current_generation,
         hydrate_all_blobs,
+        verify_cached_blobs,
         now: now_unix(),
     })?;
 
@@ -1223,6 +1232,475 @@ fn cmd_cap_tpm2_pcr(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
     cap_tpm2_pcr(pcr)
+}
+
+fn cmd_machine_config(args: &[String]) -> Result<(), BootError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(BootError::Cmdline(
+            "usage: uxp-boot machine-config <restore|sync> [--state <DIR>] [--etc <DIR>]".into(),
+        ));
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut etc_dir = PathBuf::from("/etc");
+    let mut apply_hostname = true;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--etc" => etc_dir = PathBuf::from(next_arg(args, &mut i, "--etc")?),
+            "--no-apply-hostname" => apply_hostname = false,
+            other => {
+                return Err(BootError::Cmdline(format!(
+                    "unknown machine-config argument {other:?}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    match action {
+        "restore" => {
+            let product = uxp_boot::machine::read_host_dmi_product();
+            let machine_id = uxp_boot::machine::read_machine_id(&state_dir, &etc_dir);
+            let summary = uxp_boot::machine::restore_machine_etc(
+                &state_dir,
+                &etc_dir,
+                product.as_deref(),
+                machine_id.as_deref(),
+            )?;
+            if apply_hostname {
+                let _ = uxp_boot::machine::apply_kernel_hostname(&summary.hostname);
+            }
+            println!(
+                "hostname={} auto_assigned={} restored={}",
+                summary.hostname,
+                summary.hostname_auto_assigned,
+                summary.restored.join(",")
+            );
+            Ok(())
+        }
+        "sync" => {
+            let summary = uxp_boot::machine::sync_machine_etc(&etc_dir, &state_dir)?;
+            if !summary.synced.is_empty() {
+                println!("synced={}", summary.synced.join(","));
+            }
+            Ok(())
+        }
+        other => Err(BootError::Cmdline(format!(
+            "unknown machine-config action {other:?}: expected restore or sync"
+        ))),
+    }
+}
+
+fn cmd_kargs(args: &[String]) -> Result<(), BootError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(BootError::Cmdline(
+            "usage: uxp-boot kargs <list|append|remove|clear|sync> [--state <DIR>] [--esp <DIR>] [PARAM...]"
+                .into(),
+        ));
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut esp_dir = PathBuf::from("/boot");
+    let mut ukify_bin: Option<PathBuf> = None;
+    let mut stub_path: Option<PathBuf> = None;
+    let mut allow_unsigned = false;
+    let mut params: Vec<String> = Vec::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+            "--esp" => esp_dir = PathBuf::from(next_arg(args, &mut i, "--esp")?),
+            "--ukify" => ukify_bin = Some(PathBuf::from(next_arg(args, &mut i, "--ukify")?)),
+            "--stub" => stub_path = Some(PathBuf::from(next_arg(args, &mut i, "--stub")?)),
+            "--allow-unsigned" => allow_unsigned = true,
+            "--" => {
+                params.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other => params.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    match action {
+        "list" => {
+            let cfg = uxp_boot::kargs::load_kargs(&state_dir)?;
+            println!("Persisted local kernel parameters:");
+            if cfg.params.is_empty() {
+                println!("  (none)");
+            } else {
+                for p in &cfg.params {
+                    println!("  {p}");
+                }
+            }
+            if let Ok(booted) = fs::read_to_string(PROC_CMDLINE_PATH) {
+                println!("Booted /proc/cmdline:\n  {}", booted.trim());
+            }
+            Ok(())
+        }
+        "append" => {
+            if params.is_empty() {
+                return Err(BootError::Cmdline(
+                    "kargs append requires at least one parameter".into(),
+                ));
+            }
+            let cfg = uxp_boot::kargs::append_kargs(&state_dir, &params)?;
+            let staged = uxp_boot::kargs::sync_local_addon_for_esp(
+                &state_dir,
+                &esp_dir,
+                ukify_bin.as_deref(),
+                stub_path.as_deref(),
+                allow_unsigned,
+            )?;
+            println!(
+                "kargs updated ({} param(s)), staged {} addon(s); reboot to apply",
+                cfg.params.len(),
+                staged.len()
+            );
+            Ok(())
+        }
+        "remove" => {
+            if params.is_empty() {
+                return Err(BootError::Cmdline(
+                    "kargs remove requires at least one parameter".into(),
+                ));
+            }
+            let cfg = uxp_boot::kargs::remove_kargs(&state_dir, &params)?;
+            let staged = uxp_boot::kargs::sync_local_addon_for_esp(
+                &state_dir,
+                &esp_dir,
+                ukify_bin.as_deref(),
+                stub_path.as_deref(),
+                allow_unsigned,
+            )?;
+            println!(
+                "kargs updated ({} param(s)), staged {} addon(s); reboot to apply",
+                cfg.params.len(),
+                staged.len()
+            );
+            Ok(())
+        }
+        "clear" => {
+            uxp_boot::kargs::clear_kargs(&state_dir)?;
+            uxp_boot::kargs::sync_local_addon_for_esp(
+                &state_dir,
+                &esp_dir,
+                ukify_bin.as_deref(),
+                stub_path.as_deref(),
+                allow_unsigned,
+            )?;
+            println!("kargs cleared; reboot to apply");
+            Ok(())
+        }
+        "sync" => {
+            let staged = uxp_boot::kargs::sync_local_addon_for_esp(
+                &state_dir,
+                &esp_dir,
+                ukify_bin.as_deref(),
+                stub_path.as_deref(),
+                allow_unsigned,
+            )?;
+            println!("staged {} addon(s)", staged.len());
+            Ok(())
+        }
+        other => Err(BootError::Cmdline(format!(
+            "unknown kargs action {other:?}: expected list, append, remove, clear, or sync"
+        ))),
+    }
+}
+
+fn cmd_ext(args: &[String]) -> Result<(), BootError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(BootError::Cmdline(
+            "usage: uxp-boot ext <publish|enable|disable|list|status|activate> [OPTIONS]".into(),
+        ));
+    };
+
+    match action {
+        "publish" => {
+            let mut repo_dir: Option<PathBuf> = None;
+            let mut store_root = PathBuf::from("/nix/store");
+            let mut paths_file: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut revision: Option<u64> = None;
+            let mut arch = current_arch().to_string();
+            let mut os_gen: Option<u64> = None;
+            let mut kernel_uname = String::new();
+            let mut os_abi = uxp_boot::ext::DEFAULT_OS_ABI.to_string();
+            let mut exports_file: Option<PathBuf> = None;
+            let mut seed_file: Option<PathBuf> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
+                    "--store-root" => {
+                        store_root = PathBuf::from(next_arg(args, &mut i, "--store-root")?)
+                    }
+                    "--paths-file" => {
+                        paths_file = Some(PathBuf::from(next_arg(args, &mut i, "--paths-file")?))
+                    }
+                    "--name" => name = Some(next_arg(args, &mut i, "--name")?.to_string()),
+                    "--revision" => {
+                        revision = Some(
+                            next_arg(args, &mut i, "--revision")?
+                                .parse::<u64>()
+                                .map_err(|_| BootError::Cmdline("invalid --revision".into()))?,
+                        )
+                    }
+                    "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
+                    "--os-generation" => {
+                        os_gen = Some(
+                            next_arg(args, &mut i, "--os-generation")?
+                                .parse::<u64>()
+                                .map_err(|_| {
+                                    BootError::Cmdline("invalid --os-generation".into())
+                                })?,
+                        )
+                    }
+                    "--kernel-uname" => {
+                        kernel_uname = next_arg(args, &mut i, "--kernel-uname")?.to_string()
+                    }
+                    "--os-abi" => os_abi = next_arg(args, &mut i, "--os-abi")?.to_string(),
+                    "--exports" => {
+                        exports_file = Some(PathBuf::from(next_arg(args, &mut i, "--exports")?))
+                    }
+                    "--seed" => seed_file = Some(PathBuf::from(next_arg(args, &mut i, "--seed")?)),
+                    other => {
+                        return Err(BootError::Cmdline(format!(
+                            "unknown ext publish argument {other:?}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+
+            let repo_dir =
+                repo_dir.ok_or_else(|| BootError::Cmdline("--repo is required".into()))?;
+            let paths_file =
+                paths_file.ok_or_else(|| BootError::Cmdline("--paths-file is required".into()))?;
+            let name = name.ok_or_else(|| BootError::Cmdline("--name is required".into()))?;
+            let revision =
+                revision.ok_or_else(|| BootError::Cmdline("--revision is required".into()))?;
+            let seed_file =
+                seed_file.ok_or_else(|| BootError::Cmdline("--seed is required".into()))?;
+
+            let store_paths = read_store_paths_file(&paths_file)?;
+            let publisher_seed = load_publisher_seed(&seed_file)?;
+            let exports: uxp_boot::ext::ExtensionExports = match exports_file {
+                Some(p) => {
+                    let raw = fs::read(&p).map_err(|e| BootError::io(&p, e))?;
+                    serde_json::from_slice(&raw).map_err(|e| {
+                        BootError::ReleaseFormat(format!("invalid --exports JSON: {e}"))
+                    })?
+                }
+                None => Default::default(),
+            };
+            let abi = match os_gen {
+                Some(os_generation) => uxp_boot::ext::ExtensionAbi::Generation {
+                    os_generation,
+                    kernel_uname,
+                },
+                None => uxp_boot::ext::ExtensionAbi::Userspace { os_abi },
+            };
+
+            let res = uxp_boot::ext::publish_extension(&uxp_boot::ext::PublishExtensionOptions {
+                repo_dir,
+                store_root,
+                store_paths,
+                name,
+                revision,
+                arch,
+                abi,
+                exports,
+                publisher_seed,
+                timestamp: now_unix(),
+            })?;
+            println!(
+                "published extension {} rev={} cid={} blobs={}",
+                res.name, res.revision, res.erofs_cid_hex, res.blob_count
+            );
+            Ok(())
+        }
+        "enable" => {
+            let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+            let mut repo_dir: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut arch = current_arch().to_string();
+            let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+            let mut allow_downgrade = false;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+                    "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
+                    "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
+                    "--pubkey" => {
+                        pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?))
+                    }
+                    "--allow-downgrade" => allow_downgrade = true,
+                    other if name.is_none() => name = Some(other.to_string()),
+                    other => {
+                        return Err(BootError::Cmdline(format!(
+                            "unknown ext enable argument {other:?}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name =
+                name.ok_or_else(|| BootError::Cmdline("ext enable requires <name>".into()))?;
+            let repo_dir =
+                repo_dir.ok_or_else(|| BootError::Cmdline("--repo is required".into()))?;
+            if pubkey_paths.is_empty() {
+                let default_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
+                if default_pub.exists() {
+                    pubkey_paths.push(default_pub);
+                }
+            }
+            let trusted_keys = load_public_keys(&pubkey_paths)?;
+            let signed = uxp_boot::ext::enable_extension_from_repo(
+                &state_dir,
+                &repo_dir,
+                &name,
+                &arch,
+                &trusted_keys,
+                allow_downgrade,
+            )?;
+            println!(
+                "enabled extension {} rev={} (reboot to activate)",
+                signed.statement.name, signed.statement.revision
+            );
+            Ok(())
+        }
+        "disable" => {
+            let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+            let mut name: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+                    other if name.is_none() => name = Some(other.to_string()),
+                    other => {
+                        return Err(BootError::Cmdline(format!(
+                            "unknown ext disable argument {other:?}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let name =
+                name.ok_or_else(|| BootError::Cmdline("ext disable requires <name>".into()))?;
+            let removed = uxp_boot::ext::disable_extension(&state_dir, &name)?;
+            if removed {
+                println!("disabled extension {name} (reboot to unmount)");
+            } else {
+                println!("extension {name} was not enabled");
+            }
+            Ok(())
+        }
+        "list" | "status" => {
+            let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+                    other => {
+                        return Err(BootError::Cmdline(format!(
+                            "unknown ext {action} argument {other:?}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let cfg = uxp_boot::ext::load_extensions_config(&state_dir)?;
+            if cfg.enabled.is_empty() {
+                println!("(no system extensions enabled)");
+            } else {
+                for e in &cfg.enabled {
+                    println!("{} rev={} cid={}", e.name, e.revision, &e.erofs_cid[..16.min(e.erofs_cid.len())]);
+                }
+            }
+            Ok(())
+        }
+        "activate" => {
+            let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+            let mut active_file = PathBuf::from("/run/uxp/active-extensions.json");
+            let mut run_ext_dir = PathBuf::from("/run/minos-ext");
+            let mut systemd_unit_dir: Option<PathBuf> = Some(PathBuf::from("/run/systemd/system"));
+            let mut udev_rules_dir: Option<PathBuf> = Some(PathBuf::from("/run/udev/rules.d"));
+            let mut dbus_policies_dir: Option<PathBuf> = Some(PathBuf::from("/run/dbus-1/system.d"));
+            let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+                    "--active-file" => {
+                        active_file = PathBuf::from(next_arg(args, &mut i, "--active-file")?)
+                    }
+                    "--run-ext-dir" => {
+                        run_ext_dir = PathBuf::from(next_arg(args, &mut i, "--run-ext-dir")?)
+                    }
+                    "--systemd-unit-dir" => {
+                        systemd_unit_dir =
+                            Some(PathBuf::from(next_arg(args, &mut i, "--systemd-unit-dir")?))
+                    }
+                    "--udev-rules-dir" => {
+                        udev_rules_dir =
+                            Some(PathBuf::from(next_arg(args, &mut i, "--udev-rules-dir")?))
+                    }
+                    "--dbus-policies-dir" => {
+                        dbus_policies_dir =
+                            Some(PathBuf::from(next_arg(args, &mut i, "--dbus-policies-dir")?))
+                    }
+                    "--pubkey" => {
+                        pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?))
+                    }
+                    other => {
+                        return Err(BootError::Cmdline(format!(
+                            "unknown ext activate argument {other:?}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+
+            if pubkey_paths.is_empty() {
+                let default_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
+                if default_pub.exists() {
+                    pubkey_paths.push(default_pub);
+                }
+            }
+            let trusted_keys = if pubkey_paths.is_empty() {
+                Vec::new()
+            } else {
+                load_public_keys(&pubkey_paths)?
+            };
+            let summary = uxp_boot::ext::activate_from_initrd_record(
+                &active_file,
+                &trusted_keys,
+                &uxp_boot::ext::ActivateTargets {
+                    run_ext_dir,
+                    systemd_unit_dir,
+                    udev_rules_dir,
+                    dbus_policies_dir,
+                },
+            )?;
+            println!(
+                "activated={} symlinks={}",
+                summary.active_extensions.join(","),
+                summary.symlinks_created
+            );
+            Ok(())
+        }
+        other => Err(BootError::Cmdline(format!(
+            "unknown ext action {other:?}: expected publish, enable, disable, list, status, or activate"
+        ))),
+    }
 }
 
 #[cfg(test)]

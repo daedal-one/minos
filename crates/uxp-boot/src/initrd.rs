@@ -65,7 +65,10 @@ pub struct MountPlan {
     pub root_cid: String,
     pub authorization: BootAuthorization,
     pub state_dir: PathBuf,
+    pub run_dir: PathBuf,
     pub os_erofs_path: PathBuf,
+    pub extension_erofs: Vec<(String, PathBuf, PathBuf, crate::ext::SignedExtension)>,
+    pub trusted_keys: Vec<[u8; PUBKEY_LEN]>,
     pub cas_mount_dir: PathBuf,
     pub cas_blobs_dir: PathBuf,
     pub casd_arg0: String,
@@ -182,9 +185,19 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
 
     let mut wm = RollbackWatermark::load_or_init(&state_dir)?;
     let remote_release = load_candidate_release(&effective_cmdline, opts.release_path.as_deref())?;
+
+    // Preview only: the rollback itself runs before state is read/mounted in `execute_mounts`,
+    // so read `publisher.pub` and `extensions.json` from the effective post-rollback persist dir.
+    let restored_persist_from =
+        crate::persist::pending_restore(&state_dir, cmdline.generation, wm.blessed_generation);
+    let persist_current = state_dir.join("persist/current");
+    let effective_persist = restored_persist_from
+        .as_deref()
+        .unwrap_or(persist_current.as_path());
+
     let mut effective_keys = opts.trusted_keys.clone();
     if effective_keys.is_empty() {
-        let persisted_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
+        let persisted_pub = effective_persist.join("etc/minos/publisher.pub");
         if let Some(loaded) = load_trusted_persisted_pubkeys(&persisted_pub) {
             effective_keys = loaded;
         }
@@ -199,11 +212,6 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         wm.save(&state_dir)?;
     }
 
-    // Preview only: the rollback itself runs just before the state is bind-mounted, so a
-    // generation that fails earlier never counts as having touched it.
-    let restored_persist_from =
-        crate::persist::pending_restore(&state_dir, cmdline.generation, wm.blessed_generation);
-
     let os_erofs_path = opts.run_dir.join("os.erofs");
     let os_erofs_mount_dir = opts.run_dir.join("os.erofs.mnt");
     let cas_mount_dir = opts.run_dir.join("cas");
@@ -216,14 +224,34 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
 
     prepare_os_erofs(&effective_cmdline, &os_erofs_path, opts.dry_run)?;
 
+    let kernel_uname = crate::ext::current_kernel_uname();
+    let resolved_exts = crate::ext::resolve_boot_extensions_from_persist(
+        &state_dir,
+        effective_persist,
+        cmdline.generation,
+        kernel_uname.as_deref(),
+        crate::ext::DEFAULT_OS_ABI,
+        &effective_keys,
+    );
+    let mut extension_erofs = Vec::with_capacity(resolved_exts.len());
+    let mut lower_layers = vec![os_erofs_mount_dir.display().to_string()];
+    for ext in resolved_exts {
+        // Copy verified EROFS bytes into root-owned tmpfs `/run/uxp` to prevent TOCTOU swaps.
+        let verified_copy = opts.run_dir.join(format!("ext-{}.erofs", ext.name));
+        let ext_mnt = opts.run_dir.join(format!("ext-{}.erofs.mnt", ext.name));
+        validate_mount_path_component("extension-mount", &ext_mnt)?;
+        atomic_write_bytes(&verified_copy, &ext.erofs_bytes)?;
+        lower_layers.push(ext_mnt.display().to_string());
+        extension_erofs.push((ext.name, verified_copy, ext_mnt, ext.signed));
+    }
+
     let sysroot_nix_store = opts.sysroot.join("nix/store");
     let overlay_options = format!(
         "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}",
-        os_erofs_mount_dir.display(),
+        lower_layers.join(":"),
         cas_mount_dir.display()
     );
 
-    let persist_current = state_dir.join("persist/current");
     let bind_mounts = vec![
         BindMountSpec {
             source: persist_current.join("etc/machine-id"),
@@ -251,6 +279,11 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
             is_file: false,
         },
         BindMountSpec {
+            source: persist_current.join("etc/minos"),
+            target: opts.sysroot.join("etc/minos"),
+            is_file: false,
+        },
+        BindMountSpec {
             source: state_dir.join("home"),
             target: opts.sysroot.join("home"),
             is_file: false,
@@ -262,7 +295,10 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         root_cid: cmdline.root_cid_hex(),
         authorization,
         state_dir,
+        run_dir: opts.run_dir.clone(),
         os_erofs_path,
+        extension_erofs,
+        trusted_keys: effective_keys,
         cas_mount_dir,
         cas_blobs_dir,
         casd_arg0: CASD_ARG0.to_string(),
@@ -668,28 +704,88 @@ mod linux_exec {
         if !erofs_status.success() {
             return Err(BootError::Command("failed to mount EROFS metadata image".into()));
         }
-        guard.push_mount(erofs_mnt);
+        guard.push_mount(erofs_mnt.clone());
 
-        fs::create_dir_all(&plan.sysroot_nix_store)
-            .map_err(|e| BootError::io(&plan.sysroot_nix_store, e))?;
-        sys_mount(
-            "overlay",
-            &plan.sysroot_nix_store,
-            "overlay",
-            libc::MS_RDONLY,
-            Some(&format!(
-                "{}{}",
-                plan.overlay_options,
-                selinux_option("context", "store_t")
-            )),
-        )?;
-        guard.push_mount(plan.sysroot_nix_store.clone());
-
+        // Perform persist rollback BEFORE mounting extensions or bind-mounting state so
+        // `persist/current` reflects the booting generation's checkpoint.
         crate::persist::enter_generation(
             &plan.state_dir,
             plan.generation,
             plan.blessed_generation,
         )?;
+
+        // Fail-open extension mounting: any single extension mount failure is logged and skipped,
+        // and if the multi-layer OverlayFS mount fails we retry with base-only `os.erofs.mnt::cas`.
+        let mut active_lower_layers = vec![erofs_mnt.display().to_string()];
+        let mut mounted_extensions = Vec::new();
+        for (ext_name, ext_erofs_path, ext_mnt, signed_ext) in &plan.extension_erofs {
+            if let Err(e) = fs::create_dir_all(ext_mnt) {
+                tracing::warn!(name = %ext_name, error = %e, "skipping extension: mkdir failed");
+                continue;
+            }
+            let ok = Command::new("mount")
+                .args(["-t", "erofs", "-o", "ro,loop"])
+                .arg(ext_erofs_path)
+                .arg(ext_mnt)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                tracing::warn!(name = %ext_name, "skipping extension: EROFS mount failed");
+                continue;
+            }
+            guard.push_mount(ext_mnt.clone());
+            active_lower_layers.push(ext_mnt.display().to_string());
+            mounted_extensions.push(signed_ext.clone());
+        }
+
+        fs::create_dir_all(&plan.sysroot_nix_store)
+            .map_err(|e| BootError::io(&plan.sysroot_nix_store, e))?;
+        let selinux_store = selinux_option("context", "store_t");
+        let combined_opts = format!(
+            "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}{}",
+            active_lower_layers.join(":"),
+            plan.cas_mount_dir.display(),
+            selinux_store
+        );
+        if let Err(e) = sys_mount(
+            "overlay",
+            &plan.sysroot_nix_store,
+            "overlay",
+            libc::MS_RDONLY,
+            Some(&combined_opts),
+        ) {
+            if !mounted_extensions.is_empty() {
+                tracing::warn!(
+                    error = %e,
+                    "OverlayFS mount with extensions failed; retrying base-only /nix/store"
+                );
+                mounted_extensions.clear();
+                let base_only_opts = format!(
+                    "ro,metacopy=on,redirect_dir=on,lowerdir={}::{}{}",
+                    erofs_mnt.display(),
+                    plan.cas_mount_dir.display(),
+                    selinux_store
+                );
+                sys_mount(
+                    "overlay",
+                    &plan.sysroot_nix_store,
+                    "overlay",
+                    libc::MS_RDONLY,
+                    Some(&base_only_opts),
+                )?;
+            } else {
+                return Err(e);
+            }
+        }
+        guard.push_mount(plan.sysroot_nix_store.clone());
+
+        // Record the exact mounted extension set for stage-2 `minos-ext-generator`.
+        let _ = crate::ext::write_active_extensions_record(
+            &plan.run_dir,
+            plan.generation,
+            &mounted_extensions,
+        );
 
         for bm in &plan.bind_mounts {
             if bm.is_file {
@@ -711,6 +807,33 @@ mod linux_exec {
             }
             sys_mount(&bm.source, &bm.target, "none", libc::MS_BIND, None)?;
             guard.push_mount(bm.target.clone());
+        }
+
+        // Restore persisted single-file `/etc` config (`hostname`, `localtime`, `locale.conf`,
+        // `vconsole.conf`) into `/sysroot/etc` BEFORE `switch-root` so PID 1, NetworkManager,
+        // and `systemd-vconsole-setup` see them from boot start.
+        let sysroot_etc = plan.sysroot.join("etc");
+        let product = crate::machine::read_host_dmi_product();
+        let machine_id = crate::machine::read_machine_id(&plan.state_dir, &sysroot_etc);
+        match crate::machine::restore_machine_etc(
+            &plan.state_dir,
+            &sysroot_etc,
+            product.as_deref(),
+            machine_id.as_deref(),
+        ) {
+            Ok(summary) => {
+                let _ = crate::machine::apply_kernel_hostname(&summary.hostname);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to restore persisted /etc machine config in initrd");
+            }
+        }
+        if let Err(e) = crate::machine::project_machine_dropins(
+            &plan.state_dir,
+            Path::new("/run/udev/rules.d"),
+            Path::new("/run/sysctl.d"),
+        ) {
+            tracing::warn!(error = %e, "failed to project persisted udev/sysctl drop-ins in initrd");
         }
 
         let nixos_marker = plan.sysroot.join("etc/NIXOS");
@@ -903,6 +1026,107 @@ mod tests {
             .collect();
         assert_eq!(argv[0], "--casd");
         assert_eq!(plan.sysroot_nix_store, sysroot.join("nix/store"));
+
+        // Verify /etc/minos is bind-mounted while NixOS-managed /etc/udev/rules.d, /etc/sysctl.d,
+        // and /etc/cups are NOT clobbered by initrd bind mounts.
+        assert!(
+            plan.bind_mounts
+                .iter()
+                .any(|b| b.target == sysroot.join("etc/minos"))
+        );
+        for nixos_managed in ["etc/udev/rules.d", "etc/sysctl.d", "etc/cups", "var/lib/cups"] {
+            assert!(
+                !plan
+                    .bind_mounts
+                    .iter()
+                    .any(|b| b.target == sysroot.join(nixos_managed)),
+                "must not bind-mount over NixOS-managed {nixos_managed}"
+            );
+        }
+    }
+
+    #[test]
+    fn initrd_mounts_verified_extension_erofs_below_base_os_in_overlay_lowerdir() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let sysroot = tmp.path().join("sysroot");
+        let run_dir = tmp.path().join("run/uxp");
+        let cmdline_file = tmp.path().join("cmdline");
+        let store = tmp.path().join("fake-store");
+        let repo = tmp.path().join("repo");
+
+        let seed = [0x61u8; 32];
+        let pk = public_key_from_seed(&seed);
+        let cid = digest(50);
+
+        let mut wm = RollbackWatermark::default();
+        let rel = sign_release(
+            ReleaseStatement {
+                generation: 50,
+                root_cid: cid,
+                uki_hash: digest(150),
+                rescue_uki_hash: None,
+                timestamp: 1000,
+            },
+            &seed,
+        )
+        .unwrap();
+        wm.admit_remote_release(&rel, &[pk], 1000).unwrap();
+        wm.blessed_generation = Some(50);
+        wm.pinned[0].blessed = true;
+        wm.save(&state).unwrap();
+
+        let pkg = store.join("00000000000000000000000000000000-demo-ext-1.0");
+        fs::create_dir_all(pkg.join("bin")).unwrap();
+        fs::write(pkg.join("bin/demo"), vec![b'D'; 1024]).unwrap();
+
+        crate::ext::publish_extension(&crate::ext::PublishExtensionOptions {
+            repo_dir: repo.clone(),
+            store_root: store,
+            store_paths: vec![pkg],
+            name: "demo".into(),
+            revision: 1,
+            arch: "x86_64-linux".into(),
+            abi: crate::ext::ExtensionAbi::Userspace {
+                os_abi: crate::ext::DEFAULT_OS_ABI.into(),
+            },
+            exports: crate::ext::ExtensionExports::default(),
+            publisher_seed: seed,
+            timestamp: 1000,
+        })
+        .unwrap();
+        crate::ext::enable_extension_from_repo(&state, &repo, "demo", "x86_64-linux", &[pk], false)
+            .unwrap();
+
+        fs::write(
+            &cmdline_file,
+            format!(
+                "minos.gen=50 minos.cid={} minos.state={}",
+                encode_hex(&cid),
+                state.display()
+            ),
+        )
+        .unwrap();
+
+        let plan = prepare_initrd_plan(&InitrdMountOptions {
+            cmdline_path: cmdline_file,
+            sysroot,
+            run_dir: run_dir.clone(),
+            trusted_keys: vec![pk],
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(plan.extension_erofs.len(), 1);
+        assert_eq!(plan.extension_erofs[0].0, "demo");
+        let expected_overlay = format!(
+            "ro,metacopy=on,redirect_dir=on,lowerdir={}:{}::{}",
+            run_dir.join("os.erofs.mnt").display(),
+            run_dir.join("ext-demo.erofs.mnt").display(),
+            run_dir.join("cas").display()
+        );
+        assert_eq!(plan.overlay_options, expected_overlay);
     }
 
     #[test]

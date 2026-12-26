@@ -60,6 +60,7 @@ in
   minos.updates = {
     enable = lib.mkDefault true;
   };
+  minos.machineConfig.enable = lib.mkDefault true;
 
   minos.cosmic.enable = lib.mkDefault true;
   minos.cosmic.pureRust = lib.mkDefault true;
@@ -101,6 +102,6 @@ in
   # keep root password-locked (`!`) while satisfying NixOS's static-account lockout assertion.
   users.users.root.hashedPassword = "!";
   users.allowNoPasswordLogin = true;
-  i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" ];
+  i18n.supportedLocales = lib.mkDefault [ "all" ];
   system.stateVersion = "26.05";
 }
