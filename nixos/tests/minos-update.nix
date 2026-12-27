@@ -204,6 +204,11 @@ let
         cp --remove-destination "$TMPDIR/image/g2/ukis/minos-gen2.efi" "$TMPDIR/image/bad-uki/ukis/"
         chmod u+w "$TMPDIR/image/bad-uki/ukis/minos-gen2.efi"
         echo tampered >> "$TMPDIR/image/bad-uki/ukis/minos-gen2.efi"
+        # Intact patches would rebuild the genuine UKI without reading the tampered one.
+        find "$TMPDIR/image/bad-uki/patches" -type f | while read -r patch; do
+          rm "$patch"
+          echo tampered > "$patch"
+        done
 
         cp -al "$TMPDIR/image/g2" "$TMPDIR/image/bad-signature"
         head="$TMPDIR/image/bad-signature/channels/${system}/stable.json"
