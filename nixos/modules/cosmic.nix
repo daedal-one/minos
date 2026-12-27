@@ -351,6 +351,20 @@ in
     system.disableInstallerTools = true;
   })
   {
+    # Upstream fixes from after 1.11.0. Without them the lock screen gets no keyboard input while
+    # the workspace is empty, and a window can take the keyboard while the session is locked.
+    # The first one is in 1.12.0. Drop each patch once nixpkgs has it.
+    nixpkgs.overlays = [
+      (_: prev: {
+        cosmic-comp = prev.cosmic-comp.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [
+            ../patches/cosmic-comp-lock-focus-empty-workspace.patch
+            ../patches/cosmic-comp-lock-focus-keep.patch
+          ];
+        });
+      })
+    ];
+
     services.desktopManager.cosmic.enable = true;
     services.desktopManager.cosmic.showExcludedPkgsWarning = lib.mkDefault false;
     services.displayManager.cosmic-greeter.enable = true;

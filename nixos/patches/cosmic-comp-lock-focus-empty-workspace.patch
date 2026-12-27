@@ -1,0 +1,23 @@
+From ec674cd7bc02af3b3445458a3eef2951728bd719 Mon Sep 17 00:00:00 2001
+From: Victoria Brekenfeld <victoria@system76.com>
+Date: Thu, 29 Oct 2026 16:45:12 +0100
+Subject: [PATCH] shell/focus: Fixup focus if we have no target but a session
+ lock
+
+---
+ src/shell/focus/mod.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/shell/focus/mod.rs b/src/shell/focus/mod.rs
+index a154952..1276887 100644
+--- a/src/shell/focus/mod.rs
++++ b/src/shell/focus/mod.rs
+@@ -677,7 +677,7 @@ impl Common {
+                 let workspace = shell.active_space(&output).unwrap();
+                 let focus_stack = workspace.focus_stack.get(seat);
+ 
+-                if focus_stack.last().is_none() {
++                if focus_stack.last().is_none() && shell.session_lock.is_none() {
+                     continue; // Focus is valid
+                 } else {
+                     trace!("No previous window, focus fixup");

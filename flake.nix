@@ -590,6 +590,7 @@
         '';
         cosmic-session = import ./nixos/tests/cosmic-session.nix { inherit pkgs; };
         agentshell-session = import ./nixos/tests/agentshell-session.nix { inherit pkgs self; };
+        fingerprint-unlock = import ./nixos/tests/fingerprint-unlock.nix { inherit pkgs self; };
         cosmic-session-selinux-enforcing = import ./nixos/tests/cosmic-session.nix {
           inherit pkgs;
           selinux = "enforcing";
