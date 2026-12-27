@@ -215,7 +215,7 @@
             libcosmicAppWrapperArgs+=(
               --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.cosmic-randr ]}
               --set-default X11_BASE_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/base.xml
-              --set-default X11_BASE_EXTRA_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/extra.xml
+              --set-default X11_EXTRA_RULES_XML ${pkgs.xkeyboard_config}/share/X11/xkb/rules/base.extras.xml
             )
           '';
 
