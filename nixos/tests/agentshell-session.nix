@@ -109,6 +109,13 @@ pkgs.testers.nixosTest {
     }
     machine.succeed("homectl create --identity=- <<'EOF'\n" + json.dumps(identity) + "\nEOF")
 
+    with subtest("Greeter daemon lists the homed account"):
+        # getpwent cannot enumerate homed accounts on NixOS, so the greeter used to have no user.
+        machine.succeed(
+            "busctl call com.system76.CosmicGreeter /com/system76/CosmicGreeter "
+            "com.system76.CosmicGreeter GetUserData | grep -qF carlo"
+        )
+
     with subtest("COSMIC login and logout"):
         greeter_sock = machine.wait_until_succeeds(
             "tr '\\0' '\\n' < /proc/$(pgrep -u cosmic-greeter -f 'cosmic-greeter$' | head -n1)/environ | sed -n 's/^GREETD_SOCK=//p'",
