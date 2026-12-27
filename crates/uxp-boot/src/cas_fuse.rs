@@ -1088,11 +1088,61 @@ fn parse_uxp_sock_target<'a>(target: &'a str, clean_rel: &str) -> Result<SockTar
 #[cfg(unix)]
 const UXP_FETCH_MAX_AGENT_LINE_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(unix)]
-const UXP_FETCH_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const UXP_FETCH_CHUNK_BYTES: u64 = 1024 * 1024;
 #[cfg(unix)]
 const UXP_FETCH_MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(unix)]
 const UXP_FETCH_PARALLEL_STREAMS: usize = 4;
+/// Range requests in flight across every object this process is fetching.
+///
+/// Blob workers multiply with per-object streams, so without a shared limit a pull can have
+/// hundreds of MiB outstanding, and on Wi-Fi nothing completes before it times out. 8 x 1 MiB
+/// still covers the bandwidth-delay product of a gigabit LAN several times over.
+#[cfg(unix)]
+const UXP_FETCH_MAX_IN_FLIGHT: usize = 8;
+/// Socket read timeout for one chunk. `uxp-agent` detects stalled peers itself (15 s without
+/// data), so this only guards against a hung agent.
+#[cfg(unix)]
+const UXP_FETCH_SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(unix)]
+struct FetchSlots {
+    in_use: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+#[cfg(unix)]
+static FETCH_SLOTS: FetchSlots = FetchSlots {
+    in_use: Mutex::new(0),
+    freed: std::sync::Condvar::new(),
+};
+
+/// One of the [`UXP_FETCH_MAX_IN_FLIGHT`] request slots, released on drop.
+#[cfg(unix)]
+struct FetchSlot;
+
+#[cfg(unix)]
+impl FetchSlot {
+    fn acquire() -> Self {
+        let mut in_use = FETCH_SLOTS.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        while *in_use >= UXP_FETCH_MAX_IN_FLIGHT {
+            in_use = FETCH_SLOTS
+                .freed
+                .wait(in_use)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *in_use += 1;
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FetchSlot {
+    fn drop(&mut self) {
+        *FETCH_SLOTS.in_use.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        FETCH_SLOTS.freed.notify_one();
+    }
+}
 
 #[cfg(unix)]
 fn fetch_single_uxp_chunk(
@@ -1158,6 +1208,7 @@ fn fetch_single_uxp_chunk_with_retries(
             serde_json::to_string(&req).map_err(|e| BootError::Command(e.to_string()))?;
         line.push('\n');
         let io_res: Result<serde_json::Value, BootError> = (|| {
+            let _slot = FetchSlot::acquire();
             stream
                 .write_all(line.as_bytes())
                 .map_err(|e| BootError::io(sock_path, e))?;
@@ -1219,7 +1270,7 @@ fn fetch_single_uxp_chunk_with_retries(
                 if sock_path.exists()
                     && let Ok(fresh) = std::os::unix::net::UnixStream::connect(sock_path)
                 {
-                    let _ = fresh.set_read_timeout(Some(std::time::Duration::from_secs(25)));
+                    let _ = fresh.set_read_timeout(Some(UXP_FETCH_SOCKET_TIMEOUT));
                     let _ = fresh.set_write_timeout(Some(std::time::Duration::from_secs(10)));
                     if let Ok(cloned) = fresh.try_clone() {
                         *stream = fresh;
@@ -1259,7 +1310,7 @@ fn connect_uxp_socket_pair(
     ),
     BootError,
 > {
-    connect_uxp_socket_pair_with_timeout(sock_path, std::time::Duration::from_secs(25))
+    connect_uxp_socket_pair_with_timeout(sock_path, UXP_FETCH_SOCKET_TIMEOUT)
 }
 
 #[cfg(unix)]
@@ -2900,9 +2951,28 @@ mod tests {
         drop(client_stream);
         let req_count = handle.join().unwrap();
 
-        assert_eq!(req_count, 3);
+        assert_eq!(req_count, 19); // 18 full 1 MiB chunks + remainder
         assert_eq!(fetched.len(), payload.len());
         assert_eq!(fetched, *payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_slots_bound_requests_across_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let now = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..UXP_FETCH_MAX_IN_FLIGHT * 3 {
+                s.spawn(|| {
+                    let _slot = FetchSlot::acquire();
+                    peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= UXP_FETCH_MAX_IN_FLIGHT);
     }
 
     #[cfg(unix)]
@@ -2923,8 +2993,8 @@ mod tests {
         let sock_path = sock_dir.path().join("ctl.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
-        // 25 MiB + 777 bytes -> 4 chunks (3 x 8 MiB + 1 remainder), exercising 1 initial RTT
-        // + 3 concurrent worker range reads across pooled control connections.
+        // 25 MiB + 777 bytes -> 26 chunks (25 x 1 MiB + 1 remainder), exercising 1 initial RTT
+        // + concurrent worker range reads across pooled control connections.
         let total_len: usize = 25 * 1024 * 1024 + 777;
         let payload: Arc<Vec<u8>> = Arc::new(
             (0..total_len)
@@ -3017,14 +3087,14 @@ mod tests {
 
         assert_eq!(fetched.len(), payload.len());
         assert_eq!(fetched, *payload);
-        assert_eq!(total_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(total_requests.load(Ordering::SeqCst), 26);
         assert!(
             accepted_conns.load(Ordering::SeqCst) >= 2,
             "expected multiple parallel control socket streams, got {}",
             accepted_conns.load(Ordering::SeqCst)
         );
         let events = progress_events.into_inner().unwrap();
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 26);
         assert!(
             events
                 .iter()
