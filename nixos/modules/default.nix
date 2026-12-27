@@ -14,6 +14,7 @@
     ./boot-splash.nix
     ./app-store.nix
     ./browser.nix
+    ./fingerprint.nix
     ./selinux
   ];
 }

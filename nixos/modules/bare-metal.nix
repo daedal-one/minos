@@ -743,12 +743,14 @@ in
       };
     };
 
-    # Recovery, tablet OSK, & TPM2 reseal tooling.
+    # Recovery, tablet OSK, TPM2 reseal tooling, & hardware listing (lsusb, lspci).
     environment.systemPackages =
       [
         resealTpm2Bin
         minosFirstbootGui
         pkgs.wvkbd
+        pkgs.usbutils
+        pkgs.pciutils
       ]
       ++ lib.optional (cfg.bootPackage != null) cfg.bootPackage
       ++ lib.optionals cfg.enableRescueUki [

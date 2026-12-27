@@ -85,6 +85,8 @@ in
   minos.browser.enable = lib.mkDefault true;
   # Only logs what it would refuse: `journalctl -b -g 'avc: +denied'`.
   minos.selinux.enable = lib.mkDefault true;
+  # Does nothing without a reader and an enrolled finger.
+  minos.fingerprint.enable = lib.mkDefault true;
   # VA-API on Intel (AMD's driver ships with Mesa).
   hardware.graphics.extraPackages = lib.optionals isx86 [ pkgs.intel-media-driver ];
 
