@@ -274,9 +274,19 @@ for b in manifest.get("blobs", []):
     missing_blobs += 1
     missing_blob_bytes += sz
 
+# Same naming as `PatchEntry::rel_path` in crates/uxp-boot/src/patch.rs.
+missing_patches = 0
+for p in manifest.get("patches", []):
+    name = ".".join([p["target"], *(base[:16] for base in p["bases"]), "zst"])
+    rel = f"patches/{p['target'][:2]}/{name}"
+    local = os.path.join(repo_dir, rel)
+    if not (os.path.isfile(local) and os.path.getsize(local) == p["size"]):
+        needed.append(rel)
+        missing_patches += 1
+
 sys.stderr.write(
     f"  Delta for Gen {gen}: {missing_blobs}/{len(manifest.get('blobs', []))} new CAS blobs "
-    f"({missing_blob_bytes / (1024 * 1024):.1f} MiB) + EROFS/UKIs\n"
+    f"({missing_blob_bytes / (1024 * 1024):.1f} MiB) + {missing_patches} patches + EROFS/UKIs\n"
 )
 for item in needed:
     print(item)

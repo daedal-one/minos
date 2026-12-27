@@ -10,6 +10,7 @@
 //! ├── manifests/<root_cid>.json          # GenerationManifest (blob list for delta hydration & GC)
 //! ├── images/<root_cid>.erofs            # Deterministic composefs EROFS metadata image
 //! ├── ukis/minos-gen<N>.efi              # Unified Kernel Image (PE-signed when Secure Boot enabled)
+//! ├── patches/00..ff/<cid>[.<base>].zst  # Compressed patches that rebuild blobs and UKIs (`patch`)
 //! └── blobs/00..ff/<blake3_cid>          # Content-addressed deduplicated store file blobs
 //! ```
 
@@ -21,6 +22,7 @@ use crate::erofs::{
     validate_erofs_superblock,
 };
 use crate::initrd::CasStore;
+use crate::patch::{PatchEntry, best_patch, publish_patches};
 use crate::release::{
     PUBKEY_LEN, ReleaseStatement, RollbackWatermark, SEED_LEN, SignedRelease, public_key_from_seed,
     sign_release,
@@ -95,6 +97,9 @@ pub struct GenerationManifest {
     pub total_logical_bytes: u64,
     pub total_inodes: u64,
     pub blobs: Vec<ManifestBlob>,
+    /// Smaller downloads for some blobs and boot images; absent from older releases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<PatchEntry>,
 }
 
 /// Channel pointer (`channels/<arch>/<channel>.json`) carrying the ML-DSA-65 `SignedRelease`.
@@ -208,17 +213,19 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
     // 2. Write UKI (and optional rescue UKI, pinning its BLAKE3 digest in ReleaseStatement)
     let uki_rel = format!("ukis/minos-gen{}.efi", opts.generation);
     atomic_write_bytes(&opts.repo_dir.join(&uki_rel), &uki_bytes)?;
-    let rescue_uki_hash = if let Some(rescue_path) = &opts.rescue_uki_path {
-        let rescue_bytes = fs::read(rescue_path).map_err(|e| BootError::io(rescue_path, e))?;
-        let digest = *blake3::hash(&rescue_bytes).as_bytes();
-        atomic_write_bytes(&opts.repo_dir.join("ukis/minos-rescue.efi"), &rescue_bytes)?;
-        Some(digest)
-    } else {
-        None
+    let rescue_bytes = match &opts.rescue_uki_path {
+        Some(path) => Some(fs::read(path).map_err(|e| BootError::io(path, e))?),
+        None => None,
     };
+    if let Some(bytes) = &rescue_bytes {
+        atomic_write_bytes(&opts.repo_dir.join("ukis/minos-rescue.efi"), bytes)?;
+    }
+    let rescue_uki_hash = rescue_bytes
+        .as_ref()
+        .map(|bytes| *blake3::hash(bytes).as_bytes());
 
-    // 3. Write GenerationManifest (+ `.json.gz` compressed companion for fast OTA pulls)
-    let manifest = GenerationManifest {
+    // 3. Write patches and GenerationManifest (+ `.json.gz` compressed companion for fast OTA pulls)
+    let mut manifest = GenerationManifest {
         generation: opts.generation,
         arch: opts.arch.clone(),
         root_cid: built.root_cid,
@@ -228,7 +235,13 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
         total_logical_bytes: built.total_logical_bytes,
         total_inodes: built.total_inodes,
         blobs: built.blobs.clone(),
+        patches: Vec::new(),
     };
+    let images: Vec<&[u8]> = std::iter::once(&uki_bytes)
+        .chain(&rescue_bytes)
+        .map(Vec::as_slice)
+        .collect();
+    manifest.patches = publish_patches(&opts.repo_dir, &cas, &manifest, &images)?;
     let manifest_path = opts
         .repo_dir
         .join(format!("manifests/{root_cid_hex}.json"));
@@ -836,6 +849,7 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
             &cas,
             &all_sources,
             &manifest.blobs,
+            &manifest.patches,
             opts.verify_cached_blobs,
         )?;
         delta_blobs_fetched = stats.fetched_blobs;
@@ -861,8 +875,10 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
         }
     };
     let uki_cb: Option<FetchProgressFn<'_>> = is_tty.then_some(&uki_progress);
-    let uki_bytes = fetch_from_any_verified_with_progress(
+    let (uki_bytes, _) = fetch_patched_or_whole(
         &all_sources,
+        &cas,
+        best_patch(&manifest.patches, &encode_hex(&release.statement.uki_hash), &cas),
         &uki_rel,
         &release.statement.uki_hash,
         uki_cb,
@@ -887,12 +903,15 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
                 }
             };
             let rescue_cb: Option<FetchProgressFn<'_>> = is_tty.then_some(&rescue_progress);
-            Some(fetch_from_any_verified_with_progress(
+            let (bytes, _) = fetch_patched_or_whole(
                 &all_sources,
+                &cas,
+                best_patch(&manifest.patches, &encode_hex(expected_rescue_hash), &cas),
                 "ukis/minos-rescue.efi",
                 expected_rescue_hash,
                 rescue_cb,
-            )?)
+            )?;
+            Some(bytes)
         }
         None => None,
     };
@@ -1071,6 +1090,7 @@ fn hydrate_manifest_blobs(
     cas: &CasStore,
     sources: &[String],
     blobs: &[ManifestBlob],
+    patches: &[PatchEntry],
     verify_cached_blobs: bool,
 ) -> Result<HydrateStats, BootError> {
     let total_blobs = blobs.len();
@@ -1227,21 +1247,30 @@ fn hydrate_manifest_blobs(
 
     let rb = reused_blobs.load(Ordering::Relaxed);
     let rbytes = reused_bytes.load(Ordering::Relaxed);
-    let mut missing = missing_indices
+    let missing = missing_indices
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
-    // Schedule largest delta blobs first to eliminate long single-thread tail stalls at 98-99%.
-    missing.sort_by(|&a, &b| blobs[b].size.cmp(&blobs[a].size));
+    let missing_unpacked: u64 = missing.iter().map(|&i| blobs[i].size).sum();
+    let mut missing: Vec<(&ManifestBlob, Option<&PatchEntry>)> = missing
+        .into_iter()
+        .map(|i| (&blobs[i], best_patch(patches, &blobs[i].cid, cas)))
+        .collect();
+    let download_size = |&(blob, patch): &(&ManifestBlob, Option<&PatchEntry>)| {
+        patch.map_or(blob.size, |p| p.size)
+    };
+    // Schedule largest downloads first to eliminate long single-thread tail stalls at 98-99%.
+    missing.sort_by_key(|m| std::cmp::Reverse(download_size(m)));
 
     let missing_count = missing.len();
-    let missing_bytes: u64 = missing.iter().map(|&i| blobs[i].size).sum();
+    let missing_bytes: u64 = missing.iter().map(download_size).sum();
 
     if show_progress {
         let mut stderr = std::io::stderr();
         let summary = format!(
-            "{rb}/{total_blobs} blobs reused locally ({}), {missing_count} delta blobs to fetch ({}) [{:.1}s]",
+            "{rb}/{total_blobs} blobs reused locally ({}), {missing_count} delta blobs to fetch ({}, {} unpacked) [{:.1}s]",
             format_bytes_human(rbytes),
             format_bytes_human(missing_bytes),
+            format_bytes_human(missing_unpacked),
             verify_start.elapsed().as_secs_f64(),
         );
         if is_tty {
@@ -1375,7 +1404,7 @@ fn hydrate_manifest_blobs(
                     if pos >= missing_slice.len() {
                         break;
                     }
-                    let blob = &blobs[missing_slice[pos]];
+                    let (blob, patch) = missing_slice[pos];
                     let res: Result<(), BootError> = (|| {
                         let expected_cid = decode_hex_32(&blob.cid)?;
                         let blob_rel = format!("blobs/{}/{}", &blob.cid[..2], blob.cid);
@@ -1386,17 +1415,18 @@ fn hydrate_manifest_blobs(
                                 done_bytes_ref.fetch_add(done - prev, Ordering::Relaxed);
                             }
                         };
-                        let bytes = fetch_from_any_verified_with_progress(
+                        let (bytes, len) = fetch_patched_or_whole(
                             sources,
+                            cas,
+                            patch,
                             &blob_rel,
                             &expected_cid,
                             Some(&chunk_progress),
                         )?;
-                        let len = bytes.len() as u64;
                         cas.write_preverified_blob_unsynced(&blob.cid, &bytes)?;
                         fetched_bytes_ref.fetch_add(len, Ordering::Relaxed);
                         fetched_blobs_ref.fetch_add(1, Ordering::Relaxed);
-                        let target_bytes = len.max(blob.size);
+                        let target_bytes = len.max(patch.map_or(blob.size, |p| p.size));
                         let already = blob_reported.load(Ordering::Relaxed);
                         if target_bytes > already {
                             done_bytes_ref.fetch_add(target_bytes - already, Ordering::Relaxed);
@@ -1610,6 +1640,35 @@ fn fetch_from_any_verified_with_progress(
     )))
 }
 
+/// Fetch a file as `patch` when there is one, falling back to the whole file at `rel_path`.
+/// Either way the result matches `expected_cid`. Also returns the bytes downloaded.
+fn fetch_patched_or_whole(
+    sources: &[String],
+    cas: &CasStore,
+    patch: Option<&PatchEntry>,
+    rel_path: &str,
+    expected_cid: &[u8; 32],
+    on_progress: Option<FetchProgressFn<'_>>,
+) -> Result<(Vec<u8>, u64), BootError> {
+    if let Some(patch) = patch {
+        let patch_rel = patch.rel_path()?;
+        for src in sources {
+            let rebuilt = fetch_upstream_object_with_progress(src, &patch_rel, on_progress)
+                .and_then(|wire| Ok((patch.apply(cas, &wire)?, wire.len() as u64)));
+            match rebuilt {
+                Ok((bytes, len)) if blake3::hash(&bytes).as_bytes() == expected_cid => {
+                    return Ok((bytes, len));
+                }
+                Ok(_) => tracing::warn!("{src} ({patch_rel}): BLAKE3 mismatch after patching"),
+                Err(e) => tracing::warn!("{src} ({patch_rel}): {e}"),
+            }
+        }
+    }
+    let bytes = fetch_from_any_verified_with_progress(sources, rel_path, expected_cid, on_progress)?;
+    let len = bytes.len() as u64;
+    Ok((bytes, len))
+}
+
 /// Garbage-collect unreferenced CAS blobs, EROFS images, and manifests not pinned in `watermark.json`.
 pub fn gc_unpinned_store_objects(state_dir: &Path) -> Result<(usize, u64), BootError> {
     let wm = RollbackWatermark::load_or_init(state_dir)?;
@@ -1730,6 +1789,136 @@ mod tests {
     use super::*;
     use crate::bless::{BlessOptions, bless_generation};
     use tempfile::TempDir;
+
+    /// Bytes zstd cannot compress, different for each seed.
+    fn noise(seed: u8, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        blake3::Hasher::new_keyed(&[seed; 32])
+            .finalize_xof()
+            .fill(&mut out);
+        out
+    }
+
+    /// A minimal PE image with `.linux` and `.initrd` sections and `extra` trailing bytes.
+    fn boot_image(kernel: &[u8], initrd: &[u8], extra: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 0x100];
+        out[0x3c] = 0x40;
+        out[0x40..0x44].copy_from_slice(b"PE\0\0");
+        out[0x46] = 2;
+        let mut start = out.len();
+        for (header, name, data) in [(0x58, &b".linux"[..], kernel), (0x80, b".initrd", initrd)] {
+            out[header..header + name.len()].copy_from_slice(name);
+            let len = (data.len() as u32).to_le_bytes();
+            out[header + 8..header + 12].copy_from_slice(&len);
+            out[header + 16..header + 20].copy_from_slice(&len);
+            out[header + 20..header + 24].copy_from_slice(&(start as u32).to_le_bytes());
+            start += data.len();
+        }
+        [&out, kernel, initrd, extra].concat()
+    }
+
+    #[test]
+    fn patches_shrink_updates_and_bad_patches_fall_back_to_whole_files() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let store_root = tmp.path().join("nix/store");
+        let seed = [0x51; 32];
+        let kernel = noise(1, 300_000);
+
+        let publish = |generation: u64| {
+            let mut app = noise(2, 400_000);
+            app[200_000] ^= generation as u8;
+            let mut initrd = noise(3, 500_000);
+            initrd[100_000] ^= generation as u8;
+            let package = store_root.join(format!("{generation}{generation}{generation}-app"));
+            fs::create_dir_all(&package).unwrap();
+            fs::write(package.join("app"), &app).unwrap();
+            fs::write(package.join("kernel"), &kernel).unwrap();
+            fs::write(package.join("initrd"), &initrd).unwrap();
+            fs::write(package.join("text"), vec![generation as u8; 300_000]).unwrap();
+            let uki = tmp.path().join("uki.efi");
+            let rescue = tmp.path().join("rescue.efi");
+            let cmdline = format!("gen={generation}");
+            fs::write(&uki, boot_image(&kernel, &initrd, cmdline.as_bytes())).unwrap();
+            fs::write(&rescue, boot_image(&kernel, &initrd, b"rescue")).unwrap();
+            publish_release(&PublishOptions {
+                repo_dir: repo_dir.clone(),
+                store_root: store_root.clone(),
+                store_paths: vec![package],
+                uki_path: uki,
+                rescue_uki_path: Some(rescue),
+                generation,
+                channel: "stable".into(),
+                arch: "x86_64-linux".into(),
+                publisher_seed: seed,
+                timestamp: 1000 * generation,
+            })
+            .unwrap()
+        };
+        let pull = |device: &str, generation: u64| {
+            let result = pull_and_stage_update(&PullUpdateOptions {
+                state_dir: tmp.path().join(device).join("state"),
+                esp_dir: tmp.path().join(device).join("esp"),
+                uxp_root: None,
+                sources: vec![repo_dir.to_string_lossy().into()],
+                channel: "stable".into(),
+                arch: "x86_64-linux".into(),
+                trusted_keys: vec![public_key_from_seed(&seed)],
+                current_generation: None,
+                hydrate_all_blobs: true,
+                verify_cached_blobs: false,
+                now: 1000 * generation + 10,
+            })
+            .unwrap();
+            assert_eq!(result.checked_generation, generation);
+            assert!(result.staged.is_some());
+            result
+        };
+
+        publish(1);
+        let first = pull("steady", 1);
+        assert!(first.delta_bytes_fetched >= 1_500_000);
+        pull("skips", 1);
+
+        // Whole boot images are gone from the repository, so they can only come from patches.
+        publish(2);
+        let hide = |generation: u64| {
+            for name in [format!("minos-gen{generation}"), "minos-rescue".into()] {
+                fs::remove_file(repo_dir.join(format!("ukis/{name}.efi"))).unwrap();
+            }
+        };
+        hide(2);
+        let second = pull("steady", 2);
+        assert_eq!((second.delta_blobs_fetched, second.reused_blobs), (3, 1));
+        assert!(second.delta_bytes_fetched < 5_000, "{second:?}");
+
+        // A device that skipped generation 2 patches straight from generation 1.
+        publish(3);
+        hide(3);
+        assert!(pull("skips", 3).delta_bytes_fetched < 5_000);
+
+        // An old blob missing from the repository does not block the next release.
+        let mut old_app = noise(2, 400_000);
+        old_app[200_000] ^= 3;
+        let old_cid = blake3::hash(&old_app).to_hex().to_string();
+        fs::remove_file(CasStore::new(repo_dir.join("blobs")).blob_path(&old_cid)).unwrap();
+
+        // Damaged patches cost bandwidth, not correctness.
+        publish(4);
+        let mut damaged = 0;
+        for shard in fs::read_dir(repo_dir.join("patches")).unwrap() {
+            for patch in fs::read_dir(shard.unwrap().path()).unwrap() {
+                fs::write(patch.unwrap().path(), b"garbage").unwrap();
+                damaged += 1;
+            }
+        }
+        assert!(damaged > 0);
+        assert!(pull("steady", 4).delta_bytes_fetched >= 1_200_000);
+        let cas = CasStore::new(tmp.path().join("steady/state/cache/uxp/blobs"));
+        let mut app = noise(2, 400_000);
+        app[200_000] ^= 4;
+        assert!(cas.read_verified_blob(blake3::hash(&app).as_bytes()).is_ok());
+    }
 
     #[test]
     fn end_to_end_publish_hybrid_delta_pull_stage_bless_and_gc() {

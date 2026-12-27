@@ -18,6 +18,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize = "1"
+zstd-safe = { version = "7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
