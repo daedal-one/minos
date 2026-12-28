@@ -38,7 +38,7 @@ zeroize = { version = "1", features = ["serde"] }
 package = "libcosmic"
 git = "https://github.com/pop-os/libcosmic"
 default-features = false
-features = ["tokio", "wayland", "winit"]
+features = ["qr_code", "tokio", "wayland", "winit"]
 optional = true
 
 [dev-dependencies]

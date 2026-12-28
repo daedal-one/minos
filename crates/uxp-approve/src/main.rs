@@ -6,6 +6,7 @@ use tokio::net::UnixStream;
 use uxp_approve::broker::{Paths, serve, watch_key};
 use uxp_approve::consent_agent::run_consent_agent;
 use uxp_approve::diagnostics::serve_ops_daemon;
+use uxp_approve::owner::{self, AssignedOwner};
 use uxp_approve::protocol::{
     Ask, Detail, FromCaller, Lines, Request, SOCKET_DIR, ToCaller, Waiting, send,
 };
@@ -19,6 +20,9 @@ Usage: uxp-approve <command>
   notify                 fallback D-Bus session notifier when no graphical dialog agent is active
   enter-terminal N       show terminal N and lock switching (root)
   leave-terminal         unlock and return (root)
+  assign-owner [--name N] [--email E] [--phone P] [--organization O] [--department D]
+      [--asset-tag T]    record who this device is assigned to, shown in the fleet console (root)
+  assign-owner --clear   remove that record (root)
   forget-phrase --uid N  clear legacy stored phrase for uid N (root)
   ask --uid N --title T [--detail LABEL=VALUE]... [--code C] [--hint H] [--timeout S]
       [--ask confirm|pin|passphrase|new-pin|new-passphrase|wait] [--expect SECRET]
@@ -50,6 +54,7 @@ async fn main() -> ExitCode {
         #[cfg(target_os = "linux")]
         Some("leave-terminal") => uxp_approve::vt::leave().map_err(Into::into),
         Some("forget-phrase") if args.len() == 3 && args[1] == "--uid" => forget_phrase(&args[2]),
+        Some("assign-owner") => assign_owner(&args[1..]),
         Some("ask") => ask(&args[1..]).await,
         _ => Err(USAGE.into()),
     };
@@ -90,6 +95,34 @@ async fn ops_daemon(args: &[String]) -> Result<()> {
         }
     }
     Ok(serve_ops_daemon(&PathBuf::from(SOCKET_DIR), allowed_gid).await?)
+}
+
+fn assign_owner(args: &[String]) -> Result<()> {
+    let path = owner::default_path();
+    if args == ["--clear"] {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let mut new = AssignedOwner::default();
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return Err(USAGE.into());
+        };
+        let field = match flag.as_str() {
+            "--name" => &mut new.name,
+            "--email" => &mut new.email,
+            "--phone" => &mut new.phone,
+            "--organization" => &mut new.organization,
+            "--department" => &mut new.department,
+            "--asset-tag" => &mut new.asset_tag,
+            _ => return Err(USAGE.into()),
+        };
+        *field = value.clone();
+    }
+    let new = new.cleaned().ok_or("give at least --name or --organization")?;
+    Ok(new.save(&path)?)
 }
 
 fn forget_phrase(uid: &str) -> Result<()> {

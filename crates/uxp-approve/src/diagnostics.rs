@@ -5,21 +5,29 @@
 //! enforces via `SO_PEERCRED` that **only** root or the `uxp-approve` system account (`uid < 1000`)
 //! can query fleet diagnostics or trigger recovery operations—never unprivileged user processes.
 
+use crate::auth;
 use crate::consent_agent::query_agent_ctl;
+use crate::owner::{self, AssignedOwner};
 use crate::protocol::{Lines, SOCKET_DIR, Secret, clean, send};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 
 pub const OPS_SOCKET_NAME: &str = "ops.sock";
 const FIRST_NORMAL_UID: u32 = 1000;
+/// The last UID `systemd-homed` gives out.
+const LAST_NORMAL_UID: u32 = 60_513;
+const SETUP_COMPLETE: &str = "/mnt/state/persist/current/var/lib/minos/setup-complete";
+/// Written by `uxp-approve enter-terminal`.
+const PREVIOUS_VT: &str = "/run/uxp-approve-previous-vt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagPeer {
@@ -76,6 +84,85 @@ pub struct FleetDiagnostics {
     pub keyd_posture: String,
     pub uxp_peers: Vec<DiagPeer>,
     pub units: Vec<UnitHealth>,
+
+    // Console
+    pub owner: Option<AssignedOwner>,
+    pub confirm_as: ConfirmAs,
+    pub has_touchscreen: bool,
+    /// Personal and network details are left out: the session is locked or nobody is logged in.
+    pub limited: bool,
+}
+
+impl FleetDiagnostics {
+    /// What anyone at the device may see. The details are removed here, not hidden by the console.
+    pub fn without_details(mut self) -> Self {
+        self.limited = true;
+        for detail in [
+            &mut self.machine_id,
+            &mut self.active_user,
+            &mut self.uxp_device_name,
+            &mut self.uxp_device_id,
+            &mut self.uxp_fabric_id,
+            &mut self.uxp_listen_addr,
+        ] {
+            detail.clear();
+        }
+        self.active_uid = None;
+        self.uxp_consents_count = 0;
+        self.uxp_peers.clear();
+        self.network_interfaces.clear();
+        self.can_reveal_recovery_key = false;
+        // Without whether an admin PIN is set.
+        if let Some((state, _)) = self.keyd_posture.split_once(" · ") {
+            self.keyd_posture = state.to_string();
+        }
+        for u in &mut self.units {
+            if let Some((name, _)) = u.unit.split_once('@') {
+                u.unit = name.to_string();
+            }
+        }
+        // Enough to return a lost device.
+        self.owner = self.owner.map(|o| AssignedOwner {
+            organization: o.organization,
+            asset_tag: o.asset_tag,
+            ..Default::default()
+        });
+        if let ConfirmAs::Account(name) = &mut self.confirm_as {
+            name.clear();
+        }
+        self
+    }
+}
+
+/// Whose password allows a destructive action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "kebab-case")]
+pub enum ConfirmAs {
+    /// Empty when the console may not know the name.
+    Account(String),
+    /// First-boot setup has not created an account yet, so there is no password to ask for.
+    NoAccountYet,
+    /// There should be an account, but it cannot be found. Nothing destructive runs.
+    #[default]
+    Unknown,
+}
+
+/// A password typed for one action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    /// The account the console showed when it asked. Empty if it could not show one.
+    pub user: String,
+    pub password: Secret,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Risk {
+    /// Runs at once.
+    Routine,
+    /// Interrupts something that recovers by itself. Asks for confirmation.
+    Disruptive,
+    /// Loses unsaved work or changes how the disk unlocks. Asks for the password.
+    Destructive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +177,15 @@ pub enum RecoveryAction {
 }
 
 impl RecoveryAction {
+    pub const ALL: [Self; 6] = [
+        Self::CheckOtaUpdate,
+        Self::RestartUxpStack,
+        Self::EscrowAndReseal,
+        Self::RestartGraphicalSession,
+        Self::RebootSystem,
+        Self::RebootFirmwareSetup,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::CheckOtaUpdate => "Check & Stage OTA Update",
@@ -101,20 +197,58 @@ impl RecoveryAction {
         }
     }
 
-    pub fn needs_confirmation(self) -> bool {
-        matches!(
-            self,
-            Self::RestartGraphicalSession | Self::RebootSystem | Self::RebootFirmwareSetup
-        )
+    pub fn risk(self) -> Risk {
+        match self {
+            Self::CheckOtaUpdate => Risk::Routine,
+            Self::RestartUxpStack => Risk::Disruptive,
+            Self::EscrowAndReseal
+            | Self::RestartGraphicalSession
+            | Self::RebootSystem
+            | Self::RebootFirmwareSetup => Risk::Destructive,
+        }
+    }
+
+    /// What happens, in one sentence for the user.
+    pub fn consequence(self) -> &'static str {
+        match self {
+            Self::CheckOtaUpdate => "Downloads a new version if there is one. It starts at the next reboot.",
+            Self::RestartUxpStack => "Disconnects your other devices for a moment and stops running transfers.",
+            Self::EscrowAndReseal => {
+                "Replaces the key that unlocks the disk at startup. If this fails, the next start asks for the recovery key."
+            }
+            Self::RestartGraphicalSession => {
+                "Closes the session, even a frozen one, and returns to the login screen. Unsaved work is lost."
+            }
+            Self::RebootSystem => "Restarts the device now. Unsaved work is lost.",
+            Self::RebootFirmwareSetup => {
+                "Restarts the device into its firmware settings. Unsaved work is lost."
+            }
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum OpsRequest {
-    Snapshot,
-    RevealRecoveryKey,
-    Action { action: RecoveryAction },
+    Snapshot {
+        /// From `Unlocked`.
+        #[serde(default)]
+        token: Option<Secret>,
+    },
+    /// Shows the details although the session is locked or nobody is logged in.
+    Unlock {
+        #[serde(default)]
+        confirmation: Option<Confirmation>,
+    },
+    RevealRecoveryKey {
+        #[serde(default)]
+        confirmation: Option<Confirmation>,
+    },
+    Action {
+        action: RecoveryAction,
+        #[serde(default)]
+        confirmation: Option<Confirmation>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,18 +264,26 @@ pub enum OpsResponse {
         ok: bool,
         message: String,
     },
+    Unlocked {
+        token: Secret,
+    },
+    /// Nothing was done. The console can ask again.
+    NotConfirmed {
+        message: String,
+    },
     Error {
         message: String,
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SeatSessionInfo {
     uid: Option<u32>,
     user: String,
     desktop: String,
     locked: bool,
     session_id: Option<String>,
+    vt: Option<u32>,
 }
 
 fn run_cmd_trimmed(program: &str, args: &[&str]) -> Option<String> {
@@ -153,89 +295,136 @@ fn run_cmd_trimmed(program: &str, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn detect_seat0_session() -> SeatSessionInfo {
-    let mut info = SeatSessionInfo {
-        user: "None (at login greeter)".into(),
-        desktop: "cosmic-greeter".into(),
-        ..Default::default()
+/// The user's session on this machine's screen, from `loginctl show-session`.
+fn parse_session(id: &str, props: &str) -> Option<SeatSessionInfo> {
+    let get = |key: &str| {
+        props
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map_or("", |(_, v)| v.trim())
     };
-
-    let Some(list_out) = run_cmd_trimmed("loginctl", &["list-sessions", "--no-legend"]) else {
-        return info;
-    };
-
-    for line in list_out.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let Some(&sid) = parts.first() else { continue };
-        let Some(props) = run_cmd_trimmed(
-            "loginctl",
-            &[
-                "show-session",
-                sid,
-                "-p",
-                "Seat",
-                "-p",
-                "Uid",
-                "-p",
-                "Name",
-                "-p",
-                "Desktop",
-                "-p",
-                "State",
-                "-p",
-                "Type",
-                "-p",
-                "LockedHint",
-            ],
-        ) else {
-            continue;
-        };
-
-        let mut seat = "";
-        let mut uid: Option<u32> = None;
-        let mut name = "";
-        let mut desktop = "";
-        let mut state = "";
-        let mut stype = "";
-        let mut locked = false;
-
-        for kv in props.lines() {
-            if let Some((k, v)) = kv.split_once('=') {
-                match k {
-                    "Seat" => seat = v.trim(),
-                    "Uid" => uid = v.trim().parse().ok(),
-                    "Name" => name = v.trim(),
-                    "Desktop" => desktop = v.trim(),
-                    "State" => state = v.trim(),
-                    "Type" => stype = v.trim(),
-                    "LockedHint" => locked = v.trim() == "yes",
-                    _ => {}
-                }
-            }
-        }
-
-        if seat != "seat0" {
-            continue;
-        }
-        if let Some(u) = uid
-            && (FIRST_NORMAL_UID..=60_513).contains(&u)
-            && matches!(state, "active" | "online")
-            && stype != "tty"
-        {
-            info.uid = Some(u);
-            info.user = clean(name, 32);
-            info.desktop = if desktop.is_empty() {
-                stype.to_string()
-            } else {
-                clean(desktop, 32)
-            };
-            info.locked = locked;
-            info.session_id = Some(sid.to_string());
-            return info;
-        }
+    // `loginctl` calls the UID `User`, and says nothing about names it does not know.
+    let uid: u32 = get("User").parse().ok()?;
+    if get("Seat") != "seat0"
+        || !(FIRST_NORMAL_UID..=LAST_NORMAL_UID).contains(&uid)
+        || !matches!(get("State"), "active" | "online")
+        || get("Type") == "tty"
+    {
+        return None;
     }
+    Some(SeatSessionInfo {
+        uid: Some(uid),
+        user: clean(get("Name"), 32),
+        desktop: match get("Desktop") {
+            "" => format!("{} session", get("Type")),
+            "minos-agentshell" => "AgentShell".into(),
+            name if name.eq_ignore_ascii_case("cosmic") => "COSMIC".into(),
+            name => clean(name, 32),
+        },
+        locked: get("LockedHint") == "yes",
+        session_id: Some(id.to_string()),
+        vt: get("VTNr").parse().ok(),
+    })
+}
 
-    info
+/// `cosmic-greeter` does not set `LockedHint`, but keeps this file while it locks a session.
+/// Counts as locked when that cannot be told.
+fn has_lock_file(runtime_dirs: &Path, uid: u32, session: &str) -> bool {
+    runtime_dirs
+        .join(format!("{uid}/cosmic-greeter-{session}.lock"))
+        .try_exists()
+        .unwrap_or(true)
+}
+
+fn detect_seat0_session() -> SeatSessionInfo {
+    let list = run_cmd_trimmed("loginctl", &["list-sessions", "--no-legend"]).unwrap_or_default();
+    let sessions: Vec<_> = list
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|id| {
+            let mut args = vec!["show-session", id];
+            for name in [
+                "Seat", "User", "Name", "Desktop", "State", "Type", "LockedHint", "VTNr",
+            ] {
+                args.extend(["-p", name]);
+            }
+            let mut seat = parse_session(id, &run_cmd_trimmed("loginctl", &args)?)?;
+            seat.locked |= has_lock_file(Path::new("/run/user"), seat.uid?, id);
+            Some(seat)
+        })
+        .collect();
+    // With several users logged in, the one who was in front when the console opened.
+    let front: Option<u32> = fs::read_to_string(PREVIOUS_VT)
+        .ok()
+        .and_then(|vt| vt.trim().parse().ok());
+    sessions
+        .iter()
+        .find(|s| front.is_some() && s.vt == front)
+        .or(sessions.first())
+        .cloned()
+        .unwrap_or_else(|| SeatSessionInfo {
+            user: "None (at login greeter)".into(),
+            desktop: "cosmic-greeter".into(),
+            ..Default::default()
+        })
+}
+
+/// People's accounts in `getent passwd` output: not system users, and able to log in.
+fn login_accounts(passwd: &str) -> Vec<String> {
+    let mut found: Vec<(u32, String)> = passwd
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            let (name, uid, shell) = (f.first()?, f.get(2)?.parse::<u32>().ok()?, f.get(6)?);
+            let person = (FIRST_NORMAL_UID..=LAST_NORMAL_UID).contains(&uid)
+                && !shell.ends_with("nologin")
+                && !shell.ends_with("/false");
+            person.then(|| (uid, name.to_string()))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The logged-in user, else the one who set the device up, else the first account.
+fn choose_confirm_as(
+    seat: &SeatSessionInfo,
+    set_up_by: Option<&str>,
+    accounts: Option<&[String]>,
+) -> ConfirmAs {
+    if seat.uid.is_some() {
+        return ConfirmAs::Account(seat.user.clone());
+    }
+    let Some(accounts) = accounts else {
+        return ConfirmAs::Unknown;
+    };
+    match (set_up_by, accounts.first()) {
+        (Some(name), _) if accounts.iter().any(|a| a == name) => ConfirmAs::Account(name.into()),
+        (_, Some(first)) => ConfirmAs::Account(first.clone()),
+        (Some(_), None) => ConfirmAs::Unknown,
+        (None, None) => ConfirmAs::NoAccountYet,
+    }
+}
+
+fn confirm_as(seat: &SeatSessionInfo) -> ConfirmAs {
+    let marker = fs::read_to_string(SETUP_COMPLETE).ok();
+    let set_up_by = marker.as_deref().and_then(|m| m.lines().next()).map(str::trim);
+    let accounts = run_cmd_trimmed("getent", &["passwd"]).map(|out| login_accounts(&out));
+    choose_confirm_as(seat, set_up_by, accounts.as_deref())
+}
+
+/// From udev, which classifies touchscreens apart from touchpads and pens.
+fn has_touchscreen() -> bool {
+    let Ok(devices) = fs::read_dir("/run/udev/data") else {
+        return false;
+    };
+    devices
+        .flatten()
+        // Input devices have major number 13.
+        .filter(|d| d.file_name().to_string_lossy().starts_with("c13:"))
+        .filter_map(|d| fs::read_to_string(d.path()).ok())
+        .any(|data| data.lines().any(|l| l == "E:ID_INPUT_TOUCHSCREEN=1"))
 }
 
 pub fn parse_cmdline_tokens(cmdline: &str) -> (Option<String>, Option<String>) {
@@ -451,13 +640,6 @@ pub async fn collect_fleet_diagnostics() -> FleetDiagnostics {
                 .and_then(|v| v.get("current_cid").and_then(Value::as_str))
                 .map(|s| clean(s, 64))
         })
-        .map(|c| {
-            if c.len() > 20 {
-                format!("{}…{}", &c[..10], &c[c.len() - 8..])
-            } else {
-                c
-            }
-        })
         .unwrap_or_else(|| "n/a".into());
 
     let staged_update = match (
@@ -659,6 +841,7 @@ pub async fn collect_fleet_diagnostics() -> FleetDiagnostics {
         unit_names.insert(1, format!("uxp-agent@{uid}.service"));
     }
     let units = unit_names.iter().map(|u| unit_state(u)).collect();
+    let confirm_as = confirm_as(&seat);
 
     FleetDiagnostics {
         hostname,
@@ -692,7 +875,92 @@ pub async fn collect_fleet_diagnostics() -> FleetDiagnostics {
         keyd_posture,
         uxp_peers,
         units,
+        owner: AssignedOwner::load(&owner::default_path()),
+        confirm_as,
+        has_touchscreen: has_touchscreen(),
+        limited: false,
     }
+}
+
+/// Ends the session if there is one, by force if it does not react.
+fn end_session(id: &str) {
+    let run = |args: &[&str]| Command::new("loginctl").args(args).output();
+    let gone = || run(&["show-session", id]).is_ok_and(|o| !o.status.success());
+    let _ = run(&["terminate-session", id]);
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        if gone() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = run(&["kill-session", "--signal=KILL", id]);
+}
+
+/// How long the details stay visible after a password. The console closes earlier when idle.
+const UNLOCK_TIME: Duration = Duration::from_secs(15 * 60);
+
+/// The last console that was given the password. A new one replaces it.
+struct Unlock {
+    token: Secret,
+    confirmed_as: ConfirmAs,
+    until: Instant,
+}
+
+static UNLOCK: Mutex<Option<Unlock>> = Mutex::new(None);
+
+fn grant_unlock(confirmed_as: ConfirmAs) -> io::Result<Secret> {
+    let mut random = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let token = Secret::new(random.iter().map(|b| format!("{b:02x}")).collect());
+    *UNLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Unlock {
+        token: token.clone(),
+        confirmed_as,
+        until: Instant::now() + UNLOCK_TIME,
+    });
+    Ok(token)
+}
+
+/// Not after another account logged in.
+fn is_unlocked(token: Option<&Secret>, confirm_as: &ConfirmAs) -> bool {
+    let unlock = UNLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unlock.as_ref().is_some_and(|u| {
+        token == Some(&u.token) && u.confirmed_as == *confirm_as && Instant::now() < u.until
+    })
+}
+
+/// An open session shows everything, and so does a device without an account: it has nothing
+/// personal, and no password to ask for.
+fn needs_unlock(d: &FleetDiagnostics) -> bool {
+    (d.active_uid.is_none() || d.session_locked) && d.confirm_as != ConfirmAs::NoAccountYet
+}
+
+/// `Err` says why the action may not run.
+async fn check_confirmation(confirmation: Option<Confirmation>) -> Result<ConfirmAs, String> {
+    let expected = tokio::task::spawn_blocking(|| confirm_as(&detect_seat0_session()))
+        .await
+        .unwrap_or_default();
+    let user = match expected {
+        ConfirmAs::NoAccountYet => return Ok(expected),
+        ConfirmAs::Unknown => {
+            return Err("No account was found to confirm this. Hold the power button to turn the device off.".into());
+        }
+        ConfirmAs::Account(user) => user,
+    };
+    let Some(given) = confirmation else {
+        return Err("This needs a password.".into());
+    };
+    if !given.user.is_empty() && given.user != user {
+        return Err("Another account is logged in now. Refresh and try again.".into());
+    }
+    let result = auth::verify(user.clone(), given.password).await;
+    match &result {
+        Ok(()) => tracing::info!("{user} confirmed with their password"),
+        Err(e) => tracing::warn!("{user} did not confirm: {e}"),
+    }
+    result
+        .map(|()| ConfirmAs::Account(user))
+        .map_err(|e| e.to_string())
 }
 
 fn execute_recovery_action(action: RecoveryAction) -> (bool, String) {
@@ -756,19 +1024,17 @@ fn execute_recovery_action(action: RecoveryAction) -> (bool, String) {
             }
         }
         RecoveryAction::RestartGraphicalSession => {
-            if let Some(sid) = seat.session_id {
-                let _ = Command::new("loginctl")
-                    .args(["terminate-session", &sid])
-                    .status();
-                (true, format!("Terminated graphical session {sid}; returning to greeter."))
-            } else {
-                match Command::new("systemctl")
-                    .args(["restart", "greetd.service"])
-                    .status()
-                {
-                    Ok(st) if st.success() => (true, "Restarted greetd.service.".into()),
-                    _ => (false, "Could not restart greetd.service.".into()),
-                }
+            // Always back to the login screen, so that a broken session can be left for another
+            // one. The greeter restarts too: it may be what hangs.
+            if let Some(id) = &seat.session_id {
+                end_session(id);
+            }
+            match Command::new("systemctl")
+                .args(["restart", "greetd.service"])
+                .status()
+            {
+                Ok(st) if st.success() => (true, "Returning to the login screen.".into()),
+                _ => (false, "Could not restart the login screen (greetd.service).".into()),
             }
         }
         RecoveryAction::RebootSystem => {
@@ -831,15 +1097,29 @@ async fn handle_ops_client(stream: UnixStream) -> io::Result<()> {
     let mut lines = Lines::new(BufReader::new(read_half));
     while let Some(req) = lines.next::<OpsRequest>().await? {
         let resp = match req {
-            OpsRequest::Snapshot => {
-                let diag = collect_fleet_diagnostics().await;
+            OpsRequest::Unlock { confirmation } => match check_confirmation(confirmation).await {
+                Err(message) => OpsResponse::NotConfirmed { message },
+                Ok(confirmed_as) => match grant_unlock(confirmed_as) {
+                    Ok(token) => OpsResponse::Unlocked { token },
+                    Err(e) => OpsResponse::Error {
+                        message: format!("Could not unlock: {e}"),
+                    },
+                },
+            },
+            OpsRequest::Snapshot { token } => {
+                let mut diag = collect_fleet_diagnostics().await;
+                if needs_unlock(&diag) && !is_unlocked(token.as_ref(), &diag.confirm_as) {
+                    diag = diag.without_details();
+                }
                 OpsResponse::Snapshot {
                     diagnostics: Box::new(diag),
                 }
             }
-            OpsRequest::RevealRecoveryKey => {
+            OpsRequest::RevealRecoveryKey { confirmation } => {
                 let seat = detect_seat0_session();
-                if seat.uid.is_none() || seat.locked {
+                if let Err(message) = check_confirmation(confirmation).await {
+                    OpsResponse::NotConfirmed { message }
+                } else if seat.uid.is_none() || seat.locked {
                     OpsResponse::Error {
                         message: "Unlock a user session before revealing the LUKS2 recovery key."
                             .into(),
@@ -853,11 +1133,25 @@ async fn handle_ops_client(stream: UnixStream) -> io::Result<()> {
                     }
                 }
             }
-            OpsRequest::Action { action } => {
-                let (ok, message) = tokio::task::spawn_blocking(move || execute_recovery_action(action))
-                    .await
-                    .unwrap_or((false, "Action worker failed.".into()));
-                OpsResponse::ActionResult { ok, message }
+            OpsRequest::Action {
+                action,
+                confirmation,
+            } => {
+                let allowed = match action.risk() {
+                    Risk::Destructive => check_confirmation(confirmation).await.map(drop),
+                    Risk::Routine | Risk::Disruptive => Ok(()),
+                };
+                match allowed {
+                    Err(message) => OpsResponse::NotConfirmed { message },
+                    Ok(()) => {
+                        tracing::info!("running: {}", action.label());
+                        let (ok, message) =
+                            tokio::task::spawn_blocking(move || execute_recovery_action(action))
+                                .await
+                                .unwrap_or((false, "Action worker failed.".into()));
+                        OpsResponse::ActionResult { ok, message }
+                    }
+                }
             }
         };
         send(&mut write_half, &resp).await?;
@@ -890,6 +1184,149 @@ mod tests {
         assert_eq!(c.as_deref(), Some("38c444cdbf3db2af"));
     }
 
+    const COSMIC: &str = "Seat=seat0\nUser=60445\nName=alice\nDesktop=COSMIC\nState=online\nType=wayland\nLockedHint=no\nVTNr=1\n";
+
+    #[test]
+    fn finds_the_session_of_a_homed_user() {
+        let s = parse_session("3", COSMIC).unwrap();
+        assert_eq!((s.uid, s.user.as_str()), (Some(60_445), "alice"));
+        assert_eq!((s.desktop.as_str(), s.vt), ("COSMIC", Some(1)));
+        assert!(!s.locked);
+        let shell = COSMIC.replace("=COSMIC", "=minos-agentshell");
+        assert_eq!(parse_session("3", &shell).unwrap().desktop, "AgentShell");
+    }
+
+    #[test]
+    fn ignores_the_greeter_remote_and_closing_sessions() {
+        for (from, to) in [
+            ("User=60445", "User=994"),
+            ("Seat=seat0", "Seat="),
+            ("State=online", "State=closing"),
+            ("Type=wayland", "Type=tty"),
+        ] {
+            assert_eq!(parse_session("3", &COSMIC.replace(from, to)), None, "{to}");
+        }
+    }
+
+    #[test]
+    fn asks_the_right_account() {
+        let accounts = login_accounts(
+            "root:x:0:0::/root:/bin/bash\nnixbld1:x:30001:30000::/var/empty:/sbin/nologin\n\
+             zoe:x:60002:60002::/home/zoe:/bin/bash\nbob:x:60001:60001::/home/bob:/bin/bash\n\
+             nobody:x:65534:65534::/:/bin/bash",
+        );
+        assert_eq!(accounts, ["bob", "zoe"]);
+        let none = SeatSessionInfo::default();
+        let account = |n: &str| ConfirmAs::Account(n.into());
+        let alice = parse_session("3", COSMIC).unwrap();
+        assert_eq!(choose_confirm_as(&alice, Some("zoe"), None), account("alice"));
+        assert_eq!(choose_confirm_as(&none, Some("zoe"), Some(&accounts)), account("zoe"));
+        assert_eq!(choose_confirm_as(&none, None, Some(&accounts)), account("bob"));
+        assert_eq!(choose_confirm_as(&none, None, Some(&[])), ConfirmAs::NoAccountYet);
+        // Never unlocked by a failed lookup.
+        assert_eq!(choose_confirm_as(&none, Some("zoe"), Some(&[])), ConfirmAs::Unknown);
+        assert_eq!(choose_confirm_as(&none, None, None), ConfirmAs::Unknown);
+    }
+
+    #[test]
+    fn whatever_loses_work_needs_the_password() {
+        for action in RecoveryAction::ALL {
+            let loses = action.consequence().contains("Unsaved work is lost");
+            assert!(!loses || action.risk() == Risk::Destructive, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_limited_view_has_no_personal_or_network_details() {
+        const PRIVATE: &str = "private";
+        let p = || PRIVATE.to_string();
+        let full = FleetDiagnostics {
+            hostname: "tablet".into(),
+            current_generation: "11".into(),
+            machine_id: p(),
+            active_user: p(),
+            active_uid: Some(1000),
+            can_reveal_recovery_key: true,
+            network_interfaces: vec![p()],
+            uxp_device_name: p(),
+            uxp_device_id: p(),
+            uxp_fabric_id: p(),
+            uxp_listen_addr: p(),
+            keyd_posture: format!("Active · {PRIVATE}"),
+            uxp_peers: vec![DiagPeer {
+                alias: p(),
+                device_id: p(),
+                online: true,
+                rtt_ms: None,
+                endpoint: p(),
+            }],
+            units: vec![UnitHealth {
+                unit: format!("uxp-agent@{PRIVATE}.service"),
+                state: "active".into(),
+            }],
+            owner: Some(AssignedOwner {
+                name: p(),
+                email: p(),
+                phone: p(),
+                organization: "Example Labs".into(),
+                department: p(),
+                asset_tag: "EX-0042".into(),
+            }),
+            confirm_as: ConfirmAs::Account(p()),
+            ..Default::default()
+        };
+        let limited = full.without_details();
+        let sent = serde_json::to_string(&limited).unwrap();
+        assert!(!sent.contains(PRIVATE) && !sent.contains("1000"), "{sent}");
+        for kept in ["tablet", "\"11\"", "Example Labs", "EX-0042", "uxp-agent"] {
+            assert!(sent.contains(kept), "{kept}");
+        }
+        assert!(limited.limited && !limited.can_reveal_recovery_key);
+        assert_eq!(limited.confirm_as, ConfirmAs::Account(String::new()));
+    }
+
+    #[test]
+    fn details_need_an_open_session_or_the_password() {
+        let alice = || ConfirmAs::Account("alice".into());
+        let mut d = FleetDiagnostics {
+            active_uid: Some(1000),
+            confirm_as: alice(),
+            ..Default::default()
+        };
+        assert!(!needs_unlock(&d));
+        d.session_locked = true;
+        assert!(needs_unlock(&d));
+        d.session_locked = false;
+        d.active_uid = None;
+        assert!(needs_unlock(&d));
+        d.confirm_as = ConfirmAs::Unknown;
+        assert!(needs_unlock(&d));
+        d.confirm_as = ConfirmAs::NoAccountYet;
+        assert!(!needs_unlock(&d));
+
+        assert!(!is_unlocked(None, &alice()));
+        let token = grant_unlock(alice()).unwrap();
+        assert!(is_unlocked(Some(&token), &alice()));
+        assert!(!is_unlocked(None, &alice()));
+        assert!(!is_unlocked(Some(&Secret::new("0".repeat(64))), &alice()));
+        assert!(!is_unlocked(Some(&token), &ConfirmAs::Account("bob".into())));
+        let next = grant_unlock(alice()).unwrap();
+        assert!(!is_unlocked(Some(&token), &alice()) && is_unlocked(Some(&next), &alice()));
+    }
+
+    #[test]
+    fn a_lock_file_means_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("1000")).unwrap();
+        assert!(!has_lock_file(dir.path(), 1000, "3"));
+        fs::write(dir.path().join("1000/cosmic-greeter-3.lock"), "").unwrap();
+        assert!(has_lock_file(dir.path(), 1000, "3"));
+        assert!(!has_lock_file(dir.path(), 1000, "4"));
+        // Cannot be told.
+        fs::write(dir.path().join("1001"), "").unwrap();
+        assert!(has_lock_file(dir.path(), 1001, "3"));
+    }
+
     #[test]
     fn formats_uptimes_readably() {
         assert_eq!(format_uptime_secs(125), "2m");
@@ -913,7 +1350,7 @@ mod tests {
 
         let stream = UnixStream::connect(&sock_path).await.unwrap();
         let (rh, mut wh) = stream.into_split();
-        send(&mut wh, &OpsRequest::Snapshot).await.unwrap();
+        send(&mut wh, &OpsRequest::Snapshot { token: None }).await.unwrap();
         let mut lines = Lines::new(BufReader::new(rh));
         let resp = lines.next::<OpsResponse>().await.unwrap().unwrap();
         match resp {
