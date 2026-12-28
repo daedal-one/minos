@@ -1880,22 +1880,17 @@ export async function bootAgentShell() {
     });
   }
 
-  function renderHud() {
-    const room = currentRoom();
-    document.getElementById('live-title').textContent = room.liveTitle;
-    document.getElementById('live-sub').textContent = room.liveSub;
-    document.getElementById('callout-text').innerHTML = room.callout.replace('\n', '<br />');
-    document.getElementById('crumb-room').textContent = room.name;
-
-    const inspCard = document.getElementById('inspiration-card');
-    inspCard.classList.toggle('launched', room.inspiration.launched);
-    document.getElementById('insp-title').textContent = room.inspiration.title;
-    document.getElementById('insp-body').textContent = room.inspiration.body;
-    document.getElementById('insp-btn-text').textContent = room.inspiration.launched
-      ? 'In corso in background ✓'
-      : room.inspiration.btn;
-
-    // Room popover on MinOS logo
+  /** The menu on the MinOS logo. */
+  function renderRoomPopover(room) {
+    // The HUD renders again on every change of state. Replacing a button between press and release
+    // loses the click, so build the menu only when what it shows has changed.
+    const key = JSON.stringify([
+      room.id,
+      isOrderedMode(),
+      Object.values(state.rooms).map((r) => [r.id, r.name, r.meta]),
+    ]);
+    if (roomPopover.dataset.key === key) return;
+    roomPopover.dataset.key = key;
     roomPopover.innerHTML = '';
     Object.values(state.rooms).forEach((r) => {
       const btn = document.createElement('button');
@@ -1997,6 +1992,24 @@ export async function bootAgentShell() {
       };
       roomPopover.appendChild(pbtn);
     }
+  }
+
+  function renderHud() {
+    const room = currentRoom();
+    document.getElementById('live-title').textContent = room.liveTitle;
+    document.getElementById('live-sub').textContent = room.liveSub;
+    document.getElementById('callout-text').innerHTML = room.callout.replace('\n', '<br />');
+    document.getElementById('crumb-room').textContent = room.name;
+
+    const inspCard = document.getElementById('inspiration-card');
+    inspCard.classList.toggle('launched', room.inspiration.launched);
+    document.getElementById('insp-title').textContent = room.inspiration.title;
+    document.getElementById('insp-body').textContent = room.inspiration.body;
+    document.getElementById('insp-btn-text').textContent = room.inspiration.launched
+      ? 'In corso in background ✓'
+      : room.inspiration.btn;
+
+    renderRoomPopover(room);
 
     // Sediment whisper (only visible if archived/overflow bubbles exist)
     const sedBtn = document.getElementById('sediment-btn');

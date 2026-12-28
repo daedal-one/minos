@@ -484,16 +484,12 @@ pub fn execute_power_action(params: &Value, runtime_dir: Option<&Path>) -> Resul
 
     match action {
         "logout" => {
-            if let Some(dir) = runtime_dir {
-                let _ = std::fs::write(dir.join("logout"), b"1\n");
-            }
-            if let Ok(sid) = std::env::var("XDG_SESSION_ID")
-                && !sid.trim().is_empty()
-            {
-                let _ = Command::new("loginctl")
-                    .args(["terminate-session", sid.trim()])
-                    .spawn();
-            }
+            // The session supervisor watches for this file and ends the session. This daemon is a
+            // user service: it belongs to no login session that it could end itself.
+            let dir = runtime_dir
+                .ok_or_else(|| RpcError::new(-32000, "no AgentShell session to end".to_string()))?;
+            std::fs::write(dir.join("logout"), b"1\n")
+                .map_err(|e| RpcError::new(-32000, format!("cannot end the session: {e}")))?;
             Ok(json!({ "ok": true, "action": "logout" }))
         }
         "lock" => {
@@ -548,6 +544,15 @@ pub fn list_harnesses(default_harness: HarnessKind) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logging_out_tells_the_session_or_fails() {
+        let params = json!({ "action": "logout" });
+        assert!(execute_power_action(&params, None).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        execute_power_action(&params, Some(dir.path())).unwrap();
+        assert!(dir.path().join("logout").exists());
+    }
 
     #[test]
     fn a_tool_that_never_answers_is_given_up() {

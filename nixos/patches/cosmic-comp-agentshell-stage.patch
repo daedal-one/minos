@@ -51,8 +51,26 @@ index 937fa31..b591ac9 100644
              || (current_focus.is_none()
                  && focus_stack_is_valid_fullscreen
                  && !workspace_overview_is_open(output))
+diff --git a/src/shell/layout/floating/mod.rs b/src/shell/layout/floating/mod.rs
+index da54445..4479c96 100644
+--- a/src/shell/layout/floating/mod.rs
++++ b/src/shell/layout/floating/mod.rs
+@@ -667,6 +667,13 @@ impl FloatingLayout {
+         self.space.refresh();
+     }
+ 
++    /// Show `mapped` at its place at once, or not at all if it was just unmapped.
++    pub(in crate::shell) fn skip_animation(&mut self, mapped: &CosmicMapped) {
++        if self.animations.remove(mapped).is_some() {
++            self.dirty.store(true, Ordering::SeqCst);
++        }
++    }
++
+     pub fn remap_minimized(
+         &mut self,
+         mapped: CosmicMapped,
 diff --git a/src/shell/mod.rs b/src/shell/mod.rs
-index 108307b..cdb3234 100644
+index 108307b..7fc3c61 100644
 --- a/src/shell/mod.rs
 +++ b/src/shell/mod.rs
 @@ -102,6 +102,7 @@ pub mod focus;
@@ -74,19 +92,26 @@ index 108307b..cdb3234 100644
              sticky: mut should_be_sticky,
          } = self.pending_windows.remove(pos);
  
-@@ -3104,10 +3105,23 @@ impl Shell {
+@@ -3104,10 +3105,30 @@ impl Shell {
                  .then_some(KeyboardFocusTarget::Fullscreen(window));
          }
  
 +        let mut dock = None;
++        let mut staged = false;
 +        if !is_dialog {
 +            match stage::placement(&window, output.geometry().size.as_logical()) {
 +                stage::Placement::Free => {}
 +                stage::Placement::Docked(rect) => {
++                    staged = true;
 +                    dock = Some(rect);
 +                    should_be_maximized = false;
 +                }
-+                stage::Placement::Hidden => should_be_minimized = true,
++                stage::Placement::Hidden(rect) => {
++                    staged = true;
++                    dock = rect;
++                    should_be_minimized = true;
++                    should_be_maximized = false;
++                }
 +            }
 +        }
 +
@@ -98,7 +123,7 @@ index 108307b..cdb3234 100644
              && !should_be_minimized
              && !should_be_maximized
              && !(workspace.is_tiled(&focused.active_window()) && floating_exception)
-@@ -3132,8 +3146,15 @@ impl Shell {
+@@ -3132,8 +3153,15 @@ impl Shell {
          }
  
          let workspace_empty = workspace.mapped().next().is_none();
@@ -116,12 +141,23 @@ index 108307b..cdb3234 100644
                  workspace
                      .floating_layer
                      .map_centered_on(mapped.clone(), anchor);
+@@ -3168,6 +3196,10 @@ impl Shell {
+             self.minimize_request(&window, ModalBehavior::Ignore);
+         }
+ 
++        if staged {
++            stage::settle(self, &mapped);
++        }
++
+         let new_target = if should_be_minimized {
+             None
+         } else if (workspace_output == seat.active_output() && active_handle == workspace_handle)
 diff --git a/src/shell/stage.rs b/src/shell/stage.rs
 new file mode 100644
-index 0000000..d9ddf8a
+index 0000000..56600dd
 --- /dev/null
 +++ b/src/shell/stage.rs
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,421 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! MinOS AgentShell stage.
@@ -131,7 +167,10 @@ index 0000000..d9ddf8a
 +//! layout through `minosd`, which sends it as one JSON datagram per change to the socket named by
 +//! `MINOS_STAGE_SOCKET`. Without that variable nothing here has any effect.
 +
-+use super::{ModalBehavior, Shell, element::CosmicMapped, focus::target::KeyboardFocusTarget};
++use super::{
++    ModalBehavior, Shell, element::CosmicMapped, focus::target::KeyboardFocusTarget,
++    layout::is_dialog,
++};
 +use crate::{shell::element::CosmicSurface, state::State, utils::prelude::*};
 +use calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
 +use serde::Deserialize;
@@ -157,6 +196,8 @@ index 0000000..d9ddf8a
 +        .map(PathBuf::from)
 +});
 +static DISPLAY: OnceLock<DisplayHandle> = OnceLock::new();
++/// Where the shell last docked a window: the best guess for one whose place it has yet to report.
++static LAST_DOCK: Mutex<Option<[f64; 4]>> = Mutex::new(None);
 +static LAYOUT: Mutex<Layout> = Mutex::new(Layout {
 +    overlay: false,
 +    windows: Vec::new(),
@@ -261,7 +302,8 @@ index 0000000..d9ddf8a
 +    /// Not part of the stage: floats like any other window.
 +    Free,
 +    Docked(Rectangle<i32, Local>),
-+    Hidden,
++    /// Not shown yet, but probably docked there soon.
++    Hidden(Option<Rectangle<i32, Local>>),
 +}
 +
 +pub fn placement(surface: &CosmicSurface, output: Size<i32, Logical>) -> Placement {
@@ -270,8 +312,42 @@ index 0000000..d9ddf8a
 +        Some(StageWindow {
 +            rect: Some(rect), ..
 +        }) => to_local(rect, output).map_or(Placement::Free, Placement::Docked),
-+        Some(_) => Placement::Hidden,
++        Some(_) => {
++            let guess = *LAST_DOCK.lock().unwrap();
++            Placement::Hidden(guess.and_then(|rect| to_local(rect, output)))
++        }
 +    }
++}
++
++/// The size to ask of a window before it draws for the first time, so that it is not resized in
++/// front of the user.
++pub fn initial_size(
++    surface: &CosmicSurface,
++    output: Size<i32, Logical>,
++) -> Option<Size<i32, Logical>> {
++    if !enabled() || is_dialog(surface) {
++        return None;
++    }
++    match placement(surface, output) {
++        Placement::Docked(rect) | Placement::Hidden(Some(rect)) => Some(rect.size.as_logical()),
++        Placement::Free | Placement::Hidden(None) => None,
++    }
++}
++
++/// Windows of the stage appear and go at once: the shell animates the frame around them.
++pub fn settle(shell: &mut Shell, mapped: &CosmicMapped) {
++    for space in shell.workspaces.spaces_mut() {
++        space.floating_layer.skip_animation(mapped);
++    }
++}
++
++/// The docked window rather than a picture-in-picture one.
++fn main_rect(windows: &[StageWindow]) -> Option<[f64; 4]> {
++    windows
++        .iter()
++        .filter_map(|w| w.rect)
++        .filter(|r| r[2] * r[3] > 0.15)
++        .max_by(|a, b| (a[2] * a[3]).total_cmp(&(b[2] * b[3])))
 +}
 +
 +/// Listen for layouts.
@@ -367,6 +443,9 @@ index 0000000..d9ddf8a
 +
 +fn apply(state: &mut State, layout: Layout) {
 +    let overlay = layout.overlay;
++    if let Some(rect) = main_rect(&layout.windows) {
++        *LAST_DOCK.lock().unwrap() = Some(rect);
++    }
 +    *LAYOUT.lock().unwrap() = layout;
 +
 +    let loop_handle = state.common.event_loop_handle.clone();
@@ -383,6 +462,9 @@ index 0000000..d9ddf8a
 +            if !candidate.minimized {
 +                shell.minimize_request(&candidate.surface, ModalBehavior::Ignore);
 +                hid_window = true;
++                if let Some(mapped) = &candidate.mapped {
++                    settle(&mut shell, mapped);
++                }
 +            }
 +            continue;
 +        };
@@ -394,6 +476,7 @@ index 0000000..d9ddf8a
 +        };
 +        if candidate.minimized {
 +            focus = Some(KeyboardFocusTarget::Element(mapped.clone()));
++            settle(&mut shell, &mapped);
 +        }
 +        if mapped.is_maximized(true) {
 +            continue;
@@ -410,11 +493,12 @@ index 0000000..d9ddf8a
 +            && space.floating_layer.element_geometry(&mapped) != Some(rect)
 +        {
 +            space.floating_layer.map_internal(
-+                mapped,
++                mapped.clone(),
 +                Some(rect.loc),
 +                Some(rect.size.as_logical()),
 +                None,
 +            );
++            space.floating_layer.skip_animation(&mapped);
 +        }
 +    }
 +
@@ -443,7 +527,10 @@ index 0000000..d9ddf8a
 +
 +    #[test]
 +    fn app_ids_match_across_naming_styles() {
-+        assert_eq!(normalized("com.system76.CosmicTerm"), normalized("cosmic-term"));
++        assert_eq!(
++            normalized("com.system76.CosmicTerm"),
++            normalized("cosmic-term")
++        );
 +        assert_ne!(normalized("firefox"), normalized("cosmic-files"));
 +    }
 +
@@ -470,6 +557,18 @@ index 0000000..d9ddf8a
 +        assert!(!find_entry(&windows, Some(3), id).unwrap().close);
 +        assert!(find_entry(&windows[..1], Some(3), id).unwrap().close);
 +        assert!(find_entry(&windows, Some(3), "firefox").is_none());
++    }
++
++    #[test]
++    fn the_guess_for_a_new_window_ignores_picture_in_picture() {
++        let window = |rect| StageWindow {
++            rect,
++            ..Default::default()
++        };
++        let pip = window(Some([0.7, 0.5, 0.28, 0.3]));
++        let dock = [0.44, 0.28, 0.54, 0.59];
++        assert_eq!(main_rect(&[pip.clone(), window(None)]), None);
++        assert_eq!(main_rect(&[pip, window(Some(dock))]), Some(dock));
 +    }
 +
 +    #[test]
@@ -578,3 +677,17 @@ index fd63dcb..1b7b30b 100644
              || any_fullscreen_animating
              || self
                  .fullscreen_surfaces
+diff --git a/src/wayland/handlers/compositor.rs b/src/wayland/handlers/compositor.rs
+index ed40448..71a178b 100644
+--- a/src/wayland/handlers/compositor.rs
++++ b/src/wayland/handlers/compositor.rs
+@@ -394,7 +394,8 @@ impl State {
+                 let zone = layer_map_for_output(&active_output).non_exclusive_zone();
+                 Some(zone.size)
+             } else {
+-                None
++                let output = shell.seats.last_active().active_output();
++                crate::shell::stage::initial_size(&pending.surface, output.geometry().size.as_logical())
+             };
+             if toplevel_ensure_initial_configure(toplevel, initial_size)
+                 && with_renderer_surface_state(surface, |state| state.buffer().is_some())

@@ -219,22 +219,50 @@ pkgs.testers.nixosTest {
                 machine.qmp_client.send("input-send-event", {"events": [event]})
                 machine.sleep(1)
 
-    def screen(name):
-        """Take a screenshot; return how much of the docking area shows the terminal, a neutral grey."""
-        machine.screenshot(name)
+    def terminal_share(name, x, y):
+        """How much of a region, in percent of the screen, shows the terminal, a neutral grey."""
         ppm = machine.state_dir / f"{name}.ppm"
         machine.send_monitor_command(f"screendump {ppm}")
-        raw = ppm.read_bytes()
-        _, size, _, pixels = raw.split(b"\n", 3)
+        _, size, _, pixels = ppm.read_bytes().split(b"\n", 3)
         w, h = map(int, size.split())
         area = [
-            pixels[(y * w + x) * 3 : (y * w + x) * 3 + 3]
-            for y in range(h * 40 // 100, h * 75 // 100, 4)
-            for x in range(w * 55 // 100, w * 90 // 100, 4)
+            pixels[(row * w + col) * 3 : (row * w + col) * 3 + 3]
+            for row in range(h * y[0] // 100, h * y[1] // 100, 4)
+            for col in range(w * x[0] // 100, w * x[1] // 100, 4)
         ]
         return sum(max(p) - min(p) <= 2 and 20 <= p[0] <= 34 for p in area) / len(area)
 
-    with subtest("The shell takes commands and docks the app they open"):
+    def screen(name):
+        """Take a screenshot; return how much of the docking area shows the terminal."""
+        machine.screenshot(name)
+        return terminal_share(name, (55, 90), (40, 75))
+
+    def docked(name):
+        """Wait for the terminal where the shell docks it; it must never show beside that place."""
+        # Without KVM, as in a sandbox that may not open /dev/kvm, the terminal is slow to draw.
+        beside = 0
+        for _ in range(3000):
+            beside = max(beside, terminal_share("beside", (18, 43), (64, 88)))
+            if terminal_share("dock", (55, 90), (40, 75)) > 0.9:
+                break
+            machine.sleep(0.01)
+        else:
+            raise AssertionError("no window where the shell docks it")
+        for _ in range(50):
+            beside = max(beside, terminal_share("beside", (18, 43), (64, 88)))
+        assert beside < 0.03, f"the window moved into place: {beside}"
+        assert screen(name) > 0.9, "the window went away"
+
+    def reopen():
+        """Open the activity from the home view, then the tab of its app."""
+        pointer(0.5, 0.225, click=True)
+        machine.sleep(2)
+        pointer(0.545, 0.182)
+        for down in (True, False):
+            event = {"type": "btn", "data": {"button": "left", "down": down}}
+            machine.qmp_client.send("input-send-event", {"events": [event]})
+
+    with subtest("An app opened and left at once comes up in its place"):
         machine.succeed("test -S /run/user/$(id -u carlo)/minos-mcp/stage.sock")
         # minosd closes every plain request, so a browser connection that stays is the page's
         # WebSocket, which it opens last: from then on it takes input.
@@ -242,15 +270,15 @@ pkgs.testers.nixosTest {
         machine.wait_until_succeeds(f"{page} && sleep 2 && {page}", timeout=300)
         assert screen("shell") < 0.1, "the home view looks like the terminal"
         pointer(0.5, 0.95, click=True)
-        machine.send_chars("apri terminale\n", delay=0.1)
+        machine.send_chars("apri terminale\n", delay=0.01)
+        machine.sleep(0.2)
+        # Back home before the shell has given the window a place.
+        machine.send_chars("home\n", delay=0.01)
         machine.wait_until_succeeds("pgrep -u carlo -f 'cosmic-term --no-daemon'", timeout=30)
-        # Without KVM, as in a sandbox that may not open /dev/kvm, the terminal is slow to draw.
-        for _ in range(30):
-            machine.sleep(3)
-            if screen("docked") > 0.9:
-                break
-        else:
-            raise AssertionError("no window where the shell docks it")
+        machine.sleep(6)
+        assert screen("left") < 0.1, "the window covers the home view"
+        reopen()
+        docked("docked")
 
     with subtest("The window stays when the shell is used"):
         pointer(0.5, 0.95, click=True)
@@ -276,5 +304,27 @@ pkgs.testers.nixosTest {
         machine.sleep(5)
         assert screen("home") < 0.1, "the window covers the home view"
         machine.succeed("pgrep -u carlo -f 'cosmic-term --no-daemon'")
+
+    with subtest("The window comes back in its place"):
+        reopen()
+        docked("back")
+
+    with subtest("A command docks the app it opens"):
+        machine.succeed("pkill -u carlo -f 'cosmic-term --no-daemon'")
+        machine.sleep(3)
+        pointer(0.5, 0.95, click=True)
+        machine.send_chars("home\n", delay=0.1)
+        machine.sleep(3)
+        assert screen("closed") < 0.1, "the closed window is still there"
+        machine.send_chars("apri terminale\n", delay=0.1)
+        docked("opened")
+
+    with subtest("The session ends from the menu of the shell"):
+        pointer(0.054, 0.034, click=True)
+        machine.sleep(1)
+        pointer(0.077, 0.528, click=True)
+        machine.wait_until_succeeds("pgrep -u cosmic-greeter -f 'cosmic-greeter$'", timeout=90)
+        machine.fail("pgrep -u carlo -f minos-agentshell-session")
+        machine.fail("pgrep -u carlo cosmic-comp")
   '' + trial.denials;
 }
