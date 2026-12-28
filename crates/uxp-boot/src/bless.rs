@@ -1,8 +1,8 @@
 //! Boot blessing and garbage collection (`uxp-boot bless`).
 //!
 //! Marks the currently booted generation as blessed, renames its `+tries` UKI
-//! to `minos-gen<N>.efi`, unpins `N-2` (retaining `N` and `N-1`), and prunes old
-//! ESP UKIs, `<state>/persist/gen-<old>` checkpoints, and surplus `persist/failed-<N>` states.
+//! to `minos-gen<N>.efi`, retains `N` and the last good generation before it, and prunes
+//! every other older pin, its ESP UKIs, `<state>/persist/gen-<old>` checkpoints, and surplus `persist/failed-<N>` states.
 
 use crate::release::RollbackWatermark;
 use crate::{BootError, sync_dir};
@@ -26,7 +26,8 @@ pub struct BlessResult {
     pub pruned_checkpoints: Vec<PathBuf>,
 }
 
-/// Bless `opts.generation`, unpin older generations (`<= N-2`), and prune old UKIs and persist checkpoints.
+/// Bless `opts.generation`, keep the newest older generation that was itself blessed as the fallback,
+/// and unpin and prune all other older generations, including any that failed or never ran.
 pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
     let mut wm = RollbackWatermark::load_or_init(&opts.state_dir)?;
     if wm.find_pinned(opts.generation).is_none() {
@@ -53,19 +54,21 @@ pub fn bless_generation(opts: &BlessOptions) -> Result<BlessResult, BootError> {
 
     wm.blessed_generation = Some(opts.generation);
     for p in &mut wm.pinned {
-        p.blessed = p.generation == opts.generation;
+        // Older generations keep their flag: it records that they once booted healthy.
+        p.blessed |= p.generation == opts.generation;
     }
 
-    // Retain current generation N and at most one immediate predecessor (N-1),
-    // unpinning N-2 and any older generations.
+    // Retain the current generation and one fallback. Falling back does not re-bless the older
+    // entry, so a failed candidate can still be pinned here and must not displace the last good
+    // one. State written before the flag was kept has no blessed predecessor: use the newest pin.
     let mut retained = BTreeSet::new();
     retained.insert(opts.generation);
     if let Some(prev) = wm
         .pinned
         .iter()
         .filter(|p| p.generation < opts.generation)
+        .max_by_key(|p| (p.blessed, p.generation))
         .map(|p| p.generation)
-        .max()
     {
         retained.insert(prev);
     }
@@ -366,6 +369,86 @@ mod tests {
         assert!(wm_after.find_pinned(41).is_none());
         assert!(wm_after.find_pinned(42).is_some());
         assert!(wm_after.find_pinned(43).unwrap().blessed);
+    }
+
+    /// 41 is blessed, 42 was staged but never blessed, 43 is up for blessing.
+    fn unblessed_42_between_good_41_and_43(tmp: &TempDir) -> (PathBuf, PathBuf) {
+        let state = tmp.path().join("state");
+        let esp = tmp.path().join("esp");
+        let seed = [0x62; 32];
+        let pk = public_key_from_seed(&seed);
+        let mut wm = RollbackWatermark::default();
+        for g in [41u64, 42, 43] {
+            let rel = sign_release(
+                ReleaseStatement {
+                    generation: g,
+                    root_cid: digest(g as u8),
+                    uki_hash: digest((g + 100) as u8),
+                    rescue_uki_hash: None,
+                    timestamp: 1000 + g,
+                },
+                &seed,
+            )
+            .unwrap();
+            wm.admit_remote_release(&rel, &[pk], 1000 + g).unwrap();
+        }
+        wm.blessed_generation = Some(41);
+        wm.pinned[0].blessed = true;
+        wm.save(&state).unwrap();
+
+        let efi_linux = esp.join("EFI/Linux");
+        atomic_write_bytes(&efi_linux.join("minos-gen41.efi"), b"uki41").unwrap();
+        atomic_write_bytes(&efi_linux.join("minos-gen42+0-3.efi"), b"uki42").unwrap();
+        atomic_write_bytes(&efi_linux.join("minos-gen43+2-1.efi"), b"uki43").unwrap();
+        atomic_write_bytes(&state.join("persist/gen-41/marker"), b"41").unwrap();
+        (state, esp)
+    }
+
+    #[test]
+    fn bless_keeps_last_good_generation_instead_of_a_failed_one() {
+        let tmp = TempDir::new().unwrap();
+        let (state, esp) = unblessed_42_between_good_41_and_43(&tmp);
+        let efi_linux = esp.join("EFI/Linux");
+        let opts = BlessOptions {
+            state_dir: state.clone(),
+            esp_dir: esp.clone(),
+            generation: 43,
+        };
+
+        let res = bless_generation(&opts).unwrap();
+        assert_eq!(res.unpinned_generations, vec![42]);
+        assert_eq!(res.pruned_ukis, vec![efi_linux.join("minos-gen42+0-3.efi")]);
+        assert!(res.pruned_checkpoints.is_empty());
+
+        // Blessing 43 again must not forget that 41 is the fallback.
+        assert!(bless_generation(&opts).unwrap().unpinned_generations.is_empty());
+
+        assert!(efi_linux.join("minos-gen41.efi").exists());
+        assert!(efi_linux.join("minos-gen43.efi").exists());
+        assert!(state.join("persist/gen-41/marker").exists());
+        let wm = RollbackWatermark::load_or_init(&state).unwrap();
+        assert_eq!(wm.blessed_generation, Some(43));
+        assert!(wm.find_pinned(41).unwrap().blessed);
+        assert!(wm.find_pinned(42).is_none());
+        assert!(wm.find_pinned(43).unwrap().blessed);
+    }
+
+    #[test]
+    fn bless_without_a_blessed_predecessor_keeps_the_newest_pin() {
+        let tmp = TempDir::new().unwrap();
+        let (state, esp) = unblessed_42_between_good_41_and_43(&tmp);
+        // Older versions cleared the flag on every generation but the current one.
+        let mut wm = RollbackWatermark::load_or_init(&state).unwrap();
+        wm.pinned[0].blessed = false;
+        wm.save(&state).unwrap();
+
+        let res = bless_generation(&BlessOptions {
+            state_dir: state.clone(),
+            esp_dir: esp,
+            generation: 43,
+        })
+        .unwrap();
+        assert_eq!(res.unpinned_generations, vec![41]);
     }
 
     #[test]

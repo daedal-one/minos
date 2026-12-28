@@ -191,6 +191,8 @@ pub struct PinnedGeneration {
     pub root_cid: [u8; 32],
     #[serde(with = "hex32_serde")]
     pub uki_hash: [u8; 32],
+    /// This generation has booted healthy at least once. The latest one to do so is
+    /// [`RollbackWatermark::blessed_generation`].
     pub blessed: bool,
     pub admitted_at: u64,
 }
