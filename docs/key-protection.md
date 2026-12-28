@@ -13,7 +13,7 @@ in-session graphical consent dialog (`uxp-consent-dialog` across COSMIC and Agen
 | `uxp-agent` | its own system user (`uxp-agent`, UID 891, `ProtectHome=yes`) + zero-key `session-helper` | done |
 | Interactive consent & pairing | GNOME-style Wayland confirmation dialog (`uxp-consent-dialog`) in both COSMIC and AgentShell | add `minos-sandbox` UID/Wayland confinement for agent harness PTYs |
 | `Ctrl+Alt+Shift+Esc` (`SecureAttentionKey`) | out-of-band VT12 Fleet Diagnostic & Recovery Console (`uxp-approve-screen`) | add hardware power-button chord trigger for keyboardless tablets |
-| Disk recovery key | `0600` root-only `hardware-vault.json` (revealable on VT12 only with an unlocked active session), escrowed to `home/.vault` | encrypted `recovery` item in the UXP vault; no plaintext copy |
+| Disk recovery key | `0600` root-only `hardware-vault.json` (revealable on VT12 only with an unlocked active session and its password), escrowed to `home/.vault` | encrypted `recovery` item in the UXP vault; no plaintext copy |
 | TPM sealing | PCR 7 only: any image signed by this machine's own key unlocks the disk | also needs a system image approved by the publisher |
 | OS release signature | ML-DSA-65, dedicated publisher key on the publishing host | ML-DSA-65 and SLH-DSA, key offline |
 | AI provider API keys | `~/.config/minos/agent.json` (launcher) and `agent-credentials/<harness>.env` | a `service` item, used through a broker |
@@ -186,11 +186,41 @@ XWayland-free `cage` with `WLR_RENDERER=pixman`, kernel `VT_LOCKSWITCH`, and roo
      IPv4/IPv6 network interfaces.
   3. **UXP Fabric & Core Services**: node alias/device ID, fabric ID, QUIC listen endpoint,
      `uxp-keyd` posture, paired peers with live online/RTT telemetry, and systemd service health.
-  4. **Recovery & Fleet Maintenance**: one-tap **Check & Stage OTA Update**, **Restart UXP
-     Services**, **Escrow Vault & Reseal TPM2**, two-step confirmed **Restart Graphical Session**,
-     **Reboot Machine**, and **Reboot to UEFI Firmware**, plus **Reveal LUKS2 Recovery Key**
-     (strictly gated on an active, unlocked user session on `seat0` so a locked screen or login
-     greeter never exposes the recovery key).
+  4. **Recovery & Fleet Maintenance**, in three levels:
+
+     | Level | Actions | Asks for |
+     |---|---|---|
+     | routine | Check & Stage OTA Update | nothing |
+     | disruptive | Restart UXP Services | confirmation |
+     | destructive | Escrow Vault & Reseal TPM2, Restart Graphical Session, Reboot Machine, Reboot to UEFI Firmware | confirmation and the user's password |
+
+     **Restart Graphical Session** ends the session, by force if it does not react, and always
+     restarts `greetd`, so a broken session can be left for another one.
+- **Password.** `uxp-approve-ops` checks it as root, through the PAM service
+  `uxp-approve-verify`, before it acts; the console only passes it on. It is the password of the
+  user logged in on `seat0`, else of the account made at setup. Five wrong ones block further
+  tries for a minute. Before setup there is no account, and confirmation is enough. If there
+  should be an account but none is found, nothing destructive runs.
+- **Limited view.** While the session is locked or nobody is logged in, `uxp-approve-ops` leaves
+  out the logged-in user, the owner's name and contact details, peers, addresses and IDs. OS, boot
+  and service state stay visible, and so do the organization and asset tag, so that a lost device
+  can be returned. **Show Details** (`U`) asks for the password and shows the rest to that console
+  only, for at most 15 minutes. A session counts as locked if logind says so or if
+  `cosmic-greeter` has its lock file in the user's runtime directory, because it does not set
+  `LockedHint`. Another lock screen must do one of the two.
+- **Personal / Managed by …** in the header comes from the owner record, so it is as unverified as
+  that is. Personal devices have no owner card.
+- **Reveal LUKS2 Recovery Key** needs the same password and an active, unlocked session on
+  `seat0`, so a locked screen or the login greeter never exposes the key.
+- **QR codes.** *This Device* holds plain text: versions, IDs, security state, failed units and
+  addresses, no secrets. *Assigned Owner* holds a vCard.
+- **Assigned owner**, for managed fleets: `uxp-approve assign-owner --name … --email …
+  --organization … --asset-tag …` (root) writes `/mnt/state/assigned-owner.json`, which rollbacks
+  leave alone. Planned: written at UXP enterprise enrollment and signed by the fabric. Until then
+  it is information only, and nothing may rely on it for access.
+- **Input.** Everything works with the keyboard alone (Tab or arrows, Enter or Space, `D`, `O`,
+  `R`, `U`, `1`–`6`, Esc). With a touchscreen, controls grow and the password prompt has its own
+  on-screen keyboard (US layout, ASCII). Opening the console still needs a keyboard.
 
 ## 5. Tying the TPM to an approved system
 

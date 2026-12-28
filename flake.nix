@@ -380,6 +380,8 @@
           # COSMIC / AgentShell) draw; `uxp-approve` runs privileged VT/ops helpers unwrapped.
           uxp-approve = (mkCosmicCrate pkgs "uxp-approve").overrideAttrs (old: {
             env = { };
+            # The console's ops daemon checks passwords.
+            buildInputs = old.buildInputs ++ [ pkgs.linux-pam ];
             postFixup =
               let
                 wrapScreen = builtins.replaceStrings [ "/bin/uxp-approve\"" ] [ "/bin/uxp-approve-screen\"" ] old.postFixup;

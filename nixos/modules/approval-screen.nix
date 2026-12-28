@@ -75,6 +75,12 @@ in
       home = stateDir;
     };
     security.pam.services.uxp-approve.startSession = true;
+    # The user's password before a destructive action (crates/uxp-approve/src/auth.rs). Only the
+    # password: a finger on the reader must not reboot the device.
+    security.pam.services.uxp-approve-verify = {
+      fprintAuth = false;
+      u2fAuth = false;
+    };
 
     # setgid: request.sock gets group `uxp-key`; session.sock (0666) checks caller UID via SO_PEERCRED;
     # ops.sock (0660 root:uxp-approve) serves strictly the VT12 fleet diagnostic console.
@@ -107,6 +113,7 @@ in
         pkgs.iproute2
         pkgs.coreutils
         pkgs.util-linux
+        pkgs.getent
         "/run/current-system/sw"
       ];
       serviceConfig = {

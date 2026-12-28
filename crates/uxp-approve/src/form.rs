@@ -6,6 +6,13 @@ use zeroize::Zeroizing;
 const MAX: usize = 256;
 pub const MIN_NEW_PIN: usize = 6;
 
+/// The on-screen keyboard: letters, capitals, and two pages for the rest of ASCII.
+pub const KEY_PAGES: [[&str; 4]; 3] = [
+    ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"],
+    ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"],
+    ["!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~"],
+];
+
 /// What a form is for: an answer to a request, or the user's phrase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -123,6 +130,14 @@ mod tests {
         assert_eq!(enter(&mut f, NEW_PIN, "123456"), None);
         assert_eq!(enter(&mut f, NEW_PIN, "123456").as_deref(), Some("123456"));
         assert!(f.typed().is_empty() && !f.repeating());
+    }
+
+    #[test]
+    fn the_on_screen_keyboard_types_all_of_ascii() {
+        let keys: String = KEY_PAGES.iter().flatten().copied().collect();
+        for c in '!'..='~' {
+            assert!(keys.contains(c), "no key for {c}");
+        }
     }
 
     #[test]
