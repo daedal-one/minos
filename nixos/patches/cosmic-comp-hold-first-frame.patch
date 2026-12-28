@@ -1,0 +1,129 @@
+diff --git a/src/backend/kms/device.rs b/src/backend/kms/device.rs
+index c58450b..6d0923b 100644
+--- a/src/backend/kms/device.rs
++++ b/src/backend/kms/device.rs
+@@ -895,7 +895,11 @@ impl LockedDevice<'_> {
+             surface.allow_frame_flags(flag, flags);
+         }
+ 
+-        if !flag {
++        // Before any client has drawn, no client buffer can be on a plane that needs taking back, and
++        // this would submit an empty frame.
++        if !flag
++            && crate::backend::render::CLIENT_HAS_DRAWN.load(std::sync::atomic::Ordering::SeqCst)
++        {
+             let now = clock.now();
+             let output_map = self
+                 .inner
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index 4dcffc7..07ab68a 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -67,7 +67,7 @@ use device::*;
+ pub(crate) use surface::Surface;
+ pub use surface::Timings;
+ 
+-use super::render::{CLEAR_COLOR, CursorMode, output_elements};
++use super::render::{CLEAR_COLOR, CLIENT_HAS_DRAWN, CursorMode, output_elements};
+ 
+ #[derive(Debug)]
+ pub struct KmsState {
+@@ -1112,6 +1112,10 @@ impl KmsGuard<'_> {
+                                 elements.add_output(crtc, CLEAR_COLOR, output_elements);
+                             }
+ 
++                            if !CLIENT_HAS_DRAWN.load(std::sync::atomic::Ordering::SeqCst) {
++                                elements.defer_first_frame();
++                            }
++
+                             let compositor = drm
+                                 .initialize_output(
+                                     *crtc,
+@@ -1251,6 +1255,12 @@ impl KmsGuard<'_> {
+                     )
+                     .context("Failed to switch primary-plane scanout flags")?;
+ 
++                // This submits a frame, which would be an empty one before any client has drawn.
++                // The outputs keep working without it; the next configuration change retries.
++                if !CLIENT_HAS_DRAWN.load(std::sync::atomic::Ordering::SeqCst) {
++                    continue;
++                }
++
+                 let mut elements = DrmOutputRenderElements::default();
+                 for (crtc, output) in output_map.iter() {
+                     let output_elements = output_elements(
+diff --git a/src/backend/kms/surface/mod.rs b/src/backend/kms/surface/mod.rs
+index cbc8938..39f5a06 100644
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -2,7 +2,7 @@
+ 
+ use crate::{
+     backend::render::{
+-        CLEAR_COLOR, CursorMode, GlMultiError, GlMultiRenderer, PostprocessOutputConfig,
++        CLEAR_COLOR, CLIENT_HAS_DRAWN, CursorMode, GlMultiError, GlMultiRenderer, PostprocessOutputConfig,
+         PostprocessShader, PostprocessState,
+         element::{CosmicElement, DamageElement},
+         init_shaders, output_elements,
+@@ -561,6 +561,10 @@ fn surface_thread(
+         sequence_delta_plot_name,
+     };
+ 
++    // How long to wait for a client before showing an empty output.
++    const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
++    let mut holding_first_frame = false;
++
+     let signal = event_loop.get_signal();
+     event_loop
+         .handle()
+@@ -591,6 +595,18 @@ fn surface_thread(
+                 if !startup_done.load(Ordering::SeqCst) {
+                     return;
+                 }
++                if !CLIENT_HAS_DRAWN.load(Ordering::SeqCst) {
++                    if !holding_first_frame {
++                        holding_first_frame = true;
++                        let timer = Timer::from_duration(FIRST_FRAME_TIMEOUT);
++                        let _ = state.loop_handle.insert_source(timer, |_, _, state| {
++                            CLIENT_HAS_DRAWN.store(true, Ordering::SeqCst);
++                            state.queue_redraw(false);
++                            TimeoutAction::Drop
++                        });
++                    }
++                    return;
++                }
+ 
+                 state.queue_redraw(false);
+             }
+diff --git a/src/backend/render/mod.rs b/src/backend/render/mod.rs
+index 9ad6158..8c72ba5 100644
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -125,6 +125,10 @@ impl AsMut<GlowRenderer> for RendererRef<'_> {
+     }
+ }
+ 
++/// Whether any client has shown something yet. Until then the display keeps the picture it had
++/// (the boot splash) instead of an empty frame.
++pub static CLIENT_HAS_DRAWN: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
+ pub static CLEAR_COLOR: Color32F = Color32F::new(0.153, 0.161, 0.165, 1.0);
+ pub static OUTLINE_SHADER: &str = include_str!("./shaders/rounded_outline.frag");
+ pub static RECTANGLE_SHADER: &str = include_str!("./shaders/rounded_rectangle.frag");
+diff --git a/src/wayland/handlers/compositor.rs b/src/wayland/handlers/compositor.rs
+index ed40448..7a9564e 100644
+--- a/src/wayland/handlers/compositor.rs
++++ b/src/wayland/handlers/compositor.rs
+@@ -274,6 +274,12 @@ impl CompositorHandler for State {
+ 
+         // schedule a new render
+         if let Some(output) = shell.visible_output_for_surface(surface) {
++            if with_renderer_surface_state(surface, |state| state.buffer().is_some())
++                .unwrap_or(false)
++            {
++                crate::backend::render::CLIENT_HAS_DRAWN
++                    .store(true, std::sync::atomic::Ordering::SeqCst);
++            }
+             self.backend.schedule_render(output);
+         }
+ 

@@ -1,0 +1,58 @@
+--- a/src/backend/drm/output.rs
++++ b/src/backend/drm/output.rs
+@@ -479,11 +479,15 @@
+         // We need to render the new output once to lock in the primary plane as used with the new format, so we don't hit the bandwidth issue,
+         // when downstream potentially uses `FrameFlags::DEFAULT` immediately after this.
+ 
++        // A single output has no other output to share the bandwidth with.
++        let defer_first_frame = render_elements.defer_first_frame && self.compositor.len() == 1;
+         let compositor = self.compositor.get_mut(&crtc).unwrap();
+         let compositor = compositor.get_mut().unwrap();
+-        if let Err(err) = render_elements.submit_composited_frame(&mut *compositor, renderer) {
+-            self.compositor.remove(&crtc);
+-            return Err(err);
++        if !defer_first_frame {
++            if let Err(err) = render_elements.submit_composited_frame(&mut *compositor, renderer) {
++                self.compositor.remove(&crtc);
++                return Err(err);
++            }
+         }
+ 
+         Ok(DrmOutput {
+@@ -931,6 +935,7 @@
+     R::Error: Send + Sync + 'static,
+ {
+     render_elements: HashMap<crtc::Handle, (Vec<E>, Color32F)>,
++    defer_first_frame: bool,
+     _renderer: PhantomData<R>,
+ }
+ 
+@@ -945,6 +950,7 @@
+     pub fn new() -> Self {
+         DrmOutputRenderElements {
+             render_elements: HashMap::new(),
++            defer_first_frame: false,
+             _renderer: PhantomData,
+         }
+     }
+@@ -954,6 +960,7 @@
+     pub fn with_capacity(cap: usize) -> Self {
+         DrmOutputRenderElements {
+             render_elements: HashMap::with_capacity(cap),
++            defer_first_frame: false,
+             _renderer: PhantomData,
+         }
+     }
+@@ -978,6 +985,12 @@
+     R::TextureId: Texture + 'static,
+     R::Error: Send + Sync + 'static,
+ {
++    /// Makes [`DrmOutputManager::initialize_output`] leave the display as it is when it sets up the
++    /// only output, instead of submitting a frame. The first queued frame then sets the mode.
++    pub fn defer_first_frame(&mut self) {
++        self.defer_first_frame = true;
++    }
++
+     /// Adds elements to be used when rendering for a given `crtc`.
+     ///
+     /// Outputs not provided via this will fallback to black when
