@@ -8,6 +8,7 @@
  * `Ctrl+\`` / `Ctrl+Shift+\`` Hood Latch.
  */
 
+import { startNativeStage } from './stage/native-stage.js';
 import { MinosdRpcClient } from './core/rpc-client.js';
 import { IdleFpsGovernor, SHADER_PRESET_INDEX } from './stage/webgl-stage.js';
 import {
@@ -667,6 +668,10 @@ const SLOT_LAYOUT = [
   { angle:  Math.PI * 0.30, dist: 0.81, size: 0.93 },
 ];
 
+const nowStr = () => {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
 const lerp = (a, b, t) => a + (b - a) * t;
 const escapeHtml = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1047,6 +1052,13 @@ export async function bootAgentShell() {
       state.currentRoomId = snap.active_room_id;
     }
 
+    // minosd may still be in a room this shell does not show; what is started without an activity
+    // would end up there.
+    if (snap.active_room_id && !state.rooms[snap.active_room_id] && !state.roomAnnounced) {
+      state.roomAnnounced = true;
+      rpc.call('minosd.room.switch', { room_id: state.currentRoomId }).catch(() => {});
+    }
+
     const room = currentRoom();
     const daemonRoomBubbles = (snap.bubbles || []).filter((db) => db.room_id === room.id);
     state.sedimentBubbles = daemonRoomBubbles.filter((db) => db.archived || db.residency?.tier === 'sediment');
@@ -1125,7 +1137,10 @@ export async function bootAgentShell() {
         }
 
         const dbApps = (snap.native_apps || []).filter((na) => na.bubble_id === db.bubble_id);
-        local.nativeApps = {};
+        // An app launched a moment ago may be missing from a snapshot taken just before.
+        local.nativeApps = Object.fromEntries(
+          Object.entries(local.nativeApps).filter(([, na]) => Date.now() - (na.started_at_ms || 0) < 2000)
+        );
         for (const na of dbApps) {
           const tabId = `native-${na.session_id}`;
           local.nativeApps[tabId] = na;
@@ -1133,6 +1148,7 @@ export async function bootAgentShell() {
             local.openTabs.push(tabId);
           }
         }
+        local.openTabs = local.openTabs.filter((id) => !id.startsWith('native-') || local.nativeApps[id]);
       }
     });
 
@@ -3180,6 +3196,7 @@ export async function bootAgentShell() {
       state.detailViewId = 'todo';
     }
     const view = state.detailViewId;
+    genPanel.classList.toggle('hosts-native', view.startsWith('native-'));
 
     genPanel.style.setProperty('--gen-accent', b.colorHex);
     genPanel.style.setProperty('--gen-border', `${b.colorHex}5a`);
@@ -3384,6 +3401,48 @@ export async function bootAgentShell() {
     activity.nativeApps[tabId] = appSession;
     desktopSurfaces?.setFullStage(appSession.stage_slot === 'full_stage');
     enterDetailMode(activity.id, tabId);
+  }
+
+  async function createActivity(room, title) {
+    let id;
+    try {
+      const res = await rpc.call('minosd.bubble.create', { room_id: room.id, title: title.slice(0, 24) });
+      id = res?.bubble_id;
+    } catch (err) {
+      showToast(`Impossibile creare l’attività: ${err?.message || err}`);
+      return;
+    }
+    // The snapshot that announces it may have come first and taken a slot already.
+    const slot =
+      room.bubbles.find((b) => b.id === id) ||
+      room.bubbles.find((b) => b.isEmpty) ||
+      room.bubbles.find((b) => b.popped);
+    if (!id || !slot) {
+      showToast('Attività creata, ma in questa stanza non c’è più posto.');
+      return;
+    }
+    Object.assign(slot, {
+      id, daemonId: id, aliases: [], openTabs: null, customTabs: null, mcpLenses: null, nativeApps: null,
+      isEmpty: false, popped: false, title: title.slice(0, 22), status: 'background', statusLabel: 'In background',
+      icon: 'sparkles', focus: 20, progress: 0.15, preview: 'list', color: [0.68, 0.48, 1.0],
+      colorHex: '#ae7aff', glowHex: '#22d3ee', summary: 'Avviata dal tuo flusso di lavoro.',
+      defaultView: 'todo',
+      todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su “${title}”`, meta: 'Appena creata', done: false, progress: 0.15 }],
+    });
+    rebuildBubbleNodes();
+    renderHud();
+    enterDetailMode(slot.id, 'todo');
+    showWhisper(`Creata attività “${slot.title}”.`);
+  }
+
+  function visibleNativeApps() {
+    const pipIds = currentRoom()
+      .bubbles.flatMap((b) => Object.values(b.nativeApps || {}))
+      .filter((app) => app.stage_slot === 'corner_pip')
+      .map((app) => app.session_id);
+    const active =
+      state.detailTargetMix > 0.5 ? getBubble(state.detailBubbleId)?.nativeApps?.[state.detailViewId] : null;
+    return { dockedId: active?.session_id || null, pipIds };
   }
 
   function setNativeAppSlot(activity, sessionId, stageSlot) {
@@ -3627,22 +3686,8 @@ export async function bootAgentShell() {
 
     if (lower.startsWith('nuova attività') || lower.startsWith('nuovo incarico') || text.startsWith('+')) {
       const clean = text.replace(/^\+/, '').replace(/^(nuova attività|nuovo incarico)[:\s]*/i, '').trim() || 'Nuova attività';
-      const slot = room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
-      rpc.call('minosd.bubble.create', { room_id: room.id, title: clean.slice(0, 24), prompt: clean }).catch(() => {});
-      if (slot) {
-        Object.assign(slot, {
-          isEmpty: false, popped: false, title: clean.slice(0, 22), status: 'background', statusLabel: 'In background',
-          icon: 'sparkles', focus: 20, progress: 0.15, preview: 'list', color: [0.68, 0.48, 1.0],
-          colorHex: '#ae7aff', glowHex: '#22d3ee', summary: 'Avviata dal tuo flusso di lavoro.',
-          defaultView: 'todo',
-          todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su “${clean}”`, meta: 'Appena creata', done: false, progress: 0.15 }],
-        });
-        rebuildBubbleNodes();
-        renderHud();
-        enterDetailMode(slot.id, 'todo');
-        showWhisper(`Creata attività “${slot.title}”.`);
-        return;
-      }
+      createActivity(room, clean);
+      return;
     }
 
     // Dispatch to active activity on minosd via real execution harness (`minosd.bubble.send`)
@@ -3834,10 +3879,6 @@ export async function bootAgentShell() {
   /* =====================================================================
      10. HELPERS & INTERACTION BINDINGS
      ===================================================================== */
-  const nowStr = () => {
-    const d = new Date();
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  };
   const addLog = (role, text) => {
     state.log.push({ time: nowStr(), role, text });
     renderHud();
@@ -4478,6 +4519,7 @@ export async function bootAgentShell() {
     syncFromDaemonSnapshot(snapshot);
   });
   await rpc.connect();
+  startNativeStage({ rpc, getView: visibleNativeApps });
   refreshDesktopCatalogs();
   refreshSystemStatus();
   setInterval(() => {

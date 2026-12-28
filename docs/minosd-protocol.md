@@ -1496,6 +1496,27 @@ Subscribes the current Unix socket stream or `/ws` connection to live server-pus
 
 ---
 
+### 4.12 Native Window Layout (`minosd.stage.update`)
+**Allowed roles:** `TrustedUi`.
+
+Tells the compositor where the shell shows native windows. Windows of `minosd.app.launch` sessions that are not listed are hidden. `rect` is `x, y, width, height` as fractions of the screen; `overlay` puts the shell above all windows.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 60,
+  "method": "minosd.stage.update",
+  "params": {
+    "overlay": false,
+    "windows": [{ "session_id": "app_…", "rect": [0.39, 0.3, 0.59, 0.57] }]
+  }
+}
+```
+
+Returns `{ "ok": true }`, also when no compositor listens (the COSMIC session).
+
+---
+
 ## 5. Built-in MCP Servers (`minos-shell`, `minos-genui`) & SEP-1865 Wire Flow
 
 When `minos-harness` launches or resumes any harness (`claude-code`, `codex`, `gemini`, `dsh`, `opencode`, `mock`) for `bubble_id`, it writes an isolated runtime `mcp_config.json` in `$XDG_RUNTIME_DIR/minos-mcp/bubbles/<bubble_id>/mcp_config.json` (`0600`) wiring three standard MCP servers:

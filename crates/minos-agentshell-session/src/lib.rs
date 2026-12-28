@@ -42,7 +42,7 @@ pub const COMMON_OZONE_BROWSER_FLAGS: &[&str] = &[
     "--noerrdialogs",
     "--disable-infobars",
     "--disable-session-crashed-bubble",
-    "--disable-features=TranslateUI",
+    "--disable-features=Translate,TranslateUI",
     "--check-for-update-interval=31536000",
     "--autoplay-policy=no-user-gesture-required",
 ];
@@ -301,6 +301,11 @@ pub fn build_session_env(config: &SessionConfig, runtime_dir: &Path) -> BTreeMap
     env.insert(
         "MINOSD_SOCKET".to_string(),
         runtime_dir.join("minosd.sock").display().to_string(),
+    );
+    // Puts cosmic-comp in AgentShell mode; minosd sends the window layout here (`minosd::stage`).
+    env.insert(
+        "MINOS_STAGE_SOCKET".to_string(),
+        runtime_dir.join("stage.sock").display().to_string(),
     );
     if let Some(web_dir) = &config.web_dir {
         env.insert(
@@ -2121,7 +2126,7 @@ mod tests {
                 "--noerrdialogs",
                 "--disable-infobars",
                 "--disable-session-crashed-bubble",
-                "--disable-features=TranslateUI",
+                "--disable-features=Translate,TranslateUI",
                 "--check-for-update-interval=31536000",
                 "--autoplay-policy=no-user-gesture-required",
                 "http://127.0.0.1:4319",

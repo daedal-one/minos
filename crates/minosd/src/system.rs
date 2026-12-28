@@ -5,15 +5,58 @@
 use crate::protocol::{INVALID_PARAMS, RpcError};
 use minos_harness::{HarnessKind, HarnessRegistry};
 use serde_json::{Value, json};
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
+/// Longest wait for a tool that only reports state.
+const PROBE_LIMIT: Duration = Duration::from_secs(4);
+
+/// `Command::output` with a time limit: `bluetoothctl` waits forever for a daemon that is not there.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> io::Result<Output> {
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
-        .output()
-        .ok()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer within {} s", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let out = output_within(program, args, PROBE_LIMIT).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -21,10 +64,13 @@ fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn run_cmd_status(program: &str, args: &[&str]) -> Result<(), RpcError> {
-    let out = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .output()
+    // `nmcli` itself gives up on a connection after 90 s.
+    let limit = match program {
+        "wpctl" => PROBE_LIMIT,
+        "bluetoothctl" => Duration::from_secs(10),
+        _ => Duration::from_secs(100),
+    };
+    let out = output_within(program, args, limit)
         .map_err(|e| RpcError::new(-32000, format!("failed to run '{program}': {e}")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -497,4 +543,19 @@ pub fn list_harnesses(default_harness: HarnessKind) -> Value {
         "any_external_installed": any_external_installed,
         "harnesses": items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_that_never_answers_is_given_up() {
+        let started = Instant::now();
+        let err = output_within("sleep", &["30"], Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let out = output_within("echo", &["ok"], PROBE_LIMIT).unwrap();
+        assert_eq!(out.stdout, b"ok\n");
+    }
 }

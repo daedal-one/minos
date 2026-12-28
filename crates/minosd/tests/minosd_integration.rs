@@ -98,7 +98,7 @@ async fn dual_transport_unix_socket_and_http_static_serving_with_permissions() {
     let client = MinosdClient::new(&sock_path);
     let snap = client.get_state(None).await.unwrap();
     assert_eq!(snap.active_room_id, "workspace");
-    assert_eq!(snap.rooms.len(), 3);
+    assert_eq!(snap.rooms.len(), 6);
     assert!(snap.bubbles.iter().any(|b| b.bubble_id == "email-davide"));
 
     // HTTP /api/health, /api/state, POST /api/rpc, and static AgentShell web serving on minos.localhost

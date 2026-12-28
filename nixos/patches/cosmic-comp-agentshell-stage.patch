@@ -1,0 +1,580 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index d51dd8a..1282282 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -1249,6 +1249,8 @@ impl State {
+                             }
+                             activate_action = match gesture_state.fingers {
+                                 3 => None, // TODO: 3 finger gestures
++                                // AgentShell is a single stage: there is nothing to swipe to.
++                                4 if crate::shell::stage::enabled() => None,
+                                 4 => {
+                                     if self.common.config.cosmic_conf.workspaces.workspace_layout
+                                         == WorkspaceLayout::Horizontal
+diff --git a/src/lib.rs b/src/lib.rs
+index 98bfa2a..67c6415 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -177,6 +177,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+         with_xwayland,
+         kiosk_command,
+     );
++    shell::stage::init(&event_loop.handle(), &display);
+     // Set up the libei sender side before the backend spawns Xwayland.
+     let ei_sender = libei::setup_ei(&event_loop.handle());
+     state.common.dbus_state.set_ei_sender(ei_sender);
+diff --git a/src/shell/focus/order.rs b/src/shell/focus/order.rs
+index 937fa31..b591ac9 100644
+--- a/src/shell/focus/order.rs
++++ b/src/shell/focus/order.rs
+@@ -16,6 +16,7 @@ use crate::{
+         SeatExt, Shell, Workspace, WorkspaceDelta,
+         focus::target::KeyboardFocusTarget,
+         layout::{floating::FloatingLayout, tiling::ANIMATION_DURATION},
++        stage,
+     },
+     utils::{
+         geometry::*,
+@@ -218,11 +219,13 @@ fn render_input_order_internal<R: 'static>(
+         .get(seat)
+         .last()
+         .zip(fullscreen)
+-        .is_some_and(|(target, fullscreen)| target == &fullscreen.surface);
++        .is_some_and(|(target, fullscreen)| {
++            target == &fullscreen.surface && !stage::is_shell(&fullscreen.surface)
++        });
+     let overview_is_open = workspace_overview_is_open(output);
+     let has_focused_fullscreen = if is_active_workspace {
+         let current_focus = seat.get_keyboard().unwrap().current_focus();
+-        matches!(current_focus, Some(KeyboardFocusTarget::Fullscreen(_)))
++        matches!(&current_focus, Some(KeyboardFocusTarget::Fullscreen(s)) if !stage::is_shell(s))
+             || (current_focus.is_none()
+                 && focus_stack_is_valid_fullscreen
+                 && !workspace_overview_is_open(output))
+diff --git a/src/shell/mod.rs b/src/shell/mod.rs
+index 108307b..cdb3234 100644
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -102,6 +102,7 @@ pub mod focus;
+ pub mod grabs;
+ pub mod layout;
+ mod seats;
++pub mod stage;
+ mod workspace;
+ pub mod zoom;
+ pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface};
+@@ -3003,8 +3004,8 @@ impl Shell {
+             surface: window,
+             seat,
+             fullscreen: output,
+-            minimized: should_be_minimized,
+-            maximized: should_be_maximized,
++            minimized: mut should_be_minimized,
++            maximized: mut should_be_maximized,
+             sticky: mut should_be_sticky,
+         } = self.pending_windows.remove(pos);
+ 
+@@ -3104,10 +3105,23 @@ impl Shell {
+                 .then_some(KeyboardFocusTarget::Fullscreen(window));
+         }
+ 
++        let mut dock = None;
++        if !is_dialog {
++            match stage::placement(&window, output.geometry().size.as_logical()) {
++                stage::Placement::Free => {}
++                stage::Placement::Docked(rect) => {
++                    dock = Some(rect);
++                    should_be_maximized = false;
++                }
++                stage::Placement::Hidden => should_be_minimized = true,
++            }
++        }
++
+         let maybe_focused = workspace.focus_stack.get(&seat).iter().next().cloned();
+         if let Some(FocusTarget::Window(focused)) = maybe_focused
+             && let Some(stack) = focused.stack_ref()
+             && !is_dialog
++            && !stage::enabled()
+             && !should_be_minimized
+             && !should_be_maximized
+             && !(workspace.is_tiled(&focused.active_window()) && floating_exception)
+@@ -3132,8 +3146,15 @@ impl Shell {
+         }
+ 
+         let workspace_empty = workspace.mapped().next().is_none();
+-        if is_dialog || floating_exception || !workspace.tiling_enabled {
+-            if let Some(anchor) = modal_anchor {
++        if is_dialog || floating_exception || !workspace.tiling_enabled || stage::enabled() {
++            if let Some(rect) = dock {
++                workspace.floating_layer.map_internal(
++                    mapped.clone(),
++                    Some(rect.loc),
++                    Some(rect.size.as_logical()),
++                    None,
++                );
++            } else if let Some(anchor) = modal_anchor {
+                 workspace
+                     .floating_layer
+                     .map_centered_on(mapped.clone(), anchor);
+diff --git a/src/shell/stage.rs b/src/shell/stage.rs
+new file mode 100644
+index 0000000..d9ddf8a
+--- /dev/null
++++ b/src/shell/stage.rs
+@@ -0,0 +1,358 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! MinOS AgentShell stage.
++//!
++//! In an AgentShell session one fullscreen client (`minos-agentshell`) is the desktop, and native
++//! windows are docked on top of it where the shell draws their frame. The shell reports the wanted
++//! layout through `minosd`, which sends it as one JSON datagram per change to the socket named by
++//! `MINOS_STAGE_SOCKET`. Without that variable nothing here has any effect.
++
++use super::{ModalBehavior, Shell, element::CosmicMapped, focus::target::KeyboardFocusTarget};
++use crate::{shell::element::CosmicSurface, state::State, utils::prelude::*};
++use calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
++use serde::Deserialize;
++use smithay::{
++    reexports::wayland_server::{DisplayHandle, Resource},
++    utils::{Logical, Point, Rectangle, Size},
++    wayland::seat::WaylandFocus,
++};
++use std::{
++    io::ErrorKind,
++    os::unix::net::UnixDatagram,
++    path::PathBuf,
++    sync::{LazyLock, Mutex, OnceLock},
++};
++use tracing::{info, warn};
++
++const SHELL_APP_ID: &str = "minos-agentshell";
++const MAX_LAYOUT_BYTES: usize = 64 * 1024;
++
++static SOCKET: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
++    std::env::var_os("MINOS_STAGE_SOCKET")
++        .filter(|path| !path.is_empty())
++        .map(PathBuf::from)
++});
++static DISPLAY: OnceLock<DisplayHandle> = OnceLock::new();
++static LAYOUT: Mutex<Layout> = Mutex::new(Layout {
++    overlay: false,
++    windows: Vec::new(),
++});
++
++#[derive(Debug, Default, Clone, Deserialize)]
++#[serde(default)]
++struct Layout {
++    /// The shell shows a menu or prompt that native windows must not cover.
++    overlay: bool,
++    windows: Vec<StageWindow>,
++}
++
++#[derive(Debug, Default, Clone, Deserialize)]
++#[serde(default)]
++struct StageWindow {
++    pid: Option<i32>,
++    app_id: String,
++    /// `x, y, width, height` as fractions of the output; hidden if absent.
++    rect: Option<[f64; 4]>,
++    close: bool,
++}
++
++/// Whether this compositor runs an AgentShell session.
++pub fn enabled() -> bool {
++    SOCKET.is_some()
++}
++
++pub fn is_shell(surface: &CosmicSurface) -> bool {
++    enabled() && surface.app_id() == SHELL_APP_ID
++}
++
++/// Whether `surface`, being fullscreen and focused, hides the windows of its workspace. The shell
++/// does so only while one of its own menus or prompts is open.
++pub fn covers_windows(surface: &CosmicSurface) -> bool {
++    !is_shell(surface) || LAYOUT.lock().unwrap().overlay
++}
++
++/// `com.system76.CosmicTerm` and `cosmic-term` are the same application.
++fn normalized(app_id: &str) -> String {
++    app_id
++        .rsplit('.')
++        .next()
++        .unwrap_or_default()
++        .chars()
++        .filter(char::is_ascii_alphanumeric)
++        .map(|c| c.to_ascii_lowercase())
++        .collect()
++}
++
++fn client_pid(surface: &CosmicSurface) -> Option<i32> {
++    let client = surface.wl_surface()?.client()?;
++    client.get_credentials(DISPLAY.get()?).ok().map(|c| c.pid)
++}
++
++/// The entry for a window: its own process, else the same application, since some applications fork
++/// or hand over to a process that already runs. Entries that stay come before closing ones, and
++/// visible before hidden ones.
++fn find_entry<'a>(
++    windows: &'a [StageWindow],
++    pid: Option<i32>,
++    app_id: &str,
++) -> Option<&'a StageWindow> {
++    let app_id = normalized(app_id);
++    windows
++        .iter()
++        .find(|w| pid.is_some() && w.pid == pid)
++        .or_else(|| {
++            windows
++                .iter()
++                .filter(|w| !app_id.is_empty() && normalized(&w.app_id) == app_id)
++                .min_by_key(|w| (w.close, w.rect.is_none()))
++        })
++}
++
++fn stage_window(surface: &CosmicSurface) -> Option<StageWindow> {
++    if !enabled() || is_shell(surface) {
++        return None;
++    }
++    let layout = LAYOUT.lock().unwrap();
++    find_entry(&layout.windows, client_pid(surface), &surface.app_id()).cloned()
++}
++
++fn to_local(rect: [f64; 4], output: Size<i32, Logical>) -> Option<Rectangle<i32, Local>> {
++    if !rect.iter().all(|v| v.is_finite()) {
++        return None;
++    }
++    let [x, y, w, h] = rect.map(|v| v.clamp(0.0, 1.0));
++    let loc = Point::from((
++        (x * output.w as f64).round() as i32,
++        (y * output.h as f64).round() as i32,
++    ));
++    let size = Size::from((
++        ((w * output.w as f64).round() as i32).clamp(1, (output.w - loc.x).max(1)),
++        ((h * output.h as f64).round() as i32).clamp(1, (output.h - loc.y).max(1)),
++    ));
++    Some(Rectangle::new(loc, size))
++}
++
++/// How a window that is about to be mapped is placed.
++pub enum Placement {
++    /// Not part of the stage: floats like any other window.
++    Free,
++    Docked(Rectangle<i32, Local>),
++    Hidden,
++}
++
++pub fn placement(surface: &CosmicSurface, output: Size<i32, Logical>) -> Placement {
++    match stage_window(surface) {
++        None => Placement::Free,
++        Some(StageWindow {
++            rect: Some(rect), ..
++        }) => to_local(rect, output).map_or(Placement::Free, Placement::Docked),
++        Some(_) => Placement::Hidden,
++    }
++}
++
++/// Listen for layouts.
++pub fn init(loop_handle: &LoopHandle<'static, State>, display: &DisplayHandle) {
++    let Some(path) = SOCKET.as_ref() else {
++        return;
++    };
++    let _ = DISPLAY.set(display.clone());
++    let _ = std::fs::remove_file(path);
++    let socket = match UnixDatagram::bind(path).and_then(|s| s.set_nonblocking(true).map(|_| s)) {
++        Ok(socket) => socket,
++        Err(err) => {
++            warn!(?err, ?path, "No AgentShell stage: cannot bind its socket");
++            return;
++        }
++    };
++    let source = Generic::new(socket, Interest::READ, Mode::Level);
++    let res = loop_handle.insert_source(source, |_, socket, state: &mut State| {
++        let mut buf = vec![0u8; MAX_LAYOUT_BYTES];
++        let mut latest = None;
++        loop {
++            match socket.recv(&mut buf) {
++                Ok(len) => match serde_json::from_slice::<Layout>(&buf[..len]) {
++                    Ok(layout) => {
++                        // Each datagram is a whole layout, except that a close is a one-off.
++                        close_windows(state, &layout);
++                        latest = Some(layout);
++                    }
++                    Err(err) => warn!(?err, "Ignoring malformed AgentShell layout"),
++                },
++                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
++                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
++                Err(err) => {
++                    warn!(?err, "AgentShell stage socket failed");
++                    break;
++                }
++            }
++        }
++        if let Some(mut layout) = latest {
++            layout.windows.retain(|w| !w.close);
++            apply(state, layout);
++        }
++        Ok(PostAction::Continue)
++    });
++    match res {
++        Ok(_) => info!(?path, "AgentShell stage ready"),
++        Err(err) => warn!(?err, "Failed to listen for AgentShell layouts"),
++    }
++}
++
++struct Candidate {
++    surface: CosmicSurface,
++    mapped: Option<CosmicMapped>,
++    minimized: bool,
++}
++
++fn candidates(shell: &Shell) -> Vec<Candidate> {
++    let mut all = Vec::new();
++    for space in shell.workspaces.spaces() {
++        all.extend(space.mapped().map(|m| Candidate {
++            surface: m.active_window(),
++            mapped: Some(m.clone()),
++            minimized: false,
++        }));
++        all.extend(space.get_fullscreen_surfaces().map(|f| Candidate {
++            surface: f.surface.clone(),
++            mapped: None,
++            minimized: false,
++        }));
++        all.extend(space.minimized_windows.iter().map(|m| Candidate {
++            surface: m.active_window(),
++            mapped: m.mapped().cloned(),
++            minimized: true,
++        }));
++    }
++    all
++}
++
++fn close_windows(state: &mut State, layout: &Layout) {
++    if !layout.windows.iter().any(|w| w.close) {
++        return;
++    }
++    let shell = state.common.shell.read();
++    for Candidate { surface, .. } in candidates(&shell) {
++        if !is_shell(&surface)
++            && find_entry(&layout.windows, client_pid(&surface), &surface.app_id())
++                .is_some_and(|w| w.close)
++        {
++            surface.close();
++        }
++    }
++}
++
++fn apply(state: &mut State, layout: Layout) {
++    let overlay = layout.overlay;
++    *LAYOUT.lock().unwrap() = layout;
++
++    let loop_handle = state.common.event_loop_handle.clone();
++    let mut shell = state.common.shell.write();
++    let seat = shell.seats.last_active().clone();
++    let mut focus = None;
++    let mut hid_window = false;
++
++    for candidate in candidates(&shell) {
++        let Some(wanted) = stage_window(&candidate.surface) else {
++            continue;
++        };
++        let Some(rect) = wanted.rect else {
++            if !candidate.minimized {
++                shell.minimize_request(&candidate.surface, ModalBehavior::Ignore);
++                hid_window = true;
++            }
++            continue;
++        };
++        if candidate.minimized {
++            shell.unminimize_request(&candidate.surface, &seat, &loop_handle);
++        }
++        let Some(mapped) = candidate.mapped else {
++            continue;
++        };
++        if candidate.minimized {
++            focus = Some(KeyboardFocusTarget::Element(mapped.clone()));
++        }
++        if mapped.is_maximized(true) {
++            continue;
++        }
++        let Some(space) = shell
++            .workspaces
++            .spaces_mut()
++            .find(|space| space.floating_layer.mapped().any(|m| m == &mapped))
++        else {
++            continue;
++        };
++        let size = space.output.geometry().size.as_logical();
++        if let Some(rect) = to_local(rect, size)
++            && space.floating_layer.element_geometry(&mapped) != Some(rect)
++        {
++            space.floating_layer.map_internal(
++                mapped,
++                Some(rect.loc),
++                Some(rect.size.as_logical()),
++                None,
++            );
++        }
++    }
++
++    // Without this the keyboard would stay with a window that is no longer visible, or an
++    // approval prompt would open behind the focused one.
++    if overlay || (hid_window && focus.is_none()) {
++        focus = candidates(&shell)
++            .into_iter()
++            .find(|c| !c.minimized && is_shell(&c.surface))
++            .map(|c| KeyboardFocusTarget::Fullscreen(c.surface));
++    }
++    let outputs = shell.outputs().cloned().collect::<Vec<_>>();
++    drop(shell);
++
++    if let Some(target) = focus {
++        Shell::set_focus(state, Some(&target), &seat, None, false);
++    }
++    for output in &outputs {
++        state.backend.schedule_render(output);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn app_ids_match_across_naming_styles() {
++        assert_eq!(normalized("com.system76.CosmicTerm"), normalized("cosmic-term"));
++        assert_ne!(normalized("firefox"), normalized("cosmic-files"));
++    }
++
++    #[test]
++    fn rects_stay_on_the_output() {
++        let output = Size::from((1000, 500));
++        let r = to_local([0.5, 0.2, 0.9, 0.5], output).unwrap();
++        assert_eq!((r.loc.x, r.loc.y, r.size.w, r.size.h), (500, 100, 500, 250));
++        assert!(to_local([f64::NAN, 0.0, 1.0, 1.0], output).is_none());
++    }
++
++    #[test]
++    fn windows_match_their_process_before_their_application() {
++        let window = |pid, close| StageWindow {
++            pid,
++            app_id: "cosmic-term".into(),
++            close,
++            ..Default::default()
++        };
++        let windows = [window(Some(1), true), window(Some(2), false)];
++        let id = "com.system76.CosmicTerm";
++        assert!(find_entry(&windows, Some(1), id).unwrap().close);
++        assert!(!find_entry(&windows, Some(2), id).unwrap().close);
++        assert!(!find_entry(&windows, Some(3), id).unwrap().close);
++        assert!(find_entry(&windows[..1], Some(3), id).unwrap().close);
++        assert!(find_entry(&windows, Some(3), "firefox").is_none());
++    }
++
++    #[test]
++    fn layouts_parse() {
++        let l: Layout =
++            serde_json::from_str(r#"{"windows":[{"app_id":"mpv","rect":[0,0,1,1]},{"pid":7}]}"#)
++                .unwrap();
++        assert!(!l.overlay && l.windows[0].rect.is_some() && l.windows[1].rect.is_none());
++    }
++}
+diff --git a/src/shell/workspace.rs b/src/shell/workspace.rs
+index fd63dcb..1b7b30b 100644
+--- a/src/shell/workspace.rs
++++ b/src/shell/workspace.rs
+@@ -70,6 +70,7 @@ use super::{
+     },
+     grabs::ResizeEdge,
+     layout::tiling::{Data, NodeDesc},
++    stage,
+ };
+ 
+ const FULLSCREEN_ANIMATION_DURATION: Duration = Duration::from_millis(200);
+@@ -815,7 +816,7 @@ impl Workspace {
+         if let Some(fullscreen) = self.fullscreen_surfaces.iter().find(|f| {
+             !f.is_animating()
+                 && last_focused
+-                    .is_some_and(|t| matches!(t, FocusTarget::Fullscreen(s) if s == &f.surface))
++                    .is_some_and(|t| matches!(t, FocusTarget::Fullscreen(s) if s == &f.surface && stage::covers_windows(s)))
+         }) {
+             let geometry = self.fullscreen_geometry_for(fullscreen);
+             return fullscreen_element_under(fullscreen, geometry);
+@@ -825,7 +826,7 @@ impl Workspace {
+             .popup_element_under(location, seat)
+             .or_else(|| self.tiling_layer.popup_element_under(location, seat))
+             .or_else(|| {
+-                if last_focused.is_none_or(|t| !matches!(t, FocusTarget::Fullscreen(_)))
++                if last_focused.is_none_or(|t| !matches!(t, FocusTarget::Fullscreen(s) if stage::covers_windows(s)))
+                     && let Some(fullscreen) = self.get_fullscreen(seat)
+                 {
+                     let geometry = self.fullscreen_geometry_for(fullscreen);
+@@ -864,7 +865,7 @@ impl Workspace {
+         if let Some(fullscreen) = self.fullscreen_surfaces.iter().find(|fs| {
+             !fs.is_animating()
+                 && last_focused
+-                    .is_some_and(|t| matches!(t, FocusTarget::Fullscreen(f) if f == &fs.surface))
++                    .is_some_and(|t| matches!(t, FocusTarget::Fullscreen(f) if f == &fs.surface && stage::covers_windows(f)))
+         }) {
+             let geometry = self.fullscreen_geometry_for(fullscreen);
+             return fullscreen_element_under(fullscreen, geometry);
+@@ -874,7 +875,7 @@ impl Workspace {
+             .toplevel_element_under(location, seat)
+             .or_else(|| self.tiling_layer.toplevel_element_under(location, seat))
+             .or_else(|| {
+-                if last_focused.is_none_or(|t| !matches!(t, FocusTarget::Fullscreen(_)))
++                if last_focused.is_none_or(|t| !matches!(t, FocusTarget::Fullscreen(s) if stage::covers_windows(s)))
+                     && let Some(fullscreen) = self.get_fullscreen(seat)
+                 {
+                     let geometry = self.fullscreen_geometry_for(fullscreen);
+@@ -923,7 +924,9 @@ impl Workspace {
+ 
+         self.fullscreen_surfaces
+             .iter()
+-            .find(|f| last_focused.is_some_and(|t| t == &f.surface))
++            .find(|f| {
++                last_focused.is_some_and(|t| t == &f.surface) && stage::covers_windows(&f.surface)
++            })
+             .and_then(check_fullscreen)
+             .or_else(|| self.floating_layer.popup_surface_under(location, seat))
+             .or_else(|| {
+@@ -967,7 +970,9 @@ impl Workspace {
+ 
+         self.fullscreen_surfaces
+             .iter()
+-            .find(|f| last_focused.is_some_and(|t| t == &f.surface))
++            .find(|f| {
++                last_focused.is_some_and(|t| t == &f.surface) && stage::covers_windows(&f.surface)
++            })
+             .and_then(check_fullscreen)
+             .or_else(|| self.floating_layer.toplevel_surface_under(location, seat))
+             .or_else(|| {
+@@ -1644,7 +1649,8 @@ impl Workspace {
+             layer_map.non_exclusive_zone().as_local()
+         };
+         let focused = self.focus_stack.get(last_active_seat).last().cloned();
+-        let fullscreen_focused = matches!(focused, Some(FocusTarget::Fullscreen(_)));
++        let fullscreen_focused =
++            matches!(&focused, Some(FocusTarget::Fullscreen(s)) if stage::covers_windows(s));
+ 
+         let mut fullscreen_elements = SmallVec::<[WorkspaceRenderElement<R>; 2]>::new_const();
+         let mut render_fullscreen =
+@@ -1745,7 +1751,7 @@ impl Workspace {
+             .fullscreen_surfaces
+             .iter()
+             .any(|f| f.start_at.is_some() || f.ended_at.is_some());
+-        if !matches!(focused, Some(FocusTarget::Fullscreen(_)))
++        if !fullscreen_focused
+             || any_fullscreen_animating
+             || self
+                 .fullscreen_surfaces
+@@ -1936,7 +1942,7 @@ impl Workspace {
+             .fullscreen_surfaces
+             .iter()
+             .any(|f| f.start_at.is_some() || f.ended_at.is_some());
+-        if !matches!(focus_stack.last(), Some(FocusTarget::Fullscreen(_)))
++        if !matches!(focus_stack.last(), Some(FocusTarget::Fullscreen(s)) if stage::covers_windows(s))
+             || any_fullscreen_animating
+             || self
+                 .fullscreen_surfaces
