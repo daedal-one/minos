@@ -659,6 +659,37 @@ in
       ];
     };
 
+    # Keep the journal on the encrypted state volume: a problem is often reported only after a
+    # restart, and the root is a tmpfs. nofail: without the mount the journal stays in memory.
+    # systemd-tmpfiles sets the directory's group and ACLs, which let wheel read it.
+    systemd.services.minos-journal-state = {
+      description = "Prepare the persistent journal directory";
+      unitConfig = {
+        DefaultDependencies = false;
+        RequiresMountsFor = "/mnt/state";
+      };
+      serviceConfig = sandbox.early // {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ReadWritePaths = "/mnt/state";
+      };
+      script = "[ -d /mnt/state/journal ] || install -d -m 0755 /mnt/state/journal";
+    };
+    fileSystems."/var/log/journal" = {
+      device = "/mnt/state/journal";
+      fsType = "none";
+      options = [
+        "bind"
+        "nofail"
+        "x-systemd.before=local-fs.target"
+        "x-systemd.requires=minos-journal-state.service"
+      ];
+    };
+    services.journald.settings.Journal = {
+      SystemMaxUse = lib.mkDefault "256M";
+      MaxRetentionSec = lib.mkDefault "1month";
+    };
+
     # One-time privileged systemd-homed user provisioning daemon gated on `!setup-complete`.
     systemd.services.minos-setupd = {
       description = "MinOS First-Boot Graphical Account Provisioning Socket Daemon";

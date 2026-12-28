@@ -170,7 +170,7 @@ On a boot-counted entry, `boot-complete.target` (and with it blessing) requires 
 
 `minos-boot-guard.service` reboots when `boot-complete.target` fails (any requirement, or emergency mode) or has no verdict after 15 minutes, so the boot counter reaches the previous generation unattended. It reboots only if systemd-boot counted this boot, it is one of the generation's three attempts, the generation is unblessed and the ESP holds a blessed older one. With a user logged in it does not reboot and the generation stays unblessed. In the initrd the same applies to emergency mode and hangs; a disk still waiting for its passphrase never leads to a reboot. Counted boots also reboot 60 s after a kernel panic (a panic before the initrd runs does so on any boot).
 
-Why a boot failed is logged in `/mnt/state/boot-failures/generation-<N>.log`, which state rollback does not touch; the state the failed generation left behind is in `/mnt/state/persist/failed-<N>`.
+The journal is kept in `/mnt/state/journal` for up to a month or 256 MiB, so `journalctl -b -1` shows the previous boot. Why a boot failed is logged in `/mnt/state/boot-failures/generation-<N>.log`, which state rollback does not touch; the state the failed generation left behind is in `/mnt/state/persist/failed-<N>`.
 
 ### Ultimate Recovery Escape Hatch
 - **LUKS2 Recovery Passphrase:** Enrolled alongside the TPM2 keyslot so firmware/BIOS updates that alter PCRs never brick the machine.

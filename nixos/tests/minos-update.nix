@@ -100,6 +100,7 @@ let
           environment.systemPackages = [
             pkgs.jq
             pkgs.socat
+            pkgs.acl
           ];
           environment.etc."minos-test-generation".text = "${toString generation}\n";
 
@@ -457,9 +458,16 @@ pkgs.testers.nixosTest {
         pull("g2")
         target.succeed("test \"$(stat -c '%U %G %a' /mnt/state/persist/gen-1/var/lib/uxp/owned)\" = 'nobody nogroup 2750'")
         target.succeed(f"test -e {ESP}/minos-gen2+3.efi")
+        target.succeed("mkdir /var/lib/fprint/alice && echo finger > /var/lib/fprint/alice/7")
+        target.succeed("echo said-by-gen1 | systemd-cat -t minos-test")
         target.shutdown()
         boot(2)
         assert_blessed(2)
+        target.succeed("grep -qx finger /var/lib/fprint/alice/7")
+        target.succeed("test \"$(journalctl -b -1 -t minos-test -o cat)\" = said-by-gen1")
+        # Whoever is in wheel may read the journal, and it does not keep the volume busy.
+        target.succeed("getfacl -p /var/log/journal | grep -qx 'group:wheel:r-x'")
+        target.succeed("journalctl -b -k | grep -q 'XFS .*Ending clean mount'")
         ${lib.optionalString withKeyService "assert device_key() == first_key, 'the update lost the UXP key'"}
         target.succeed(f"grep -qx from-gen1 {STATE}/state-file")
         target.succeed("journalctl -b -u minos-boot-check | grep -q 'login screen stable'")
