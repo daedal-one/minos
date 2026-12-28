@@ -9,14 +9,13 @@ MinOS supports **two first-class Wayland desktop personalities** on the exact sa
 
 ## 1. Side-by-Side Coexistence on One Machine
 
-Enabling `minos.agentShell.enable = true` alongside `minos.cosmic.enable = true` requires **zero patches** to `cosmic-comp` or `cosmic-greeter`:
+Enabling `minos.agentShell.enable = true` alongside `minos.cosmic.enable = true` leaves the COSMIC session's `cosmic-comp` and `cosmic-greeter` unpatched. The AgentShell session runs its own build of `cosmic-comp` with one patch (see “Docked Applications”):
 
 ```nix
 {
   minos.cosmic.enable = true;
   minos.agentShell = {
     enable = true;
-    compositor = "labwc"; # or "cage" for pure single-surface kiosk
     httpPort = 4319;
   };
   minos.uxp.enable = true;
@@ -44,23 +43,25 @@ Because Bubbles, Tasks, Lenses, and POSIX PTYs live inside `minosd` rather than 
 `crates/minos-agentshell-session` is a pure-Rust Wayland session wrapper invoked by `minos-agentshell.desktop`:
 
 1. **Secure Runtime Directory (`0700`):** Verifies or creates `$XDG_RUNTIME_DIR/minos-mcp` (`0700`, UID-checked, refusing `/tmp` fallback) via `uxp_mcp_bridge::control::ensure_secure_runtime_dir_from`.
-2. **Wayland Session Environment:** Exports `XDG_CURRENT_DESKTOP=MinOS-AgentShell`, `XDG_SESSION_DESKTOP=minos-agentshell`, `XDG_SESSION_TYPE=wayland`, `MOZ_ENABLE_WAYLAND=1`, and `NIXOS_OZONE_WL=1` into child processes and the `systemd --user` / D-Bus activation environment.
+2. **Wayland Session Environment:** Exports `XDG_CURRENT_DESKTOP=COSMIC`, `XDG_SESSION_DESKTOP=minos-agentshell`, `XDG_SESSION_TYPE=wayland`, `MOZ_ENABLE_WAYLAND=1`, and `NIXOS_OZONE_WL=1` into child processes and the `systemd --user` / D-Bus activation environment.
 3. **Zero-Blank-Screen `minosd` Readiness Gate:** Probes `GET http://127.0.0.1:<port>/api/health`. If `systemd --user` `minosd.service` is already healthy, `minos-agentshell-session` attaches immediately; otherwise it spawns `minosd --http-listen 127.0.0.1:<port> --static-dir <webPackage>` and polls `/api/health` until `{"ok": true, "service": "minosd"}` before starting the compositor.
 4. **Hardware Telemetry CLI (`hw-status`):** `minos-agentshell-session hw-status` outputs structured JSON probing Linux `/sys/class/power_supply` (battery % & charging), `/sys/class/backlight` (display brightness %), PipeWire (`wpctl get-volume @DEFAULT_AUDIO_SINK@`), and NetworkManager (`nmcli -t -f STATE,CONNECTION general`) with graceful fallbacks when absent.
 
-### `labwc` Hybrid App-Docking Stage vs `cage` Appliance Mode
+### Docked Applications
 
-AgentShell implements a **three-tier surface model** (`Native Cards`, `SEP-1865 MCP Apps`, and **Real Docked Applications**):
+The shell is one fullscreen browser window in `cosmic-comp <command>` (kiosk mode). Native Wayland windows are docked on top of it, where the shell draws their frame:
 
-| Mode | Command & Window Rules | When to Use |
-| :--- | :--- | :--- |
-| **`labwc`** *(default)* | `labwc -s "<browser> --app=http://127.0.0.1:4319 --start-fullscreen ..."` with `$LABWC_CONFIG_DIR/rc.xml` synthesized by `provision_labwc_config_dir()` | **Recommended daily driver.** Runs AgentShell fullscreen while docking borderless native Wayland `xdg_toplevel` apps (`wordcraft`, `pdfcraft`, `photocraft`, `vectorcraft`, `minos-stage-*`) directly into the Split Detail or Full Stage slot, and floating `minos-pip*` / `*Picture-in-Picture*` media or call windows always-on-top in the bottom-right corner. |
-| **`cage`** | `cage -s -- <browser> --app=http://127.0.0.1:4319 --kiosk ...` | **Dedicated single-surface appliance.** Pure wlroots single-window kiosk fallback. |
+1. The shell launches an app with `minosd.app.launch` and draws a frame for it (`.native-window-viewport`, or the bottom-right corner for PiP).
+2. `apps/agentshell/src/stage/native-stage.js` reports the visible frames with `minosd.stage.update`, and sets `overlay` while a menu or an approval prompt touches one of them.
+3. `minosd` (`crates/minosd/src/stage.rs`) adds the process and app ID of each window, and sends the whole layout as one JSON datagram to `$XDG_RUNTIME_DIR/minos-mcp/stage.sock`.
+4. `cosmic-comp`, patched with `nixos/patches/cosmic-comp-agentshell-stage.patch`, places the windows, minimizes those the shell does not show, and draws all of them above the shell unless `overlay` is set. Windows nobody launched through `minosd`, such as consent dialogs, float normally.
+
+The patch also ignores the four-finger workspace swipe. It does nothing unless `MINOS_STAGE_SOCKET` is set, which `minos-agentshell-session` does for the compositor. A window is matched by process first, then by app ID, since some apps fork or hand over to a running instance; two activities with the same single-instance app (for example Firefox) therefore share its windows.
 
 `minos-agentshell-session` also exposes desktop app discovery (`.desktop` + `ArtCraft` catalog) and `udisks2` removable USB/SD volume discovery, atomic copy, and safe unmount:
 
 ```sh
-minos-agentshell-session --compositor labwc --dry-run
+minos-agentshell-session --dry-run
 minos-agentshell-session hw-status --pretty
 minos-agentshell-session list-apps --pretty
 minos-agentshell-session list-volumes --pretty

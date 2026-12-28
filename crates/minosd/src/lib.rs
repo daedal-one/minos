@@ -8,6 +8,7 @@ pub mod mcp_servers;
 pub mod protocol;
 pub mod pty;
 pub mod server;
+pub mod stage;
 pub mod store;
 pub mod system;
 pub mod ui_guardrails;

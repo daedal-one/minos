@@ -1300,6 +1300,19 @@ pub async fn dispatch_rpc(
             Ok(json!({ "closed": closed }))
         }
 
+        "minosd.stage.update" => {
+            if !role.is_trusted_ui() {
+                return Err(RpcError::new(
+                    ERR_PRIVILEGED_UI_ONLY,
+                    "minosd.stage.update requires TrustedUi role",
+                ));
+            }
+            let layout: crate::stage::StageLayout = serde_json::from_value(params.clone())
+                .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid layout: {e}")))?;
+            store.update_stage(layout);
+            Ok(json!({ "ok": true }))
+        }
+
         "minosd.usb.list" => Ok(json!({ "volumes": store.list_usb_volumes() })),
 
         "minosd.usb.copy" => {
@@ -2688,9 +2701,15 @@ async fn handle_ws_text_frame(
         }
     };
 
-    // These wait for a person, here or on another device, for minutes. The connection must go on
-    // serving the UI meanwhile, Panic Revoke above all, so their replies follow later.
-    if req.jsonrpc == "2.0" && req.method.starts_with("minosd.uxp.") && role.is_trusted_ui() {
+    // UXP calls wait for a person, here or on another device, for minutes, and these system calls
+    // for external tools. The connection must go on serving the UI meanwhile, Panic Revoke above
+    // all, so their replies follow later. Volume changes stay in order.
+    let slow = req.method.starts_with("minosd.uxp.")
+        || matches!(
+            req.method.as_str(),
+            "minosd.system.status" | "minosd.system.network"
+        );
+    if req.jsonrpc == "2.0" && slow && role.is_trusted_ui() {
         let id = req.id?;
         let (store, role, later) = (Arc::clone(store), role.clone(), later.clone());
         tokio::spawn(async move {
@@ -2713,6 +2732,25 @@ async fn handle_ws_text_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_status_call_does_not_hold_up_the_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MinosStateStore::open(tmp.path()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = r#"{"jsonrpc":"2.0","id":7,"method":"minosd.system.status","params":{}}"#;
+        let reply = handle_ws_text_frame(
+            call,
+            &store,
+            &mut PeerRole::TrustedUi,
+            &mut false,
+            &mut None,
+            &tx,
+        )
+        .await;
+        assert!(reply.is_none(), "answered in line: {reply:?}");
+        assert_eq!(rx.recv().await.unwrap()["id"], 7);
+    }
 
     #[test]
     fn rfc6455_websocket_accept_matches_official_test_vector() {

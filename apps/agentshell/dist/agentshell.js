@@ -5822,6 +5822,77 @@ ${err.message}`;
     }
   });
 
+  // apps/agentshell/src/stage/native-stage.js
+  var TICK_MS = 120;
+  var RESEND_MS = 5e3;
+  var PIP = { w: 0.28, h: 0.3, margin: 20, bottom: 96 };
+  var OVERLAYS = [
+    ".room-popover.open",
+    ".sys-popover.open",
+    ".calendar-drawer.open",
+    ".sediment-popover.open",
+    ".stream-popover.open",
+    ".launcher-popup.open",
+    ".desktop-context-menu.open",
+    ".settings-backdrop.open",
+    "#global-approval-slot > *",
+    "#supervisor-overlay-slot > *"
+  ].join(",");
+  var intersects = (a, b) => a.width > 0 && a.height > 0 && a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
+  function computeStageLayout({ width, height, dockedId, dockRect, pipIds = [], overlayRects = [] }) {
+    const boxes = [];
+    if (dockedId && !pipIds.includes(dockedId) && dockRect?.width > 0 && dockRect?.height > 0) {
+      boxes.push({ id: dockedId, left: dockRect.left, top: dockRect.top, width: dockRect.width, height: dockRect.height });
+    }
+    pipIds.forEach((id, i) => {
+      const w = width * PIP.w;
+      const h = height * PIP.h;
+      boxes.push({
+        id,
+        left: width - w - PIP.margin,
+        top: Math.max(PIP.margin, height - PIP.bottom - h - i * (h + PIP.margin)),
+        width: w,
+        height: h
+      });
+    });
+    return {
+      overlay: boxes.some((box) => overlayRects.some((o) => intersects(o, box))),
+      windows: boxes.map((b) => ({
+        session_id: b.id,
+        rect: [b.left / width, b.top / height, b.width / width, b.height / height].map((v) => Number(v.toFixed(5)))
+      }))
+    };
+  }
+  function startNativeStage({ rpc, getView }) {
+    let seen = "";
+    let sent = "";
+    let sentAt = 0;
+    const tick = () => {
+      const { dockedId, pipIds } = getView();
+      const shown = Boolean(dockedId || pipIds.length);
+      const layout = computeStageLayout({
+        width: window.innerWidth,
+        height: window.innerHeight,
+        dockedId,
+        dockRect: dockedId ? document.querySelector(".native-window-viewport")?.getBoundingClientRect() : null,
+        pipIds,
+        overlayRects: shown ? [...document.querySelectorAll(OVERLAYS)].map((el2) => el2.getBoundingClientRect()) : []
+      });
+      const key = JSON.stringify(layout);
+      const settled = key === seen;
+      seen = key;
+      const now = Date.now();
+      if (!settled || key === sent && now - sentAt < RESEND_MS) return;
+      sent = key;
+      sentAt = now;
+      rpc.call("minosd.stage.update", layout).catch(() => {
+        sent = "";
+      });
+    };
+    tick();
+    return setInterval(tick, TICK_MS);
+  }
+
   // apps/agentshell/src/adaptation/profile-engine.js
   var ERR_GUARDRAIL_CONTRAST = -32010;
   var ERR_PROTECTED_CHROME = -32011;
@@ -11094,6 +11165,10 @@ ${cmdOut}minos$ `;
     { angle: Math.PI * 0.7, dist: 0.82, size: 0.95 },
     { angle: Math.PI * 0.3, dist: 0.81, size: 0.93 }
   ];
+  var nowStr = () => {
+    const d = /* @__PURE__ */ new Date();
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
   var lerp = (a, b, t) => a + (b - a) * t;
   var escapeHtml3 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   function hexA(hex, a) {
@@ -11439,6 +11514,11 @@ ${cmdOut}minos$ `;
       if (snap.active_room_id && state.rooms[snap.active_room_id] && state.currentRoomId !== snap.active_room_id) {
         state.currentRoomId = snap.active_room_id;
       }
+      if (snap.active_room_id && !state.rooms[snap.active_room_id] && !state.roomAnnounced) {
+        state.roomAnnounced = true;
+        rpc.call("minosd.room.switch", { room_id: state.currentRoomId }).catch(() => {
+        });
+      }
       const room = currentRoom();
       const daemonRoomBubbles = (snap.bubbles || []).filter((db) => db.room_id === room.id);
       state.sedimentBubbles = daemonRoomBubbles.filter((db) => db.archived || db.residency?.tier === "sediment");
@@ -11509,7 +11589,9 @@ ${cmdOut}minos$ `;
             }
           }
           const dbApps = (snap.native_apps || []).filter((na) => na.bubble_id === db.bubble_id);
-          local.nativeApps = {};
+          local.nativeApps = Object.fromEntries(
+            Object.entries(local.nativeApps).filter(([, na]) => Date.now() - (na.started_at_ms || 0) < 2e3)
+          );
           for (const na of dbApps) {
             const tabId = `native-${na.session_id}`;
             local.nativeApps[tabId] = na;
@@ -11517,6 +11599,7 @@ ${cmdOut}minos$ `;
               local.openTabs.push(tabId);
             }
           }
+          local.openTabs = local.openTabs.filter((id) => !id.startsWith("native-") || local.nativeApps[id]);
         }
       });
       if (changedDom) rebuildBubbleNodes();
@@ -12203,17 +12286,14 @@ ${cmdOut}minos$ `;
         bubbleEls.set(b.id, el2);
       });
     }
-    function renderHud() {
-      const room = currentRoom();
-      document.getElementById("live-title").textContent = room.liveTitle;
-      document.getElementById("live-sub").textContent = room.liveSub;
-      document.getElementById("callout-text").innerHTML = room.callout.replace("\n", "<br />");
-      document.getElementById("crumb-room").textContent = room.name;
-      const inspCard = document.getElementById("inspiration-card");
-      inspCard.classList.toggle("launched", room.inspiration.launched);
-      document.getElementById("insp-title").textContent = room.inspiration.title;
-      document.getElementById("insp-body").textContent = room.inspiration.body;
-      document.getElementById("insp-btn-text").textContent = room.inspiration.launched ? "In corso in background \u2713" : room.inspiration.btn;
+    function renderRoomPopover(room) {
+      const key = JSON.stringify([
+        room.id,
+        isOrderedMode(),
+        Object.values(state.rooms).map((r) => [r.id, r.name, r.meta])
+      ]);
+      if (roomPopover.dataset.key === key) return;
+      roomPopover.dataset.key = key;
       roomPopover.innerHTML = "";
       Object.values(state.rooms).forEach((r) => {
         const btn = document.createElement("button");
@@ -12303,6 +12383,19 @@ ${cmdOut}minos$ `;
         };
         roomPopover.appendChild(pbtn);
       }
+    }
+    function renderHud() {
+      const room = currentRoom();
+      document.getElementById("live-title").textContent = room.liveTitle;
+      document.getElementById("live-sub").textContent = room.liveSub;
+      document.getElementById("callout-text").innerHTML = room.callout.replace("\n", "<br />");
+      document.getElementById("crumb-room").textContent = room.name;
+      const inspCard = document.getElementById("inspiration-card");
+      inspCard.classList.toggle("launched", room.inspiration.launched);
+      document.getElementById("insp-title").textContent = room.inspiration.title;
+      document.getElementById("insp-body").textContent = room.inspiration.body;
+      document.getElementById("insp-btn-text").textContent = room.inspiration.launched ? "In corso in background \u2713" : room.inspiration.btn;
+      renderRoomPopover(room);
       const sedBtn = document.getElementById("sediment-btn");
       const sedPop = document.getElementById("sediment-popover");
       if (state.sedimentBubbles.length > 0) {
@@ -13326,6 +13419,7 @@ ${cmdOut}minos$ `;
         state.detailViewId = "todo";
       }
       const view = state.detailViewId;
+      genPanel.classList.toggle("hosts-native", view.startsWith("native-"));
       genPanel.style.setProperty("--gen-accent", b.colorHex);
       genPanel.style.setProperty("--gen-border", `${b.colorHex}5a`);
       genPanel.style.setProperty("--gen-glow", `${b.colorHex}2e`);
@@ -13486,6 +13580,54 @@ ${cmdOut}minos$ `;
       activity.nativeApps[tabId] = appSession;
       desktopSurfaces?.setFullStage(appSession.stage_slot === "full_stage");
       enterDetailMode(activity.id, tabId);
+    }
+    async function createActivity(room, title) {
+      let id;
+      try {
+        const res = await rpc.call("minosd.bubble.create", { room_id: room.id, title: title.slice(0, 24) });
+        id = res?.bubble_id;
+      } catch (err) {
+        showToast(`Impossibile creare l\u2019attivit\xE0: ${err?.message || err}`);
+        return;
+      }
+      const slot = room.bubbles.find((b) => b.id === id) || room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
+      if (!id || !slot) {
+        showToast("Attivit\xE0 creata, ma in questa stanza non c\u2019\xE8 pi\xF9 posto.");
+        return;
+      }
+      Object.assign(slot, {
+        id,
+        daemonId: id,
+        aliases: [],
+        openTabs: null,
+        customTabs: null,
+        mcpLenses: null,
+        nativeApps: null,
+        isEmpty: false,
+        popped: false,
+        title: title.slice(0, 22),
+        status: "background",
+        statusLabel: "In background",
+        icon: "sparkles",
+        focus: 20,
+        progress: 0.15,
+        preview: "list",
+        color: [0.68, 0.48, 1],
+        colorHex: "#ae7aff",
+        glowHex: "#22d3ee",
+        summary: "Avviata dal tuo flusso di lavoro.",
+        defaultView: "todo",
+        todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su \u201C${title}\u201D`, meta: "Appena creata", done: false, progress: 0.15 }]
+      });
+      rebuildBubbleNodes();
+      renderHud();
+      enterDetailMode(slot.id, "todo");
+      showWhisper(`Creata attivit\xE0 \u201C${slot.title}\u201D.`);
+    }
+    function visibleNativeApps() {
+      const pipIds = currentRoom().bubbles.flatMap((b) => Object.values(b.nativeApps || {})).filter((app) => app.stage_slot === "corner_pip").map((app) => app.session_id);
+      const active = state.detailTargetMix > 0.5 ? getBubble(state.detailBubbleId)?.nativeApps?.[state.detailViewId] : null;
+      return { dockedId: active?.session_id || null, pipIds };
     }
     function setNativeAppSlot(activity, sessionId, stageSlot) {
       if (!activity) return;
@@ -13723,33 +13865,8 @@ ${cmdOut}minos$ `;
       }
       if (lower.startsWith("nuova attivit\xE0") || lower.startsWith("nuovo incarico") || text.startsWith("+")) {
         const clean = text.replace(/^\+/, "").replace(/^(nuova attività|nuovo incarico)[:\s]*/i, "").trim() || "Nuova attivit\xE0";
-        const slot = room.bubbles.find((b) => b.isEmpty) || room.bubbles.find((b) => b.popped);
-        rpc.call("minosd.bubble.create", { room_id: room.id, title: clean.slice(0, 24), prompt: clean }).catch(() => {
-        });
-        if (slot) {
-          Object.assign(slot, {
-            isEmpty: false,
-            popped: false,
-            title: clean.slice(0, 22),
-            status: "background",
-            statusLabel: "In background",
-            icon: "sparkles",
-            focus: 20,
-            progress: 0.15,
-            preview: "list",
-            color: [0.68, 0.48, 1],
-            colorHex: "#ae7aff",
-            glowHex: "#22d3ee",
-            summary: "Avviata dal tuo flusso di lavoro.",
-            defaultView: "todo",
-            todos: [{ id: `n_${Date.now()}`, title: `Avviare lavoro su \u201C${clean}\u201D`, meta: "Appena creata", done: false, progress: 0.15 }]
-          });
-          rebuildBubbleNodes();
-          renderHud();
-          enterDetailMode(slot.id, "todo");
-          showWhisper(`Creata attivit\xE0 \u201C${slot.title}\u201D.`);
-          return;
-        }
+        createActivity(room, clean);
+        return;
       }
       const host = getBubble(state.detailBubbleId) || room.bubbles.find((b) => !b.popped && !b.isEmpty);
       if (host) {
@@ -13919,10 +14036,6 @@ ${cmdOut}minos$ `;
       state.audio.level = target;
       state.audio.smoothLevel += (target - state.audio.smoothLevel) * 0.22;
     }
-    const nowStr = () => {
-      const d = /* @__PURE__ */ new Date();
-      return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    };
     const addLog = (role, text) => {
       state.log.push({ time: nowStr(), role, text });
       renderHud();
@@ -14516,6 +14629,7 @@ ${cmdOut}minos$ `;
       syncFromDaemonSnapshot(snapshot);
     });
     await rpc.connect();
+    startNativeStage({ rpc, getView: visibleNativeApps });
     refreshDesktopCatalogs();
     refreshSystemStatus();
     setInterval(() => {

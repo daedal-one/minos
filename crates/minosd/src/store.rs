@@ -18,6 +18,7 @@ use crate::protocol::{
     RpcError, Room, RoomId, SedimentReason, TaskItem, TaskPriority, TaskStatus, UsbVolumeSummary,
 };
 use crate::pty::{PtyHistorySlice, PtyManager, PtySession, PtySpawnSpec};
+use crate::stage::{self, StageLayout};
 use crate::ui_guardrails::{
     CspValidator, GuardrailError, UiCspMeta, UiHistorySummary, UiProfile, UiProfileHistory,
     ValidationReport,
@@ -345,6 +346,9 @@ fn agent_state_dir(bubble_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     Ok(home)
 }
 
+/// An app that ends well this soon has only passed its request on to a running instance.
+const HANDOVER_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Persisted JSON schema stored at `<data_dir>/state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
@@ -413,6 +417,8 @@ pub struct MinosStateStore {
     agent_ptys: Mutex<HashSet<String>>,
     /// Session environment variables injected by `minos-agentshell-session` (e.g. `WAYLAND_DISPLAY`).
     session_env: Mutex<HashMap<String, String>>,
+    /// What the shell last asked for; `None` until it does.
+    stage: Mutex<Option<StageLayout>>,
 }
 
 impl MinosStateStore {
@@ -488,10 +494,13 @@ impl MinosStateStore {
                     gate.status = ApprovalStatus::Expired;
                 }
             }
+            // Their processes belonged to the previous session: the PIDs may be anybody's by now.
+            loaded.native_apps.clear();
             loaded
         } else {
             seed_default_state(&data_dir)
         };
+        ensure_shell_rooms(&data_dir, &mut persisted);
 
         let policy_engine = Arc::new(PolicyEngine::new());
         let daemon_synced_leases = Arc::new(Mutex::new(HashSet::new()));
@@ -585,6 +594,7 @@ impl MinosStateStore {
             authority,
             agent_ptys: Mutex::new(HashSet::new()),
             session_env: Mutex::new(HashMap::new()),
+            stage: Mutex::new(None),
         });
 
         // Persist initial seeded state if `state.json` did not exist yet
@@ -3372,8 +3382,70 @@ impl MinosStateStore {
         apps
     }
 
+    /// Take the layout the shell wants for its native windows and pass it to the compositor.
+    pub fn update_stage(&self, layout: StageLayout) {
+        *self.stage.lock().expect("stage mutex poisoned") = Some(layout);
+        self.push_stage(None);
+    }
+
+    /// Send the compositor every native window with its place, hidden unless the shell shows it.
+    /// Returns whether the compositor got it.
+    fn push_stage(&self, closing: Option<&NativeAppSession>) -> bool {
+        let Some(socket) = self
+            .session_runtime_dir()
+            .map(|dir| dir.join(stage::SOCKET_NAME))
+        else {
+            return false;
+        };
+        let apps = self
+            .inner
+            .lock()
+            .expect("store mutex poisoned")
+            .state
+            .native_apps
+            .clone();
+        let guard = self.stage.lock().expect("stage mutex poisoned");
+        // Until the shell reports a layout, windows are better floating than invisible.
+        let Some(layout) = guard.as_ref() else {
+            return false;
+        };
+        stage::send(&socket, layout, &apps, closing)
+    }
+
+    /// A launched process ended: its window is gone, unless it only handed over to another one.
+    fn native_app_exited(&self, pid: u32, handed_over: bool) {
+        let mut guard = self.inner.lock().expect("store mutex poisoned");
+        let Some(idx) = guard
+            .state
+            .native_apps
+            .iter()
+            .position(|a| a.pid == Some(pid))
+        else {
+            return;
+        };
+        if handed_over {
+            // The PID is free to be reused, so it must never be signalled again.
+            guard.state.native_apps[idx].pid = None;
+            bump_and_persist(&self.data_dir, &mut guard.state);
+            drop(guard);
+            self.push_stage(None);
+            return;
+        }
+        let removed = guard.state.native_apps.remove(idx);
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+        self.emit(
+            "app",
+            "app.closed",
+            rev,
+            json!({ "session_id": removed.session_id }),
+        );
+        self.emit_state_updated(rev);
+        self.push_stage(None);
+    }
+
     pub fn launch_native_app(
-        &self,
+        self: &Arc<Self>,
         role: &PeerRole,
         bubble_id: Option<&str>,
         app_id: &str,
@@ -3452,6 +3524,10 @@ impl MinosStateStore {
         let stage_slot = slot.unwrap_or(desc.default_slot);
         let _ = fs::create_dir_all(&bubble.workspace_dir);
         let mut exec_args = Vec::new();
+        // They would fork, and the window would belong to a process we do not know.
+        if matches!(desc.app_id.as_str(), "cosmic-files" | "cosmic-term") {
+            exec_args.push("--no-daemon".to_string());
+        }
         if let Some(ref t) = target
             && !t.trim().is_empty()
         {
@@ -3468,6 +3544,7 @@ impl MinosStateStore {
             .lock()
             .expect("session_env mutex poisoned")
             .clone();
+        let mut spawned = None;
         let (pid, spawn_mode) = if spawn_os_process {
             if let Some(ref wd) = wayland_display {
                 let mut cmd = std::process::Command::new(&desc.exec_program);
@@ -3495,6 +3572,7 @@ impl MinosStateStore {
                             wayland_display = %wd,
                             "spawned native Wayland application"
                         );
+                        spawned = Some(child);
                         (Some(cpid), "wayland_spawned".to_string())
                     }
                     Err(e) => {
@@ -3542,6 +3620,19 @@ impl MinosStateStore {
 
         self.emit("app", "app.launched", rev, json!({ "app": session }));
         self.emit_state_updated(rev);
+        self.push_stage(None);
+        if let Some(mut child) = spawned {
+            let store = Arc::downgrade(self);
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || {
+                let pid = child.id();
+                let ok = child.wait().is_ok_and(|status| status.success());
+                let handed_over = ok && started.elapsed() < HANDOVER_WINDOW;
+                if let Some(store) = store.upgrade() {
+                    store.native_app_exited(pid, handed_over);
+                }
+            });
+        }
         Ok(session)
     }
 
@@ -3583,14 +3674,16 @@ impl MinosStateStore {
             return Ok(false);
         };
         let removed = guard.state.native_apps.remove(idx);
+        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
+        drop(guard);
+        // Closing the window lets the app ask about unsaved work; a signal would not.
+        let asked = self.push_stage(Some(&removed));
         #[cfg(unix)]
-        if let Some(pid) = removed.pid {
+        if !asked && let Some(pid) = removed.pid {
             unsafe {
                 let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
         }
-        let rev = bump_and_persist(&self.data_dir, &mut guard.state);
-        drop(guard);
 
         self.emit(
             "app",
@@ -4253,6 +4346,88 @@ fn guardrail_to_rpc(err: GuardrailError) -> RpcError {
 // Rich Organic Focus Default Seeding (`workspace`, `lavoro`, `personale`)
 // ============================================================================
 
+/// Rooms and activities the AgentShell always shows (`createRooms` in `apps/agentshell/src/app.js`).
+/// They must exist here under the same ids, or everything started from them is refused.
+type ShellActivity = (&'static str, &'static str, &'static str, u8);
+const SHELL_ROOMS: &[(&str, &str, &str, &[ShellActivity])] = &[
+    (
+        "general",
+        "Home",
+        "sparkles",
+        &[
+            ("main-workspace", "Spazio attivo", "Attività principale", 50),
+            ("research", "Ricerca", "Ricerche, note e documentazione", 25),
+            ("notes", "Note", "Appunti rapidi e bozze", 25),
+        ],
+    ),
+    (
+        "work",
+        "Lavoro",
+        "briefcase",
+        &[
+            ("work-core", "Progetto", "Sessione di lavoro", 50),
+            ("work-docs", "Documenti", "Documenti e specifiche", 25),
+        ],
+    ),
+    (
+        "personal",
+        "Personale",
+        "sun",
+        &[("personal-home", "Personale", "Spazio personale", 50)],
+    ),
+];
+
+fn ensure_shell_rooms(data_dir: &Path, state: &mut PersistedState) {
+    let now = unix_now_ms();
+    for (room_id, title, icon, activities) in SHELL_ROOMS {
+        if !state.rooms.iter().any(|r| r.room_id == *room_id) {
+            state.rooms.push(Room {
+                room_id: room_id.to_string(),
+                title: title.to_string(),
+                icon: icon.to_string(),
+                working_dir: data_dir
+                    .join("rooms")
+                    .join(room_id)
+                    .to_string_lossy()
+                    .into_owned(),
+                default_rid_scope: vec![format!("ux://me/home/{room_id}")],
+                active_lens_id: None,
+                perspective_name: None,
+                created_at_ms: now,
+            });
+        }
+        for (slot, (bubble_id, title, subtitle, focus_pct)) in activities.iter().enumerate() {
+            if state.bubbles.iter().any(|b| b.bubble_id == *bubble_id) {
+                continue;
+            }
+            state.bubbles.push(Bubble {
+                bubble_id: bubble_id.to_string(),
+                room_id: room_id.to_string(),
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                status: BubbleStatus::Idle,
+                focus_pct: *focus_pct,
+                model_tier: FocusGovernor::tier_for_focus(*focus_pct),
+                harness: state.default_harness,
+                archived: false,
+                residency: BubbleResidency::Active {
+                    slot_index: slot as u8,
+                    pinned: slot == 0,
+                },
+                lease_ids: Vec::new(),
+                pty_ids: Vec::new(),
+                lens_ids: Vec::new(),
+                active_lens_id: None,
+                ui_model_context: None,
+                messages: Vec::new(),
+                workspace_dir: String::new(), // Set for every bubble when the store opens.
+                created_at_ms: now,
+                last_active_at_ms: now,
+            });
+        }
+    }
+}
+
 fn seed_default_state(data_dir: &Path) -> PersistedState {
     let now = unix_now_ms();
 
@@ -4662,6 +4837,44 @@ mod tests {
         assert!(control.send_confirmed(&off).is_ok());
     }
 
+    #[test]
+    fn a_reopened_store_has_the_shell_rooms_and_forgets_dead_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = |store: &Arc<MinosStateStore>, bubble: &str| {
+            store.launch_native_app(
+                &PeerRole::TrustedUi,
+                Some(bubble),
+                "cosmic-files",
+                None,
+                None,
+                false,
+            )
+        };
+        // What a store written before these rooms existed looks like.
+        let store = MinosStateStore::open(tmp.path()).unwrap();
+        launch(&store, "email-davide").unwrap();
+        drop(store);
+        let path = tmp.path().join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state["native_apps"].as_array().unwrap().len(), 1);
+        let is_shell = |id: &Value| SHELL_ROOMS.iter().any(|room| id == room.0);
+        for list in ["rooms", "bubbles"] {
+            let items = state[list].as_array_mut().unwrap();
+            items.retain(|item| !is_shell(&item["room_id"]));
+        }
+        fs::write(&path, state.to_string()).unwrap();
+
+        let store = MinosStateStore::open(tmp.path()).unwrap();
+        let snap = store.snapshot(&PeerRole::TrustedUi, None);
+        assert!(snap.native_apps.is_empty());
+        for (room, _, _, activities) in SHELL_ROOMS {
+            store.switch_room(room, false, None, None).unwrap();
+            for (bubble, ..) in *activities {
+                launch(&store, bubble).unwrap();
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn native_apps_get_only_web_addresses_or_workspace_files() {
@@ -4695,7 +4908,7 @@ mod tests {
 
         let snap = store.snapshot(&PeerRole::TrustedUi, Some("workspace"));
         assert_eq!(snap.active_room_id, "workspace");
-        assert_eq!(snap.rooms.len(), 3);
+        assert_eq!(snap.rooms.len(), 6);
         assert_eq!(snap.bubbles.len(), 4);
         assert!(snap.bubbles.iter().any(|b| b.bubble_id == "email-davide"));
         assert!(snap.bubbles.iter().any(|b| b.bubble_id == "query-engine"));

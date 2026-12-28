@@ -564,6 +564,16 @@ body.mode-detail.mode-full-stage .hero-detail-actions {
   pointer-events: none !important;
 }
 
+/* The compositor puts the window over this frame, so it must neither scroll nor fade. */
+.gen-panel.hosts-native .gen-body {
+  overflow: hidden;
+  padding: 0;
+  margin-left: 0;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.gen-panel.hosts-native .native-stage-anchor { height: 100%; min-height: 0; }
+
 .native-stage-anchor {
   display: flex;
   flex-direction: column;

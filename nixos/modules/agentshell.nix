@@ -28,8 +28,14 @@ let
     !(config.services.desktopManager.cosmic.xwayland.enable or false)
   ) "--no-xwayland";
 
+  # Docks native windows where the shell draws their frame, keeps them above the shell and ignores
+  # the workspace swipe. Only for this session: COSMIC keeps the stock compositor.
+  stageCompositor = pkgs.cosmic-comp.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ../patches/cosmic-comp-agentshell-stage.patch ];
+  });
+
   compositor = pkgs.writeShellScript "minos-agentshell-compositor" ''
-    exec ${pkgs.cosmic-comp}/bin/cosmic-comp ${compositorFlags} "$@" ${sessionUnits}
+    exec ${stageCompositor}/bin/cosmic-comp ${compositorFlags} "$@" ${sessionUnits}
   '';
 
   sessionLauncher = pkgs.writeShellScriptBin "minos-agentshell-launch" ''

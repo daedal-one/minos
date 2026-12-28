@@ -42,7 +42,7 @@ pub const COMMON_OZONE_BROWSER_FLAGS: &[&str] = &[
     "--noerrdialogs",
     "--disable-infobars",
     "--disable-session-crashed-bubble",
-    "--disable-features=TranslateUI",
+    "--disable-features=Translate,TranslateUI",
     "--check-for-update-interval=31536000",
     "--autoplay-policy=no-user-gesture-required",
 ];
@@ -301,6 +301,11 @@ pub fn build_session_env(config: &SessionConfig, runtime_dir: &Path) -> BTreeMap
     env.insert(
         "MINOSD_SOCKET".to_string(),
         runtime_dir.join("minosd.sock").display().to_string(),
+    );
+    // Puts cosmic-comp in AgentShell mode; minosd sends the window layout here (`minosd::stage`).
+    env.insert(
+        "MINOS_STAGE_SOCKET".to_string(),
+        runtime_dir.join("stage.sock").display().to_string(),
     );
     if let Some(web_dir) = &config.web_dir {
         env.insert(
@@ -787,6 +792,14 @@ async fn terminate_child_gracefully(mut child: Child) {
     }
 }
 
+/// Wait until `minosd` asks for the end of the session by creating `sentinel`, and take it away.
+async fn logout_requested(sentinel: &Path) {
+    while !sentinel.exists() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let _ = std::fs::remove_file(sentinel);
+}
+
 /// Supervise a live `MinOS-AgentShell` Wayland session on `cosmic-comp`:
 /// 1. Ensures `$XDG_RUNTIME_DIR/minos-mcp` (`0700`) and seeds non-destructive COSMIC PiP floating rules.
 /// 2. Attaches to or spawns `minosd` and waits for `/api/health`.
@@ -971,6 +984,12 @@ pub async fn run_session(config: SessionConfig) -> Result<i32, SessionError> {
                 let status = status_res.map_err(SessionError::CompositorIo)?;
                 terminate_child_gracefully(browser_child).await;
                 break status.code().unwrap_or(1);
+            }
+            _ = logout_requested(&logout_sentinel) => {
+                tracing::info!("logout requested; ending AgentShell session");
+                terminate_child_gracefully(browser_child).await;
+                terminate_child_gracefully(compositor_child).await;
+                break 0;
             }
             status_res = browser_child.wait() => {
                 let status = status_res.map_err(SessionError::CompositorIo)?;
@@ -2096,6 +2115,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_logout_request_is_noticed_and_consumed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sentinel = tmp.path().join("logout");
+        let wait = logout_requested(&sentinel);
+        tokio::pin!(wait);
+        let limit = Duration::from_millis(400);
+        assert!(tokio::time::timeout(limit, &mut wait).await.is_err());
+        std::fs::write(&sentinel, b"1\n").unwrap();
+        let limit = Duration::from_secs(5);
+        assert!(tokio::time::timeout(limit, &mut wait).await.is_ok());
+        assert!(!sentinel.exists());
+    }
+
+    #[tokio::test]
     async fn cosmic_comp_command_and_wayland_socket_discovery_work() {
         let cfg = SessionConfig {
             cosmic_comp_bin: "/nix/store/abc-cosmic-comp/bin/cosmic-comp".to_string(),
@@ -2121,7 +2154,7 @@ mod tests {
                 "--noerrdialogs",
                 "--disable-infobars",
                 "--disable-session-crashed-bubble",
-                "--disable-features=TranslateUI",
+                "--disable-features=Translate,TranslateUI",
                 "--check-for-update-interval=31536000",
                 "--autoplay-policy=no-user-gesture-required",
                 "http://127.0.0.1:4319",
