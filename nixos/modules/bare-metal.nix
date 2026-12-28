@@ -767,6 +767,7 @@ in
         auth     substack     login
         account  include      login
         password substack     login
+        ${config.minos.bootSplash.handoffPamRule}
         session  include      login
       '';
     };

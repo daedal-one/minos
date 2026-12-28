@@ -1,0 +1,45 @@
+Read the clock once per animation frame.
+
+MAX evaluates its arguments twice. When the process is held up between the two reads of the
+clock, the first passes the comparison and the second yields a negative delay, on which
+ply_event_loop_watch_for_timeout aborts the daemon ("seconds > 0.0").
+
+--- a/src/libply-splash-graphics/ply-animation.c
++++ b/src/libply-splash-graphics/ply-animation.c
+@@ -179,8 +179,8 @@
+                                            animation->now - animation->start_time);
+ 
+         sleep_time = 1.0 / FRAMES_PER_SECOND;
+-        sleep_time = MAX (sleep_time - (ply_get_timestamp () - animation->now),
+-                          0.005);
++        sleep_time -= ply_get_timestamp () - animation->now;
++        sleep_time = MAX (sleep_time, 0.005);
+ 
+         if (!should_continue) {
+                 if (animation->stop_trigger != NULL) {
+--- a/src/libply-splash-graphics/ply-throbber.c
++++ b/src/libply-splash-graphics/ply-throbber.c
+@@ -191,8 +191,8 @@
+                                            throbber->now - throbber->start_time);
+ 
+         sleep_time = 1.0 / FRAMES_PER_SECOND;
+-        sleep_time = MAX (sleep_time - (ply_get_timestamp () - throbber->now),
+-                          0.005);
++        sleep_time -= ply_get_timestamp () - throbber->now;
++        sleep_time = MAX (sleep_time, 0.005);
+ 
+         if (!should_continue) {
+                 throbber->is_stopped = true;
+--- a/src/plugins/splash/fade-throbber/plugin.c
++++ b/src/plugins/splash/fade-throbber/plugin.c
+@@ -638,8 +638,8 @@
+ #endif
+ 
+         sleep_time = 1.0 / FRAMES_PER_SECOND;
+-        sleep_time = MAX (sleep_time - (ply_get_timestamp () - plugin->now),
+-                          0.005);
++        sleep_time -= ply_get_timestamp () - plugin->now;
++        sleep_time = MAX (sleep_time, 0.005);
+ 
+         ply_event_loop_watch_for_timeout (plugin->loop,
+                                           sleep_time,

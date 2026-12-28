@@ -1,0 +1,26 @@
+Cancel the redraw timer when the splash is freed.
+
+Only ply_boot_splash_hide cancels it, which "quit --retain-splash" skips. The timer then runs on
+freed memory while the daemon exits.
+
+--- a/src/libply-splash-core/ply-boot-splash.c
++++ b/src/libply-splash-core/ply-boot-splash.c
+@@ -82,6 +82,7 @@
+ (*get_plugin_interface_function_t) (void);
+ 
+ static void ply_boot_splash_update_progress (ply_boot_splash_t *splash);
++static void on_new_frame (ply_boot_splash_t *splash);
+ static void ply_boot_splash_detach_from_event_loop (ply_boot_splash_t *splash);
+ 
+ ply_boot_splash_t *
+@@ -407,6 +408,10 @@
+                 return;
+ 
+         if (splash->loop != NULL) {
++                ply_event_loop_stop_watching_for_timeout (splash->loop,
++                                                          (ply_event_loop_timeout_handler_t)
++                                                          on_new_frame, splash);
++
+                 if (splash->plugin_interface->on_boot_progress != NULL) {
+                         ply_event_loop_stop_watching_for_timeout (splash->loop,
+                                                                   (ply_event_loop_timeout_handler_t)
