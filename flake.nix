@@ -332,6 +332,9 @@
         {
           inherit (uxpPkgs) uxp-agent uxp-fsd uxp-rds uxp-guest-gateway uxp-keyd;
           uxp-boot = (mkCrate pkgs "uxp-boot").overrideAttrs (old: {
+            # zstd-sys links the system zstd under nixpkgs' Rust builder.
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.pkg-config ];
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.openssl
               pkgs.efitools

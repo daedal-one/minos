@@ -10,6 +10,7 @@ pub mod initrd;
 pub mod install;
 pub mod kargs;
 pub mod machine;
+pub mod patch;
 pub mod persist;
 pub mod release;
 pub mod repo;

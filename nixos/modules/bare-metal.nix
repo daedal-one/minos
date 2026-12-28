@@ -258,6 +258,17 @@ in
 
     boot.initrd.systemd.storePaths = cfg.publisherPublicKeys;
 
+    # Compress in independent blocks cut at content boundaries, so a small change to the initrd
+    # leaves most of the compressed file, and therefore the update download, unchanged.
+    boot.initrd.compressor = "zstd";
+    boot.initrd.compressorArgs = [
+      "-19"
+      "-T4"
+      "--rsyncable"
+      "-B512K"
+      "--zstd=ovlog=1"
+    ];
+
     # Cap TPM 2.0 PCR 7 before cryptsetup or any rescue/emergency shell runs when booted with
     # `minos.rescue=1`, invalidating TPM2 PCR 7 auto-unlock regardless of bootloader PCR 11.
     boot.initrd.systemd.services.minos-rescue-cap-tpm2 = {
