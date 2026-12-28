@@ -201,7 +201,9 @@ let
 
           python3 ${../patches/apply-libcosmic-hud.py} "$vendor_dir" ${../patches/libcosmic_hud_bridge.rs}
           if [ "$name" = "cosmic-settings" ]; then
-            python3 ${../patches/apply-cosmic-settings-minos.py} "$app_dir" ${../patches/cosmic_settings_minos_page.rs}
+            python3 ${../patches/apply-cosmic-settings-minos.py} "$app_dir" ${../patches/cosmic_settings_minos_page.rs} \
+              ${../patches/cosmic_settings_fingerprints.rs} ${../patches/cosmic-settings-i18n} \
+              ${../patches/cosmic_settings_homed.rs}
           fi
           mkdir -p "$app_dir/.cargo"
           sed "s|@vendor@|$vendor_dir|g" "$vendor_dir/.cargo/config.toml" > "$app_dir/.cargo/config.toml"
