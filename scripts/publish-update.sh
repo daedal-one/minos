@@ -91,6 +91,15 @@ if [ ! -f "$PUBLISHER_DIR/publisher.seed" ]; then
   "$MINOS_REPO/scripts/generate-keys.sh" "$PUBLISHER_DIR"
 fi
 
+# An image refuses updates signed with a key that it does not know, so a release signed with such a
+# key would be the last one that its computers accept.
+if ! cat "$MINOS_REPO"/nixos/keys/*.pub | grep -qxF -- "$(cat "$PUBLISHER_DIR/publisher.pub")"; then
+  echo "Error: $PUBLISHER_DIR/publisher.pub is not in $MINOS_REPO/nixos/keys, so this image would refuse later updates." >&2
+  echo "To build MinOS with your own key, replace nixos/keys/minos-publisher.pub with it." >&2
+  echo "To change the key of installed computers, see \"Changing the key\" in docs/minos-command.md." >&2
+  exit 1
+fi
+
 if [ "$(uname -s)" != "Linux" ] && [ -z "$REMOTE_HOST" ]; then
   REMOTE_HOST="${MINOS_REMOTE_HOST:-carlo@dsh-dev}"
 fi

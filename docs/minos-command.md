@@ -45,7 +45,7 @@ One list says where things come from and who may sign them. The updater, `minos 
 - **Keys count only for their own repository**, and only for what it `provides`. `minos repo add` shows the fingerprint of the key and asks. It never grants `system`, whatever the repository says of itself; that takes an explicit `--system`, for people who build their own MinOS.
 - **Extensions come from the same list.** If two repositories offer a name, the user has to write `<repository>/<name>`. An enabled extension stays with its repository: the initrd checks it with the keys of that one, and no longer loads it when the repository is removed.
 
-Set the address of MinOS's server with `minos.updates.sources`, and its key with `minos.updates.publisherPublicKeys`.
+Set the address of MinOS's server with `minos.updates.sources`. The bare-metal image trusts every public key in `nixos/keys/` (`minos.updates.publisherPublicKeys`), and `publish-update.sh` refuses to sign with any other. To build MinOS with your own key, replace the file there.
 
 ### Publishing
 
@@ -56,9 +56,9 @@ A repository is a folder of static files, for any HTTPS server.
 
 ### Changing the key
 
-1. Release generation N, signed with the old key, whose list holds the old and the new key.
+1. Add the new public key to `nixos/keys/` and release generation N, signed with the old key.
 2. Sign N+1 with the new key.
-3. Drop the old key from the list, in N+1 or later.
+3. Remove the old key from `nixos/keys/`, in N+1 or later.
 
 A computer that was off during step 1 cannot verify N+1. The repository therefore also keeps the newest release signed with each key (`channels/<arch>/<channel>.<key>.json`): that computer finds N there, and N+1 after it has started N. Do not delete the files of N.
 

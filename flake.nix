@@ -247,7 +247,11 @@
         system:
         nixpkgs.lib.nixosSystem {
           inherit system;
-          modules = [ (import ./nixos/profiles/bare-metal.nix { inherit self; }) ];
+          modules = [
+            (import ./nixos/profiles/bare-metal.nix { inherit self; })
+            # The image trusts every key in this folder. The tests sign with keys of their own.
+            { minos.updates.publisherPublicKeys = nixpkgs.lib.filesystem.listFilesRecursive ./nixos/keys; }
+          ];
         };
 
       mkReleaseArtifacts =
