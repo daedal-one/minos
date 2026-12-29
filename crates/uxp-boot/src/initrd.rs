@@ -1,11 +1,11 @@
 //! Initrd store mounting (`uxp-boot initrd-mount`) and root-storage CAS daemon (`@uxp-casd`).
 
 #[cfg(target_os = "linux")]
-use crate::repositories::{Provides, Repositories};
 use crate::cas_fuse::CasResolver;
 use crate::cmdline::{BootCmdline, PROC_CMDLINE_PATH, parse_cmdline_file};
 use crate::erofs::validate_erofs_superblock;
 use crate::release::{BootAuthorization, PUBKEY_LEN, RollbackWatermark, SignedRelease};
+use crate::repositories::{Provides, Repositories};
 use crate::{BootError, atomic_write_bytes, decode_hex_32, encode_hex, ensure_state_layout};
 use std::fs;
 use std::path::{Path, PathBuf};
