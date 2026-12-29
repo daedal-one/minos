@@ -19,6 +19,10 @@ Bare-metal images (and the HVF VM) ship:
 - **ArtCraft apps:** PhotoCraft, VectorCraft, WordCraft and PdfCraft, built from the `daedal-one/*` `cosmic-minos` forks pinned in `flake.lock` (`minos.craftApps`; compiled at image build time).
 - AgentShell starts the same per-user services as COSMIC (`/uxp` mount, portals, `minosd`), but no XDG autostart entries. Its `mpv` cannot play web URLs (no yt-dlp).
 - **COSMIC Store** with Flatpak and Flathub (`minos.appStore`). Users in `wheel` install without a password prompt on their local session; others need an administrator. On bare metal, installed apps persist on the state partition and are not reverted by an OS rollback; in the VMs they are lost at shutdown.
+- **Everyday command-line tools** (`minos.baseTools`): `git`, `jq`, `rsync`, `vim`, `file`, `tree`, `zip`/`unzip`, `htop`, `lsof`, `strace`, `killall`, `dig`, `lspci`, `lsusb`, and man pages. `git` is the minimal build, without `git send-email`, `gitk` and `git svn`.
+- **More tools with mise** (`minos.devTools`): `mise use -g ripgrep node@24` installs tools and runtimes into your home, with no root and no reboot; a project's `mise.toml` selects its own versions. `nix-ld` lets ordinary Linux programs run.
+- **Developer extensions** (`dev-core`, `dev-tracing`, `dev-containers`, `dev-hardware`): compilers and debuggers, rootless Podman and QEMU, and tools for phones and boards, for what mise cannot install. Enable each with `minos ext enable <name>`, then reboot. See `docs/machine-customization.md`, section 4.6.
+- **One command for the system**: `minos` lists what it can do: status, updates, extensions, repositories, kernel arguments, disk. See `docs/minos-command.md`.
 - **Firefox** with enterprise policies (`minos.browser`), default handler for web links. See [Browser policies](docs/system-architecture.md#8-browser-policies-and-applications).
 
 MinOS has no Secret Service keyring (`minos.cosmic.pureRust`): Firefox is unaffected, but Flatpak apps that expect one store logins unprotected inside the encrypted home, or ask to sign in again.
@@ -50,7 +54,7 @@ minos/
 │   ├── uxp-boot/              # Verified initrd mount (@uxp-casd), EROFS/CAS builder, on-device SB & OTA
 │   ├── uxp-mcp-bridge/        # Agent-agnostic, capability-gated MCP gateway over UXP
 │   ├── uxp-clipd/             # UXP clipboard sync daemon
-│   ├── cosmic-applet-uxp/     # Panel applet: fabric peers, AI leases, Profile-U shares & OS updates
+│   ├── cosmic-applet-uxp/     # Panel applet: fabric peers, AI leases & Profile-U shares
 │   └── minos-launcher/        # Unified launcher, HUD, voice entrypoint & first-boot onboarding
 ├── nixos/
 │   ├── modules/               # Declarative NixOS modules (COSMIC, UXP, Craft apps, bare-metal, updates)

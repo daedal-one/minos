@@ -99,6 +99,7 @@ let
     minos-flatpak-state = 13;
     minos-setupd = 16;
     minos-updater = 35;
+    minos-update-install = 35;
   };
   systemLimits = {
     "uxp-agent@" = 22;
@@ -151,12 +152,19 @@ let
     mustnot write .pam_environment
     mustnot write .local/share/applications/probe.desktop
     mustnot write .local/state/nix/probe
+    mustnot write .config/mise/config.toml
+    mustnot write .local/share/mise/shims/probe
+    mustnot write .local/state/mise/trusted-configs/probe
+    mustnot write .cache/mise/probe
+    mustnot write .config/containers/containers.conf
+    mustnot write .local/share/containers/probe
     mustnot ls .var/app
     mustnot ls .local/share/flatpak
     mustnot ls "$XDG_RUNTIME_DIR/minos-mcp"
     mustnot ls "$XDG_RUNTIME_DIR/minos-hud"
     mustnot ls "$XDG_RUNTIME_DIR/minos-apps"
     mustnot ls "$XDG_RUNTIME_DIR/doc"
+    mustnot ls "$XDG_RUNTIME_DIR/podman"
     mustnot mv .config .config.moved
     mustnot mv .local .local.moved
     mustnot mv .local/share .local/share.moved

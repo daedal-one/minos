@@ -24,6 +24,7 @@ use uxp_boot::secure_boot::{
     escrow_hardware_vault_to_uxp_fabric, generate_luks_recovery_key, load_hardware_vault,
     provision_esp_secure_boot, save_hardware_vault,
 };
+use uxp_boot::repositories::{self, Provides, Repositories};
 use uxp_boot::stage::{StageUpdateOptions, stage_update};
 use uxp_boot::tpm_seal::{
     EfiVars, SealFailure, SealOptions, SkipReason, SystemLuks, TransitionKey, check_platform,
@@ -53,7 +54,8 @@ BOOT & LIFECYCLE COMMANDS:
   gc                Garbage-collect unpinned CAS blobs and EROFS images
   machine-config    Restore or sync per-machine /etc config (hostname, localtime, locale, keymap)
   kargs             Manage locally PE-signed .addon.efi kernel parameters (list/append/remove/clear/sync)
-  ext               Manage publisher-signed EROFS system extensions (publish/enable/disable/list/status/activate)
+  ext               Manage publisher-signed EROFS system extensions (publish/info/enable/disable/list/status/activate)
+  repo              Manage where the system and extensions come from (list/add/remove/create)
 
 HYBRID OTA UPDATE COMMANDS:
   check-update    Query LAN UXP peers (/uxp/dev/*/fs/os) and HTTPS channels for updates
@@ -142,6 +144,7 @@ fn run_cli(args: &[String]) -> Result<(), BootError> {
         "machine-config" => cmd_machine_config(&args[1..]),
         "kargs" => cmd_kargs(&args[1..]),
         "ext" => cmd_ext(&args[1..]),
+        "repo" => cmd_repo(&args[1..]),
         other => Err(BootError::Cmdline(format!(
             "unknown command {other:?} (run `uxp-boot --help`)"
         ))),
@@ -181,13 +184,16 @@ fn cmd_initrd_mount(args: &[String]) -> Result<(), BootError> {
                 opts.release_path = Some(PathBuf::from(next_arg(args, &mut i, "--release")?))
             }
             "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
+            "--repositories" => {
+                opts.repositories = PathBuf::from(next_arg(args, &mut i, "--repositories")?)
+            }
             "--upstream" => opts
                 .upstreams
                 .push(next_arg(args, &mut i, "--upstream")?.to_string()),
             "--dry-run" => opts.dry_run = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: uxp-boot initrd-mount [--cmdline PATH] [--sysroot DIR] [--run-dir DIR] [--release FILE] [--pubkey FILE]... [--upstream SRC]... [--dry-run]"
+                    "Usage: uxp-boot initrd-mount [--cmdline PATH] [--sysroot DIR] [--run-dir DIR] [--release FILE] [--pubkey FILE]... [--repositories FILE] [--upstream SRC]... [--dry-run]"
                 );
                 return Ok(());
             }
@@ -547,6 +553,7 @@ fn cmd_check_update(args: &[String]) -> Result<(), BootError> {
     let mut channel = DEFAULT_CHANNEL.to_string();
     let mut arch = current_arch().to_string();
     let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+    let mut image_list: Option<PathBuf> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -566,9 +573,12 @@ fn cmd_check_update(args: &[String]) -> Result<(), BootError> {
             "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
             "--pubkey" => pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?)),
             "--json" => json_out = true,
+            "--repositories" => {
+                image_list = Some(PathBuf::from(next_arg(args, &mut i, "--repositories")?))
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: uxp-boot check-update --pubkey FILE... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--json]"
+                    "Usage: uxp-boot check-update [--repositories FILE] [--pubkey FILE]... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--json]"
                 );
                 return Ok(());
             }
@@ -581,7 +591,14 @@ fn cmd_check_update(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
 
-    let trusted_keys = load_public_keys(&pubkey_paths)?;
+    let mut trusted_keys = load_public_keys(&pubkey_paths)?;
+    if let Some(list) = image_list {
+        let known = Repositories::load(&list, &state_dir.join("persist/current"))?;
+        trusted_keys.extend(known.keys_for(Provides::System));
+        let (fabric, listed) = known.system_sources(uxp_root.as_deref());
+        uxp_root = fabric;
+        sources.extend(listed);
+    }
     let found = check_for_updates(
         &state_dir,
         uxp_root.as_deref(),
@@ -640,6 +657,7 @@ fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
     let mut channel = DEFAULT_CHANNEL.to_string();
     let mut arch = current_arch().to_string();
     let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+    let mut image_list: Option<PathBuf> = None;
     let mut current_generation: Option<u64> = None;
     let mut hydrate_all_blobs = true;
     let mut verify_cached_blobs = false;
@@ -670,9 +688,12 @@ fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
             }
             "--lazy-blobs" => hydrate_all_blobs = false,
             "--verify-cache" => verify_cached_blobs = true,
+            "--repositories" => {
+                image_list = Some(PathBuf::from(next_arg(args, &mut i, "--repositories")?))
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: uxp-boot pull-update --pubkey FILE... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--esp DIR] [--lazy-blobs] [--verify-cache]"
+                    "Usage: uxp-boot pull-update [--repositories FILE] [--pubkey FILE]... [--source URL_OR_DIR]... [--uxp-root /uxp] [--channel stable] [--arch ARCH] [--state DIR] [--esp DIR] [--lazy-blobs] [--verify-cache]"
                 );
                 return Ok(());
             }
@@ -685,7 +706,14 @@ fn cmd_pull_update(args: &[String]) -> Result<(), BootError> {
         i += 1;
     }
 
-    let trusted_keys = load_public_keys(&pubkey_paths)?;
+    let mut trusted_keys = load_public_keys(&pubkey_paths)?;
+    if let Some(list) = image_list {
+        let known = Repositories::load(&list, &state_dir.join("persist/current"))?;
+        trusted_keys.extend(known.keys_for(Provides::System));
+        let (fabric, listed) = known.system_sources(uxp_root.as_deref());
+        uxp_root = fabric;
+        sources.extend(listed);
+    }
     let res = pull_and_stage_update(&PullUpdateOptions {
         state_dir,
         esp_dir,
@@ -1422,10 +1450,206 @@ fn cmd_kargs(args: &[String]) -> Result<(), BootError> {
     }
 }
 
+fn read_json_or_default<T: Default + serde::de::DeserializeOwned>(
+    path: Option<PathBuf>,
+) -> Result<T, BootError> {
+    let Some(path) = path else {
+        return Ok(T::default());
+    };
+    let raw = fs::read(&path).map_err(|e| BootError::io(&path, e))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| BootError::ReleaseFormat(format!("invalid JSON in {}: {e}", path.display())))
+}
+
+fn print_extension(st: &uxp_boot::ext::ExtensionStatement) {
+    let cpu = st
+        .isa_level
+        .map_or(String::new(), |l| format!(" ({})", l.as_str()));
+    println!("{} rev={}", st.name, st.revision);
+    for (label, value) in [
+        ("Summary", st.info.summary.clone()),
+        ("Version", st.info.version.clone()),
+        ("Homepage", st.info.homepage.clone()),
+        ("License", st.info.license.clone()),
+        ("Architecture", format!("{}{cpu}", st.arch)),
+        ("Installed size", format!("{} MB", st.installed_size / 1_000_000)),
+        ("Requires", st.info.requires.join(", ")),
+        ("Commands", st.exports.bin.len().to_string()),
+    ] {
+        if !value.is_empty() {
+            println!("  {label}: {value}");
+        }
+    }
+}
+
+/// Options that say where extensions come from.
+struct ExtensionOptions {
+    state_dir: PathBuf,
+    image_list: PathBuf,
+    uxp_root: PathBuf,
+    arch: String,
+    folder: Option<PathBuf>,
+    pubkey_paths: Vec<PathBuf>,
+}
+
+impl Default for ExtensionOptions {
+    fn default() -> Self {
+        Self {
+            state_dir: DEFAULT_STATE_DIR.into(),
+            image_list: repositories::IMAGE_LIST.into(),
+            uxp_root: "/uxp".into(),
+            arch: current_arch().into(),
+            folder: None,
+            pubkey_paths: Vec::new(),
+        }
+    }
+}
+
+impl ExtensionOptions {
+    /// Takes the option at `i`, if it is one of these.
+    fn parse(&mut self, args: &[String], i: &mut usize) -> Result<bool, BootError> {
+        match args[*i].as_str() {
+            "--state" => self.state_dir = next_arg(args, i, "--state")?.into(),
+            "--repositories" => self.image_list = next_arg(args, i, "--repositories")?.into(),
+            "--uxp-root" => self.uxp_root = next_arg(args, i, "--uxp-root")?.into(),
+            "--arch" => self.arch = next_arg(args, i, "--arch")?.into(),
+            "--repo" => self.folder = Some(next_arg(args, i, "--repo")?.into()),
+            "--pubkey" => self.pubkey_paths.push(next_arg(args, i, "--pubkey")?.into()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The folder given with `--repo`, or every repository that has extensions.
+    fn origins(&self) -> Result<Vec<uxp_boot::ext::ExtensionOrigin>, BootError> {
+        let known = Repositories::load(&self.image_list, &self.state_dir.join("persist/current"))?;
+        if let Some(folder) = &self.folder {
+            let mut keys = load_public_keys(&self.pubkey_paths)?;
+            keys.extend(known.extension_keys(None));
+            return Ok(vec![uxp_boot::ext::ExtensionOrigin::folder(folder, keys)]);
+        }
+        Ok(known
+            .providing(Provides::Extensions)
+            .map(|r| uxp_boot::ext::ExtensionOrigin {
+                repository: Some(r.name.clone()),
+                sources: r.resolve_sources(Some(&self.uxp_root)),
+                keys: known.extension_keys(Some(&r.name)),
+            })
+            .collect())
+    }
+}
+
+fn print_repository(r: &repositories::Repository) -> Result<(), BootError> {
+    let provides: Vec<&str> = r
+        .provides
+        .iter()
+        .map(|p| match p {
+            Provides::System => "system updates",
+            Provides::Extensions => "extensions",
+        })
+        .collect();
+    println!("{}{}", r.name, if r.from_image { " (part of MinOS)" } else { "" });
+    println!("  Provides: {}", provides.join(", "));
+    for s in &r.sources {
+        let own = s == repositories::FABRIC;
+        println!("  Source: {}", if own { "your own devices" } else { s });
+    }
+    for key in r.public_keys()? {
+        println!("  Key: {}", repositories::fingerprint(&key));
+    }
+    Ok(())
+}
+
+fn cmd_repo(args: &[String]) -> Result<(), BootError> {
+    let usage = || {
+        BootError::Cmdline(
+            "usage: uxp-boot repo <list | add ADDRESS [--system] [--yes] | remove NAME | create --repo DIR --name NAME --seed FILE>".into(),
+        )
+    };
+    let action = args.first().map(String::as_str).ok_or_else(usage)?;
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut image_list = PathBuf::from(repositories::IMAGE_LIST);
+    let (mut system, mut yes) = (false, false);
+    let (mut repo_dir, mut name, mut seed_file) = (None, None, None);
+    let mut target: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state_dir = next_arg(args, &mut i, "--state")?.into(),
+            "--repositories" => image_list = next_arg(args, &mut i, "--repositories")?.into(),
+            "--system" => system = true,
+            "--yes" => yes = true,
+            "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
+            "--name" => name = Some(next_arg(args, &mut i, "--name")?.to_string()),
+            "--seed" => seed_file = Some(PathBuf::from(next_arg(args, &mut i, "--seed")?)),
+            other if target.is_none() && !other.starts_with('-') => target = Some(other.into()),
+            _ => return Err(usage()),
+        }
+        i += 1;
+    }
+    let persist = state_dir.join("persist/current");
+    let known = Repositories::load(&image_list, &persist)?;
+    match action {
+        "list" => {
+            for r in &known.0 {
+                print_repository(r)?;
+            }
+        }
+        "add" => {
+            let new = repositories::describe(&target.ok_or_else(usage)?, system)?;
+            print_repository(&new)?;
+            if !yes {
+                use std::io::{BufRead, IsTerminal};
+                let stdin = std::io::stdin();
+                if !stdin.is_terminal() {
+                    return Err(BootError::Cmdline("confirm with --yes".into()));
+                }
+                println!("\nIts software runs with full access to this computer.");
+                println!("Compare the key with the one its publisher shows. Add it? [y/N]");
+                let mut answer = String::new();
+                let _ = stdin.lock().read_line(&mut answer);
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    return Err(BootError::Cmdline("not added".into()));
+                }
+            }
+            repositories::add(&known, &persist, new)?;
+            println!("added");
+        }
+        "remove" => {
+            let name = target.ok_or_else(usage)?;
+            if known.get(&name).is_some_and(|r| r.from_image) {
+                return Err(BootError::Cmdline(format!("{name} is part of MinOS")));
+            }
+            if !repositories::remove(&persist, &name)? {
+                return Err(BootError::Cmdline(format!("there is no repository {name:?}")));
+            }
+            println!("removed {name}; its extensions are not loaded after a restart");
+        }
+        "create" => {
+            let (Some(dir), Some(name), Some(seed)) = (repo_dir, name, seed_file) else {
+                return Err(usage());
+            };
+            let key = uxp_boot::release::public_key_from_seed(&load_publisher_seed(&seed)?);
+            let r = repositories::Repository {
+                name,
+                sources: Vec::new(),
+                provides: [Provides::Extensions].into(),
+                keys: vec![repositories::encode_key(&key)],
+                from_image: false,
+            };
+            r.validate()?;
+            uxp_boot::atomic_write_json(&dir.join(repositories::DESCRIPTION), &r)?;
+            print_repository(&r)?;
+        }
+        _ => return Err(usage()),
+    }
+    Ok(())
+}
+
 fn cmd_ext(args: &[String]) -> Result<(), BootError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(BootError::Cmdline(
-            "usage: uxp-boot ext <publish|enable|disable|list|status|activate> [OPTIONS]".into(),
+            "usage: uxp-boot ext <publish|info|enable|disable|list|status|activate> [OPTIONS]".into(),
         ));
     };
 
@@ -1441,6 +1665,8 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             let mut kernel_uname = String::new();
             let mut os_abi = uxp_boot::ext::DEFAULT_OS_ABI.to_string();
             let mut exports_file: Option<PathBuf> = None;
+            let mut metadata_file: Option<PathBuf> = None;
+            let mut isa_level = None;
             let mut seed_file: Option<PathBuf> = None;
 
             let mut i = 1;
@@ -1478,6 +1704,17 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                     "--exports" => {
                         exports_file = Some(PathBuf::from(next_arg(args, &mut i, "--exports")?))
                     }
+                    "--metadata" => {
+                        metadata_file =
+                            Some(PathBuf::from(next_arg(args, &mut i, "--metadata")?))
+                    }
+                    "--isa-level" => {
+                        isa_level = Some(uxp_boot::ext::IsaLevel::parse(next_arg(
+                            args,
+                            &mut i,
+                            "--isa-level",
+                        )?)?)
+                    }
                     "--seed" => seed_file = Some(PathBuf::from(next_arg(args, &mut i, "--seed")?)),
                     other => {
                         return Err(BootError::Cmdline(format!(
@@ -1500,15 +1737,8 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
 
             let store_paths = read_store_paths_file(&paths_file)?;
             let publisher_seed = load_publisher_seed(&seed_file)?;
-            let exports: uxp_boot::ext::ExtensionExports = match exports_file {
-                Some(p) => {
-                    let raw = fs::read(&p).map_err(|e| BootError::io(&p, e))?;
-                    serde_json::from_slice(&raw).map_err(|e| {
-                        BootError::ReleaseFormat(format!("invalid --exports JSON: {e}"))
-                    })?
-                }
-                None => Default::default(),
-            };
+            let exports = read_json_or_default(exports_file)?;
+            let info = read_json_or_default(metadata_file)?;
             let abi = match os_gen {
                 Some(os_generation) => uxp_boot::ext::ExtensionAbi::Generation {
                     os_generation,
@@ -1524,6 +1754,8 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                 name,
                 revision,
                 arch,
+                isa_level,
+                info,
                 abi,
                 exports,
                 publisher_seed,
@@ -1535,55 +1767,79 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             );
             Ok(())
         }
-        "enable" => {
-            let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
-            let mut repo_dir: Option<PathBuf> = None;
-            let mut name: Option<String> = None;
-            let mut arch = current_arch().to_string();
-            let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+        "enable" | "info" => {
+            let mut from = ExtensionOptions::default();
+            let mut wanted: Option<String> = None;
             let mut allow_downgrade = false;
 
             let mut i = 1;
             while i < args.len() {
-                match args[i].as_str() {
-                    "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
-                    "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
-                    "--arch" => arch = next_arg(args, &mut i, "--arch")?.to_string(),
-                    "--pubkey" => {
-                        pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?))
-                    }
-                    "--allow-downgrade" => allow_downgrade = true,
-                    other if name.is_none() => name = Some(other.to_string()),
-                    other => {
-                        return Err(BootError::Cmdline(format!(
-                            "unknown ext enable argument {other:?}"
-                        )));
+                if !from.parse(args, &mut i)? {
+                    match args[i].as_str() {
+                        "--allow-downgrade" => allow_downgrade = true,
+                        other if wanted.is_none() && !other.starts_with('-') => {
+                            wanted = Some(other.to_string())
+                        }
+                        other => {
+                            return Err(BootError::Cmdline(format!(
+                                "unknown ext {action} argument {other:?}"
+                            )));
+                        }
                     }
                 }
                 i += 1;
             }
-            let name =
-                name.ok_or_else(|| BootError::Cmdline("ext enable requires <name>".into()))?;
-            let repo_dir =
-                repo_dir.ok_or_else(|| BootError::Cmdline("--repo is required".into()))?;
-            if pubkey_paths.is_empty() {
-                let default_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
-                if default_pub.exists() {
-                    pubkey_paths.push(default_pub);
+            let wanted =
+                wanted.ok_or_else(|| BootError::Cmdline(format!("ext {action} requires <name>")))?;
+            let mut origins = from.origins()?;
+            let (repository, name) = match wanted.split_once('/') {
+                Some((repository, name)) => (Some(repository.to_string()), name.to_string()),
+                // An enabled extension stays with its repository.
+                None => (
+                    uxp_boot::ext::load_extensions_config(&from.state_dir)?
+                        .enabled
+                        .into_iter()
+                        .find(|e| e.name == wanted)
+                        .and_then(|e| e.repository),
+                    wanted,
+                ),
+            };
+            if from.folder.is_none()
+                && let Some(repository) = repository
+            {
+                origins.retain(|o| o.repository.as_ref() == Some(&repository));
+                if origins.is_empty() {
+                    return Err(BootError::Cmdline(format!(
+                        "there is no repository {repository:?} with extensions (see `minos repo list`)"
+                    )));
                 }
             }
-            let trusted_keys = load_public_keys(&pubkey_paths)?;
-            let signed = uxp_boot::ext::enable_extension_from_repo(
-                &state_dir,
-                &repo_dir,
+            let cpu = uxp_boot::ext::current_isa_level();
+            let (origin, found) = uxp_boot::ext::locate_extension(&origins, &name, &from.arch, cpu)?;
+            if action == "info" {
+                print_extension(&found.statement);
+                if let Some(repository) = &origin.repository {
+                    println!("  Repository: {repository}");
+                }
+                return Ok(());
+            }
+            let signed = uxp_boot::ext::enable_extension(
+                &from.state_dir,
+                origin,
                 &name,
-                &arch,
-                &trusted_keys,
+                &from.arch,
+                cpu,
+                &uxp_boot::ext::load_features(uxp_boot::ext::FEATURES_FILE.as_ref()),
                 allow_downgrade,
             )?;
             println!(
-                "enabled extension {} rev={} (reboot to activate)",
-                signed.statement.name, signed.statement.revision
+                "enabled extension {} rev={}{} (reboot to activate)",
+                signed.statement.name,
+                signed.statement.revision,
+                origin
+                    .repository
+                    .as_ref()
+                    .map_or(String::new(), |r| format!(" from {r}"))
             );
             Ok(())
         }
@@ -1614,25 +1870,58 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             Ok(())
         }
         "list" | "status" => {
-            let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+            let mut from = ExtensionOptions::default();
+            let mut available = action == "list";
             let mut i = 1;
             while i < args.len() {
-                match args[i].as_str() {
-                    "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
-                    other => {
-                        return Err(BootError::Cmdline(format!(
-                            "unknown ext {action} argument {other:?}"
-                        )));
+                if !from.parse(args, &mut i)? {
+                    match args[i].as_str() {
+                        "--enabled" => available = false,
+                        other => {
+                            return Err(BootError::Cmdline(format!(
+                                "unknown ext {action} argument {other:?}"
+                            )));
+                        }
                     }
                 }
                 i += 1;
             }
-            let cfg = uxp_boot::ext::load_extensions_config(&state_dir)?;
+            let cfg = uxp_boot::ext::load_extensions_config(&from.state_dir)?;
             if cfg.enabled.is_empty() {
                 println!("(no system extensions enabled)");
             } else {
                 for e in &cfg.enabled {
-                    println!("{} rev={} cid={}", e.name, e.revision, &e.erofs_cid[..16.min(e.erofs_cid.len())]);
+                    println!(
+                        "{} rev={} cid={}{}",
+                        e.name,
+                        e.revision,
+                        &e.erofs_cid[..16.min(e.erofs_cid.len())],
+                        e.repository
+                            .as_ref()
+                            .map_or(String::new(), |r| format!(" from {r}"))
+                    );
+                }
+            }
+            if available {
+                let cpu = uxp_boot::ext::current_isa_level();
+                for origin in from.origins()? {
+                    let place = origin.repository.clone();
+                    println!("\nAvailable in {}:", place.unwrap_or(origin.sources.join(", ")));
+                    let names = uxp_boot::ext::list_extensions(&origin, &from.arch, cpu);
+                    if names.is_empty() {
+                        println!("(nothing for this computer)");
+                    }
+                    for name in names {
+                        match uxp_boot::ext::find_extension(&origin, &name, &from.arch, cpu) {
+                            Ok(ext) => println!(
+                                "{name} rev={} ({} MB) {}",
+                                ext.statement.revision,
+                                ext.statement.installed_size / 1_000_000,
+                                ext.statement.info.summary
+                            ),
+                            Err(e) => println!("{name} cannot be used: {e}"),
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1645,6 +1934,7 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             let mut udev_rules_dir: Option<PathBuf> = Some(PathBuf::from("/run/udev/rules.d"));
             let mut dbus_policies_dir: Option<PathBuf> = Some(PathBuf::from("/run/dbus-1/system.d"));
             let mut pubkey_paths: Vec<PathBuf> = Vec::new();
+            let mut image_list = PathBuf::from(repositories::IMAGE_LIST);
 
             let mut i = 1;
             while i < args.len() {
@@ -1668,6 +1958,9 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                         dbus_policies_dir =
                             Some(PathBuf::from(next_arg(args, &mut i, "--dbus-policies-dir")?))
                     }
+                    "--repositories" => {
+                        image_list = PathBuf::from(next_arg(args, &mut i, "--repositories")?)
+                    }
                     "--pubkey" => {
                         pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?))
                     }
@@ -1680,17 +1973,12 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                 i += 1;
             }
 
-            if pubkey_paths.is_empty() {
-                let default_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
-                if default_pub.exists() {
-                    pubkey_paths.push(default_pub);
-                }
+            // The initrd has checked each extension against the keys of its own repository.
+            let mut trusted_keys = load_public_keys(&pubkey_paths)?;
+            let known = Repositories::load(&image_list, &state_dir.join("persist/current"))?;
+            for what in [Provides::System, Provides::Extensions] {
+                trusted_keys.extend(known.keys_for(what));
             }
-            let trusted_keys = if pubkey_paths.is_empty() {
-                Vec::new()
-            } else {
-                load_public_keys(&pubkey_paths)?
-            };
             let summary = uxp_boot::ext::activate_from_initrd_record(
                 &active_file,
                 &trusted_keys,
@@ -1709,7 +1997,7 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             Ok(())
         }
         other => Err(BootError::Cmdline(format!(
-            "unknown ext action {other:?}: expected publish, enable, disable, list, status, or activate"
+            "unknown ext action {other:?}: expected publish, info, enable, disable, list, status, or activate"
         ))),
     }
 }

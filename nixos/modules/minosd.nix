@@ -56,6 +56,13 @@ in
       minosdPkg
     ];
 
+    minos.cli.commands.agent = {
+      summary = "Assistant workspaces: list them, send a request, approve an action";
+      arguments = "<command>";
+      run = "${minosdPkg}/bin/minosctl";
+      order = 40;
+    };
+
     systemd.user.services.minosd = {
       description = "MinOS shared session, Bubble, GenUI/MCP Apps, PTY, and UI adaptation daemon";
       wantedBy = [

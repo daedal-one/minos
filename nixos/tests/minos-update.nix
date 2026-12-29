@@ -19,26 +19,12 @@ let
   withKeyService = builtins.pathExists "${self.inputs.uxp}/uxp-fabric-node/crates/keyd";
   trial = import ./selinux-trial.nix { inherit lib pkgs; mode = selinux; };
   system = pkgs.stdenv.hostPlatform.system;
-  uxpBoot = self.packages.${system}.uxp-boot;
-
-  # The bare-metal module installs the first-boot GUI; this test neither runs nor builds it.
-  selfStub = self // {
-    packages = self.packages // {
-      ${system} = self.packages.${system} // {
-        minos-launcher = pkgs.writeShellScriptBin "minos-launcher" "sleep infinity";
-        uxp-agent = null;
-      };
-    };
-    nixosModules = self.nixosModules // {
-      default = import ../modules {
-        self = selfStub;
-        craftInputs = { };
-      };
-    };
+  machine = import ./installed-machine.nix {
+    inherit pkgs self withKeyService;
+    modules = [ trial.module ];
   };
+  inherit (machine) compositor uxpBoot firmware;
 
-  # A compositor as far as the health check can tell: it listens on a Wayland socket.
-  compositor = "${pkgs.systemd}/bin/systemd-socket-activate -l \"$XDG_RUNTIME_DIR/wayland-0\" ${pkgs.coreutils}/bin/sleep infinity";
   # From generation 3 on the greeter's compositor dies a few seconds after it came up.
   greeter =
     generation:
@@ -57,116 +43,47 @@ let
         ''
     );
 
-  installedSystem =
-    generation:
-    import (pkgs.path + "/nixos/lib/eval-config.nix") {
-      inherit system;
-      modules = [
-        (import ../profiles/bare-metal.nix { self = selfStub; })
-        (pkgs.path + "/nixos/modules/testing/test-instrumentation.nix")
-        trial.module
-        {
-          minos.cosmic.enable = false;
-          minos.approvalScreen.enable = withKeyService;
-          minos.keyService.enable = withKeyService;
-          minos.craftApps.enable = false;
-          minos.agentShell.enable = false;
-          minos.appStore.enable = false;
-          minos.browser.enable = false;
-          minos.uxp.enable = false;
-          minos.uxp.fabric.enable = false;
-          minos.uxp.voice.enable = false;
-          hardware.enableRedistributableFirmware = false;
-          hardware.graphics.enable = false;
-          minos.bootSplash.enable = false;
-          hardware.bluetooth.enable = false;
-          services.pipewire.enable = false;
-          services.upower.enable = false;
-          services.power-profiles-daemon.enable = false;
-          # greetd brings these; they would only make every release bigger.
-          services.graphical-desktop.enable = lib.mkForce false;
-          services.speechd.enable = lib.mkForce false;
-
-          # QEMU's disks and console.
-          boot.initrd.availableKernelModules = [
-            "virtio_pci"
-            "virtio_blk"
-            "virtio_console"
-          ];
-
-          # Test instrumentation gives root an empty password for its console.
-          users.users.root.hashedPasswordFile = lib.mkForce null;
-
-          environment.systemPackages = [
-            pkgs.jq
-            pkgs.socat
-            pkgs.acl
-          ];
-          environment.etc."minos-test-generation".text = "${toString generation}\n";
-
-          # Stand-ins for the greeter and for the first-boot GUI's compositor (no COSMIC here).
-          services.greetd.enable = true;
-          services.greetd.settings.default_session.command = "${greeter generation}";
-          nixpkgs.overlays = [
-            (_: _: {
-              cosmic-comp = pkgs.writeShellScriptBin "cosmic-comp" "exec ${compositor}";
-            })
-          ];
-          minos.bareMetal.bootHealthTimeoutSec = 90;
-        }
-        # Generations 3 and 4 are bad updates: the greeter crash-loops.
-        (lib.mkIf (generation >= 3) {
-          systemd.services.greetd = {
-            startLimitIntervalSec = 0;
-            serviceConfig = {
-              Restart = lib.mkForce "always";
-              RestartSec = 1;
-            };
-          };
-        })
-        # Generation 3 writes state, and its second boot never reaches a verdict.
-        (lib.mkIf (generation == 3) {
-          systemd.services.minos-test-attempts = {
-            requiredBy = [ "boot-complete.target" ];
-            before = [
-              "minos-boot-check.service"
-              "boot-complete.target"
-            ];
-            serviceConfig.Type = "oneshot";
-            script = ''
-              cd /var/lib/uxp
-              echo from-gen3 > state-file
-              echo attempt >> gen3-only
-              sync
-              [ "$(wc -l < gen3-only)" != 2 ] || exec sleep infinity
-            '';
-          };
-        })
-        # Generation 4 additionally fails in the initrd the first time.
-        (lib.mkIf (generation == 4) {
-          boot.initrd.systemd.services.uxp-boot.serviceConfig.ExecStartPre =
-            "/bin/sh -c 'test -e /sysroot/mnt/state/initrd-failed-once || { touch /sysroot/mnt/state/initrd-failed-once; sync; exit 1; }'";
-        })
-      ];
-    };
-
   release =
     generation:
-    let
-      inherit (installedSystem generation) config;
-    in
-    import ../lib/release-builder.nix {
-      inherit pkgs lib uxpBoot generation;
-      # Test instrumentation makes the kernel panic on an initrd failure; boot as shipped instead.
-      bareMetalConfig = config // {
-        boot = config.boot // {
-          kernelParams = lib.filter (
-            p: p != "panic=1" && p != "boot.panic_on_fail"
-          ) config.boot.kernelParams;
+    machine.release generation [
+      {
+        environment.etc."minos-test-generation".text = "${toString generation}\n";
+        services.greetd.settings.default_session.command = "${greeter generation}";
+      }
+      # Generations 3 and 4 are bad updates: the greeter crash-loops.
+      (lib.mkIf (generation >= 3) {
+        systemd.services.greetd = {
+          startLimitIntervalSec = 0;
+          serviceConfig = {
+            Restart = lib.mkForce "always";
+            RestartSec = 1;
+          };
         };
-      };
-      keepBlobs = false;
-    };
+      })
+      # Generation 3 writes state, and its second boot never reaches a verdict.
+      (lib.mkIf (generation == 3) {
+        systemd.services.minos-test-attempts = {
+          requiredBy = [ "boot-complete.target" ];
+          before = [
+            "minos-boot-check.service"
+            "boot-complete.target"
+          ];
+          serviceConfig.Type = "oneshot";
+          script = ''
+            cd /var/lib/uxp
+            echo from-gen3 > state-file
+            echo attempt >> gen3-only
+            sync
+            [ "$(wc -l < gen3-only)" != 2 ] || exec sleep infinity
+          '';
+        };
+      })
+      # Generation 4 additionally fails in the initrd the first time.
+      (lib.mkIf (generation == 4) {
+        boot.initrd.systemd.services.uxp-boot.serviceConfig.ExecStartPre =
+          "/bin/sh -c 'test -e /sysroot/mnt/state/initrd-failed-once || { touch /sysroot/mnt/state/initrd-failed-once; sync; exit 1; }'";
+      })
+    ];
   releases = lib.genAttrs [ "1" "2" "3" "4" ] (n: release (lib.toInt n));
 
   # One disk holding the repository as it looked after each publish, plus tampered copies of the
@@ -212,57 +129,22 @@ let
         done
 
         cp -al "$TMPDIR/image/g2" "$TMPDIR/image/bad-signature"
-        head="$TMPDIR/image/bad-signature/channels/${system}/stable.json"
-        jq '.latest_generation = 4 | .release.statement.generation = 4' "$head" > head.json
-        rm "$head"
-        cp head.json "$head"
+        # The head by key too: the updater would take the genuine release from there.
+        for head in "$TMPDIR/image/bad-signature/channels/${system}"/stable*.json; do
+          jq '.latest_generation = 4 | .release.statement.generation = 4' "$head" > head.json
+          rm "$head"
+          cp head.json "$head"
+        done
 
         mkdir -p "$out"
         mksquashfs "$TMPDIR/image" "$out/repo.img" -all-root -comp zstd -processors "$NIX_BUILD_CORES" -no-progress
       '';
 
-  minosInstall =
-    (import (pkgs.path + "/nixos/lib/eval-config.nix") {
-      inherit system;
-      modules = [
-        (import ../profiles/installer.nix {
-          self = selfStub;
-          releaseArtifacts = releases."1";
-        })
-      ];
-    }).config.system.build.minosInstall;
+  minosInstall = machine.minosInstall releases."1";
 
-  firmware = pkgs.OVMFFull;
   # The default one supports Secure Boot too, and starts in Setup Mode.
   firmwareWithoutSecureBoot = pkgs.OVMF.override { secureBoot = false; };
-  # Boots whatever is on the disk `installer` wrote; the node's own NixOS config is unused.
-  installed = ovmf: {
-    virtualisation = {
-      useEFIBoot = true;
-      efi.OVMF = ovmf;
-      directBoot.enable = false;
-      useDefaultFilesystems = false;
-      mountHostNixStore = false;
-      fileSystems."/" = {
-        device = "none";
-        fsType = "tmpfs";
-      };
-      tpm.enable = true;
-      memorySize = 3072;
-      cores = 4;
-      qemu.drives = [
-        {
-          name = "repo";
-          file = "${repoImage}/repo.img";
-          driveExtraOpts = {
-            format = "raw";
-            readonly = "on";
-          };
-          deviceExtraOpts.serial = "repo";
-        }
-      ];
-    };
-  };
+  installed = ovmf: machine.installed { inherit ovmf repoImage; };
 
   # A computer that cannot run MinOS.
   unsupported = virtualisation: {
@@ -276,22 +158,9 @@ in
 pkgs.testers.nixosTest {
   name = "minos-update" + trial.suffix;
 
-  nodes.installer = {
-    virtualisation = {
-      useEFIBoot = true;
-      efi.OVMF = firmware;
-      tpm.enable = true;
-      memorySize = 3072;
-      cores = 4;
-      emptyDiskImages = [ 8192 ];
-    };
-    boot.supportedFilesystems = [
-      "vfat"
-      "xfs"
-      "squashfs"
-    ];
-    boot.kernelModules = [ "dm_crypt" ];
-    environment.systemPackages = [ minosInstall ];
+  nodes.installer = machine.installer {
+    ovmf = firmware;
+    inherit minosInstall;
   };
 
   nodes.noTpm = unsupported { efi.OVMF = firmware; };

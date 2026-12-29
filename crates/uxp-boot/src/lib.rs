@@ -14,6 +14,7 @@ pub mod patch;
 pub mod persist;
 pub mod release;
 pub mod repo;
+pub mod repositories;
 pub mod secure_boot;
 pub mod stage;
 pub mod tpm_seal;

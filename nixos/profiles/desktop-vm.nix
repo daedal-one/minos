@@ -54,7 +54,6 @@ in
     self.packages.${system}.uxp-mcp-bridge
     self.packages.${system}.minos-launcher
     self.packages.${system}.cosmic-applet-uxp
-    jq
   ];
 
   virtualisation = {

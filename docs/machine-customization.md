@@ -71,7 +71,7 @@ Therefore, persisted machine configuration is split into two classes:
 | `/etc/NetworkManager/system-connections` | Existing | Saved Wi-Fi / Ethernet / VPN profiles |
 | `/var/lib/systemd/home` | Existing | `systemd-homed` identities |
 | `/var/lib/bluetooth` | Existing | Paired Bluetooth devices |
-| `/etc/minos` | Machine-local MinOS config | Holds `publisher.pub`, `update-sources.conf`, `firefox-policies.d/`, `kargs.json`, `extensions.json`, and `udev-rules.d/` + `sysctl.d/` drop-ins projected into `/run/udev/rules.d` and `/run/sysctl.d` (never bind-mounted over NixOS's `/etc/udev/rules.d` or `/etc/sysctl.d` symlinks) |
+| `/etc/minos` | Machine-local MinOS config | Holds `publisher.pub`, `repositories.json` (added by the user), `update-sources.conf`, `firefox-policies.d/`, `kargs.json`, `extensions.json`, and `udev-rules.d/` + `sysctl.d/` drop-ins projected into `/run/udev/rules.d` and `/run/sysctl.d` (never bind-mounted over NixOS's `/etc/udev/rules.d` or `/etc/sysctl.d` symlinks) |
 
 #### Class B — Single-file `/etc` config (boot restore + sync-back)
 
@@ -222,7 +222,7 @@ Key properties of this layout:
 - **Zero duplicate blobs:** Extension files live in `/mnt/state/cache/uxp/blobs` alongside base OS
   blobs, deduplicated by BLAKE3 CID and verified on every read by `@uxp-casd`.
 - **Single trust root:** Extensions are signed by the same offline ML-DSA-65 `publisher.pub` key as
-  OS releases (under a distinct domain separator, `minos-os-extension-v1\0`). No separate extension
+  OS releases (under a distinct domain separator, `minos-os-extension-v2\0`). No separate extension
   publisher key is introduced.
 - **Reboot-only, rare-use escape hatch:** All extensions activate strictly on reboot (no live
   hot-attach). They are intended to be rare (e.g., proprietary drivers or unusual hardware/system
@@ -236,7 +236,7 @@ alongside OS releases:
 ```text
 ~/UXP-Shared/os/
 ├── extensions/
-│   └── x86_64-linux/
+│   └── x86_64-linux/                    # also x86_64-linux-v3/ and any/, see 4.7
 │       └── <name>/
 │           ├── latest.json              # ExtensionHead (points to active revision/gen)
 │           └── rev-<R>.json             # ML-DSA-65 SignedExtension
@@ -251,7 +251,7 @@ alongside OS releases:
 #### `ExtensionStatement` & `SignedExtension`
 
 Signed by the OS Release Publisher's ML-DSA-65 key with domain separator
-`b"minos-os-extension-v1\0"`:
+`b"minos-os-extension-v2\0"`:
 
 ```json
 {
@@ -259,6 +259,15 @@ Signed by the OS Release Publisher's ML-DSA-65 key with domain separator
     "name": "nvidia",
     "revision": 12,
     "arch": "x86_64-linux",
+    "isa_level": null,
+    "info": {
+      "version": "580.95",
+      "summary": "NVIDIA graphics driver",
+      "homepage": "https://www.nvidia.com",
+      "license": "LicenseRef-unfreeRedistributable",
+      "requires": []
+    },
+    "installed_size": 1200000000,
     "erofs_cid": "<64-hex BLAKE3 of ext.erofs>",
     "abi": {
       "kind": "generation",
@@ -279,7 +288,8 @@ Signed by the OS Release Publisher's ML-DSA-65 key with domain separator
       "firmware": "/nix/store/...-nvidia-firmware/lib/firmware",
       "opengl_driver": "/nix/store/...-nvidia-x11",
       "dbus_policies": [],
-      "desktop_entries": []
+      "desktop_entries": [],
+      "man": []
     },
     "timestamp": 1766670000
   },
@@ -311,6 +321,7 @@ mutable `/` or `/nix/store`):
 | `udev_rules` | `/run/udev/rules.d/<rule>` | Read natively by `systemd-udevd` |
 | `dbus_policies` | `/run/dbus-1/system.d/<conf>` | Included by `dbus-broker` / `dbus` |
 | `desktop_entries` | `/run/minos-ext/share/applications/` | Included in `XDG_DATA_DIRS` |
+| `man` | `/run/minos-ext/share/man/<section>/` | `man` finds it next to `/run/minos-ext/bin` |
 | `firmware` | `/run/minos-ext/firmware` | Registered via `firmware_class.path` or initrd firmware search path |
 | `kernel_modules` | `/run/minos-ext/modules/<uname>` | Merged into module search path before `systemd-modules-load.service` |
 | `opengl_driver` | `/run/opengl-driver-ext` (or merged into `/run/opengl-driver`) | Consumed by Mesa / EGL / Vulkan ICD loader |
@@ -332,12 +343,14 @@ belonging to the verified extension manifest (no path traversal, no symlinks int
     ]
   }
   ```
-- **CLI (`minos-ext`, requires `sudo`):**
-  - `minos-ext list` — list available extensions on the UXP fabric and enabled/active state.
-  - `sudo minos-ext enable <name>` — fetch `SignedExtension` + `ext.erofs` + missing CAS blobs,
+- **CLI** (`minos ext`; changes ask for `sudo`). Extensions come from the repositories in
+  [minos-command.md](./minos-command.md), section 2; `--repo <dir>` uses a folder instead.
+  - `minos ext list` — list enabled extensions, and those the repositories have for this computer.
+  - `minos ext info <name>` — show what an extension is, before enabling it.
+  - `minos ext enable <name>` — fetch `SignedExtension` + `ext.erofs` + missing CAS blobs,
     verify ML-DSA-65 signature and `erofs_cid`, pin blobs, record in `extensions.json`. Takes
     effect on next reboot (reboot-only, matching the OS update model).
-  - `sudo minos-ext disable <name>` — remove from `extensions.json` (unmounted on next reboot;
+  - `minos ext disable <name>` — remove from `extensions.json` (unmounted on next reboot;
     blobs eligible for GC once unpinned).
   - `minos-ext status` — show mounted extensions, skipped extensions (e.g. ABI mismatch), and
     exported units/binaries.
@@ -371,6 +384,54 @@ belonging to the verified extension manifest (no path traversal, no symlinks int
   `/run/current-system/sw/bin` ahead of `/run/minos-ext/bin` ensures extensions cannot silently
   replace core binaries.
 
+### 4.6 Developer Extensions
+
+Defined in `nixos/lib/dev-extensions.nix`; each is published and enabled on its own. They hold what
+[mise](https://mise.jdx.dev) cannot install, or what needs device rules. Language runtimes and
+single-binary tools stay with mise.
+
+| Extension | Contents | Installed size (x86_64) |
+|---|---|---|
+| `dev-core` | GCC, make, autotools, pkg-config, headers of common libraries, gdb, valgrind, perf, rr, tcpdump, tshark, nmap | 1.3 GB |
+| `dev-tracing` | bpftrace, which brings LLVM and Clang | 2.0 GB |
+| `dev-containers` | Podman, Buildah, Skopeo, Distrobox, QEMU/KVM, virtiofsd | 1.9 GB |
+| `dev-hardware` | adb, fastboot, OpenOCD, probe-rs, esptool, avrdude, dfu-util, flashrom, picocom, and udev rules | 468 MB |
+
+```bash
+nix build .#dev-core
+./scripts/publish-extension.sh --name dev-core --revision 1 \
+  --bundle result
+```
+
+- **Rootless containers** also need the base image (`minos.containers`, on by default on the
+  desktop): `/etc/containers`, and 65536 subordinate IDs for every UID that systemd-homed can
+  assign. The IDs lie in the range that homed maps unchanged into home directories.
+- **Compiled programs** link to libraries in this extension, so they can stop working after an
+  update. Build software for other machines in a container.
+- **Man pages** are in the extension whose tools they describe, so they match the installed version.
+  They add under 5 MB in all.
+- **Packet capture, perf and bpftrace** need `sudo`: an extension cannot give a program capabilities.
+
+### 4.7 Extension Metadata
+
+| Field | Example | Checked |
+|---|---|---|
+| `arch` | `x86_64-linux`, `aarch64-linux` or `any` | `any` is for data only (documentation, firmware, fonts). It cannot export commands, units, kernel modules or graphics drivers, and publishing refuses it if a file is an x86 or 64-bit ARM program |
+| `isa_level` (optional) | `x86-64-v3` | Against the CPU when enabling, and again in the initrd, because the disk can move to another computer. On an older CPU the extension is skipped and the reason logged, as for an ABI mismatch. ARM has no such agreed levels |
+| `installed_size` | `1300000000` | Shown only. Enabling compares the files that are still missing with the free space |
+| `info.requires` | `["containers"]` | Against `/etc/minos-features`, which lists the image's `minos.features`, when enabling. These are not other extensions: there is no dependency solver |
+| `info.version`, `summary`, `homepage`, `license` | `Compilers and debuggers` | Shown only; `revision` decides what is newer |
+
+**Several builds of one extension** keep one name and live side by side:
+`extensions/x86_64-linux/<name>/`, `extensions/x86_64-linux-v3/<name>/` and `extensions/any/<name>/`.
+`minos ext enable <name>` takes the newest revision that this computer can run and, among builds of
+the same revision, the one for the highest CPU level.
+
+**Signature.** It covers the whole statement as JSON, and a statement with an unknown field is
+refused: a client that ignored a new requirement could mount something the machine cannot run. The
+signature domain changed to `minos-os-extension-v2\0` with this format. No v1 extension was ever
+published, so v1 is not supported.
+
 ---
 
 ## 5. Settled Decisions & Pre-Implementation Verification
@@ -382,7 +443,7 @@ belonging to the verified extension manifest (no path traversal, no symlinks int
 - **Extensions lifecycle:** Strictly reboot-only (no hot-attach), treated as an exceptional escape
   hatch rather than everyday package management.
 - **Extension signing:** Reuses the existing `publisher.pub` ML-DSA-65 key with domain separator
-  `minos-os-extension-v1\0`.
+  `minos-os-extension-v2\0`.
 
 ### Pre-implementation verification item
 - **`systemd-stub` `.extra.d` + boot-counting suffix:** Verify on the pinned `pkgs.systemd`
@@ -408,7 +469,7 @@ belonging to the verified extension manifest (no path traversal, no symlinks int
    - Add VM test verifying allowed kargs take effect on normal boot, denied kargs are rejected,
      and `minos-rescue.efi` ignores local addons.
 3. **Spec 3 — System extensions (`minos-ext`)**
-   - Add `ExtensionStatement` / `SignedExtension` (`minos-os-extension-v1\0`) and multi-lowerdir
+   - Add `ExtensionStatement` / `SignedExtension` (`minos-os-extension-v2\0`) and multi-lowerdir
      `/nix/store` mount support to `uxp-boot`.
    - Add `scripts/publish-extension.sh` + Nix builder helper (`nixos/lib/extension-builder.nix`).
    - Add `minos-ext-generator` (systemd generator + `/run/minos-ext` projection) and `minos-ext` CLI,

@@ -108,7 +108,6 @@ in
     self.packages.${system}.minos-launcher
     self.packages.${system}.cosmic-applet-uxp
     self.packages.${system}.uxp-clipd
-    jq
   ];
 
   system.stateVersion = "26.05";

@@ -291,11 +291,49 @@ fn permission_was_denied(""",
     users_mod.write_text(head + "            Dialog::UpdatePassword(user) => {\n" + dialog)
 
 
+def add_updates_page(root: pathlib.Path, page_rs: pathlib.Path) -> None:
+    """System > Updates (`cosmic-settings updates`)."""
+    src = root / "cosmic-settings/src"
+    shutil.copyfile(page_rs, src / "pages/system/updates.rs")
+    for path, old, new in [
+        ("pages/system/mod.rs", "pub mod info;\n", "pub mod info;\npub mod updates;\n"),
+        (
+            "pages/system/mod.rs",
+            '        #[cfg(feature = "page-about")]\n        {',
+            "        page = page.sub_page::<updates::Page>();\n\n"
+            '        #[cfg(feature = "page-about")]\n        {',
+        ),
+        (
+            "pages/mod.rs",
+            "    Minos(minos::Message),\n",
+            "    Minos(minos::Message),\n    Updates(system::updates::Message),\n",
+        ),
+        ("main.rs", "    Minos,\n", "    Minos,\n    /// Updates of MinOS\n    Updates,\n"),
+        (
+            "app.rs",
+            "            PageCommands::System => ",
+            "            PageCommands::Updates => self.pages.page_id::<system::updates::Page>(),\n"
+            "            PageCommands::System => ",
+        ),
+        (
+            "app.rs",
+            "                crate::pages::Message::Minos(message) => {",
+            "                crate::pages::Message::Updates(message) => {\n"
+            "                    if let Some(page) = self.pages.page_mut::<system::updates::Page>() {\n"
+            "                        return page.update(message).map(Into::into);\n"
+            "                    }\n"
+            "                }\n"
+            "                crate::pages::Message::Minos(message) => {",
+        ),
+    ]:
+        patch_once(src / path, old, new, new)
+
+
 def main() -> int:
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 7:
         print(
             "usage: apply-cosmic-settings-minos.py <cosmic_settings_app_dir> <cosmic_settings_minos_page.rs>"
-            " <cosmic_settings_fingerprints.rs> <i18n_dir> <cosmic_settings_homed.rs>",
+            " <cosmic_settings_fingerprints.rs> <i18n_dir> <cosmic_settings_homed.rs> <cosmic_settings_updates_page.rs>",
             file=sys.stderr,
         )
         return 2
@@ -375,6 +413,9 @@ def main() -> int:
     )
     list_homed_accounts(root)
     change_homed_password(root, pathlib.Path(sys.argv[5]))
+
+    # 7. System > Updates
+    add_updates_page(root, pathlib.Path(sys.argv[6]))
 
     print(f"cosmic-settings-minos: embedded MinOS & UXP page in {root}")
     return 0

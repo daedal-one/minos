@@ -341,6 +341,13 @@
               pkgs.sbsigntool
             ];
           });
+          # Developer system extensions, ready for scripts/publish-extension.sh.
+          inherit (import ./nixos/lib/dev-extensions.nix { inherit pkgs; })
+            dev-core
+            dev-tracing
+            dev-containers
+            dev-hardware
+            ;
           minos-installer = mkCrate pkgs "minos-installer";
           bare-metal-erofs = release.erofsBundle;
           bare-metal-uki = release.uki;
@@ -583,12 +590,25 @@
         approval-screen = import ./nixos/tests/approval-screen {
           inherit pkgs self;
         };
+        extensions-reboot = import ./nixos/tests/extensions-reboot.nix {
+          inherit pkgs self;
+        };
+        minos-repositories = import ./nixos/tests/repositories.nix {
+          inherit pkgs self;
+        };
+        rootless-podman = import ./nixos/tests/rootless-podman.nix {
+          inherit pkgs self;
+        };
         key-service = import ./nixos/tests/key-service.nix {
           inherit pkgs self;
         };
         service-sandbox = import ./nixos/tests/service-sandbox.nix {
           inherit pkgs self;
         };
+        updates-desktop = import ./nixos/tests/updates-desktop.nix {
+          inherit pkgs self;
+        };
+        minos-cli = import ./nixos/tests/minos-cli.nix { inherit pkgs; };
         login-scripts = pkgs.runCommand "minos-login-scripts" { } ''
           bash ${./nixos}/tests/login-scripts.sh
           touch $out

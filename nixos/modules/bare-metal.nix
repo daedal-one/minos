@@ -256,7 +256,7 @@ in
     # systemd-initrd TPM2 + LUKS2 crypttab policy (`tpm2-device=auto` reads the PCR 7 mask from the LUKS2 token).
     boot.initrd.systemd.tpm2.enable = cfg.tpm2AutoUnlock;
 
-    boot.initrd.systemd.storePaths = cfg.publisherPublicKeys;
+    boot.initrd.systemd.storePaths = cfg.publisherPublicKeys ++ [ config.minos.repositoriesFile ];
 
     # Compress in independent blocks cut at content boundaries, so a small change to the initrd
     # leaves most of the compressed file, and therefore the update download, unchanged.
@@ -505,6 +505,8 @@ in
             "/sysroot"
             "--run-dir"
             "/run/uxp"
+            "--repositories"
+            config.minos.repositoriesFile
           ]
           ++ lib.optional (cfg.publisherPublicKeys != [ ]) pubkeyArgs
         );
@@ -783,6 +785,16 @@ in
       serviceConfig = {
         ExecStartPre = [ "+${selectGreetdConfig}" ];
         ExecStart = lib.mkForce "${config.services.greetd.package}/bin/greetd --config /run/minos-greetd.toml";
+      };
+    };
+
+    minos.cli.commands.disk = {
+      summary = "Recovery key and automatic unlocking of the encrypted disk";
+      order = 50;
+      actions.reseal = {
+        summary = "Make the disk unlock by itself again, after a firmware change";
+        run = "${resealTpm2Bin}/bin/minos-reseal-tpm2";
+        root = true;
       };
     };
 

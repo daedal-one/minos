@@ -1,6 +1,7 @@
 //! Initrd store mounting (`uxp-boot initrd-mount`) and root-storage CAS daemon (`@uxp-casd`).
 
 #[cfg(target_os = "linux")]
+use crate::repositories::{Provides, Repositories};
 use crate::cas_fuse::CasResolver;
 use crate::cmdline::{BootCmdline, PROC_CMDLINE_PATH, parse_cmdline_file};
 use crate::erofs::validate_erofs_superblock;
@@ -32,6 +33,8 @@ pub struct InitrdMountOptions {
     pub run_dir: PathBuf,
     pub release_path: Option<PathBuf>,
     pub trusted_keys: Vec<[u8; PUBKEY_LEN]>,
+    /// The list of repositories in this image.
+    pub repositories: PathBuf,
     pub upstreams: Vec<String>,
     pub dry_run: bool,
     pub now: u64,
@@ -45,6 +48,7 @@ impl Default for InitrdMountOptions {
             run_dir: PathBuf::from(DEFAULT_RUN_DIR),
             release_path: None,
             trusted_keys: Vec::new(),
+            repositories: crate::repositories::IMAGE_LIST.into(),
             upstreams: Vec::new(),
             dry_run: false,
             now: 0,
@@ -195,13 +199,10 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         .as_deref()
         .unwrap_or(persist_current.as_path());
 
+    // The image's list comes with this initrd, so it always holds the keys of this generation.
+    let repositories = Repositories::load(&opts.repositories, effective_persist)?;
     let mut effective_keys = opts.trusted_keys.clone();
-    if effective_keys.is_empty() {
-        let persisted_pub = effective_persist.join("etc/minos/publisher.pub");
-        if let Some(loaded) = load_trusted_persisted_pubkeys(&persisted_pub) {
-            effective_keys = loaded;
-        }
-    }
+    effective_keys.extend(repositories.keys_for(Provides::System));
     let authorization = wm.authorize_boot(
         &effective_cmdline,
         remote_release.as_ref(),
@@ -231,7 +232,11 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         cmdline.generation,
         kernel_uname.as_deref(),
         crate::ext::DEFAULT_OS_ABI,
-        &effective_keys,
+        crate::ext::current_isa_level(),
+        &|repository| match repository {
+            None => effective_keys.clone(),
+            Some(_) => repositories.extension_keys(repository),
+        },
     );
     let mut extension_erofs = Vec::with_capacity(resolved_exts.len());
     let mut lower_layers = vec![os_erofs_mount_dir.display().to_string()];
@@ -336,16 +341,18 @@ fn validate_mount_path_component(label: &str, path: &Path) -> Result<(), BootErr
     Ok(())
 }
 
-/// Load `persist/current/etc/minos/publisher.pub` only if it is a regular, non-symlink file with
-/// safe ownership/permissions (and NEVER fall back to mutable `cache/uxp/publisher.pub`).
-fn load_trusted_persisted_pubkeys(persisted_pub: &Path) -> Option<Vec<[u8; PUBKEY_LEN]>> {
-    let meta = fs::symlink_metadata(persisted_pub).ok()?;
+/// Whether a file that decides what is trusted (`publisher.pub`, `repositories.json`) is a regular,
+/// non-symlink file that only root can write.
+pub(crate) fn is_safely_owned(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
     if !meta.file_type().is_file() {
         tracing::warn!(
-            path = %persisted_pub.display(),
-            "ignoring non-regular persisted publisher.pub"
+            path = %path.display(),
+            "ignoring non-regular trust file"
         );
-        return None;
+        return false;
     }
     #[cfg(unix)]
     {
@@ -355,24 +362,24 @@ fn load_trusted_persisted_pubkeys(persisted_pub: &Path) -> Option<Vec<[u8; PUBKE
         if euid == 0 {
             if meta.uid() != 0 || (mode & 0o022) != 0 {
                 tracing::warn!(
-                    path = %persisted_pub.display(),
+                    path = %path.display(),
                     uid = meta.uid(),
                     mode = format_args!("{mode:o}"),
-                    "ignoring persisted publisher.pub not strictly root-owned"
+                    "ignoring trust file not strictly root-owned"
                 );
-                return None;
+                return false;
             }
         } else if (meta.uid() != 0 && meta.uid() != euid) || (mode & 0o002) != 0 {
             tracing::warn!(
-                path = %persisted_pub.display(),
+                path = %path.display(),
                 uid = meta.uid(),
                 mode = format_args!("{mode:o}"),
-                "ignoring world-writable or foreign-owned persisted publisher.pub"
+                "ignoring world-writable or foreign-owned trust file"
             );
-            return None;
+            return false;
         }
     }
-    crate::release::load_public_keys(&[persisted_pub.to_path_buf()]).ok()
+    true
 }
 
 fn load_candidate_release(
@@ -1000,6 +1007,7 @@ mod tests {
             run_dir: run_dir.clone(),
             release_path: None,
             trusted_keys: vec![],
+            repositories: PathBuf::new(),
             upstreams: vec![],
             dry_run: true,
             now: 3000,
@@ -1087,6 +1095,8 @@ mod tests {
             name: "demo".into(),
             revision: 1,
             arch: "x86_64-linux".into(),
+            isa_level: None,
+            info: Default::default(),
             abi: crate::ext::ExtensionAbi::Userspace {
                 os_abi: crate::ext::DEFAULT_OS_ABI.into(),
             },
@@ -1095,8 +1105,16 @@ mod tests {
             timestamp: 1000,
         })
         .unwrap();
-        crate::ext::enable_extension_from_repo(&state, &repo, "demo", "x86_64-linux", &[pk], false)
-            .unwrap();
+        crate::ext::enable_extension(
+            &state,
+            &crate::ext::ExtensionOrigin::folder(&repo, vec![pk]),
+            "demo",
+            "x86_64-linux",
+            None,
+            &Default::default(),
+            false,
+        )
+        .unwrap();
 
         fs::write(
             &cmdline_file,
@@ -1226,6 +1244,7 @@ mod tests {
             run_dir: run_dir.clone(),
             release_path: Some(rel_path.clone()),
             trusted_keys: vec![],
+            repositories: PathBuf::new(),
             upstreams: vec![],
             dry_run: true,
             now: 1000,
@@ -1244,6 +1263,7 @@ mod tests {
             run_dir: run_dir.clone(),
             release_path: Some(rel_path),
             trusted_keys: vec![],
+            repositories: PathBuf::new(),
             upstreams: vec![],
             dry_run: true,
             now: 1000,

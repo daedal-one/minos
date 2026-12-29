@@ -257,7 +257,7 @@ Updates are distributed directly over your personal UXP fabric (`~/UXP-Shared/os
    ```bash
    ./scripts/publish-update.sh --gen 2 --remote carlo@dsh-dev
    ```
-   Paired MinOS machines discover the new generation automatically over `uxp-agent.sock` / `/uxp` (`minos-updater.timer` or **Check & Update** in `cosmic-applet-uxp`), verify the OS Release Publisher's `ML-DSA-65` signature, delta-fetch only changed CAS blobs, reflink-checkpoint `/persist/gen-<N>`, locally PE-sign the UKI with their own `db.key`, and stage `/boot/EFI/Linux/minos-gen<N+1>+3.efi` for atomic activation on next reboot.
+   Paired MinOS machines discover the new generation automatically over `uxp-agent.sock` / `/uxp` (`minos-updater.timer` or **Settings > System > Updates**), verify the OS Release Publisher's `ML-DSA-65` signature, delta-fetch only changed CAS blobs, reflink-checkpoint `/persist/gen-<N>`, locally PE-sign the UKI with their own `db.key`, and stage `/boot/EFI/Linux/minos-gen<N+1>+3.efi` for atomic activation on next reboot.
 
 ---
 

@@ -17,7 +17,6 @@ pub enum AppletMessage {
     CreateDropBox { ttl_secs: u64 },
     CreateReadOnlyShare { rid: String, ttl_secs: u64 },
     RevokeGuest(String),
-    TriggerOsUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +47,6 @@ pub struct PopupSections {
     pub active_lease_rows: Vec<String>,
     pub peer_rows: Vec<String>,
     pub guest_rows: Vec<String>,
-    pub os_status_line: String,
-    pub hardware_trust_line: Option<String>,
 }
 
 /// Humanize internal lease principals (such as `minos-bubble:<workspace>:<harness>`) and tool
@@ -281,9 +278,6 @@ pub fn update<C: ControlTransport>(
         AppletMessage::RevokeGuest(token_id) => {
             model.revoke_guest_share(&token_id);
         }
-        AppletMessage::TriggerOsUpdate => {
-            let _ = model.trigger_os_update_pull();
-        }
     }
     Ok(())
 }
@@ -334,25 +328,6 @@ pub fn render_sections(model: &AppletModel) -> PopupSections {
         .map(|g| format!("{} -> {}", g.token_id, g.oob_uri))
         .collect();
 
-    let os_status_line = match (
-        model.current_os_generation,
-        model.staged_os_generation,
-        model.pending_os_generation,
-    ) {
-        (Some(cur), Some(staged), _) if staged != cur => {
-            format!("Gen {cur} · Staged Gen {staged} (Reboot)")
-        }
-        (Some(cur), _, Some(next)) if next != cur => {
-            format!("Gen {cur} · Gen {next} available")
-        }
-        (Some(cur), _, _) => format!("Gen {cur} (Up to date)"),
-        (None, Some(staged), _) => format!("Staged Gen {staged} (Reboot)"),
-        _ => match &model.os_update_note {
-            Some(note) => note.clone(),
-            None => "Local generation".into(),
-        },
-    };
-
     PopupSections {
         pill: model.pill(),
         fabric_subtitle,
@@ -361,8 +336,6 @@ pub fn render_sections(model: &AppletModel) -> PopupSections {
         active_lease_rows,
         peer_rows,
         guest_rows,
-        os_status_line,
-        hardware_trust_line: model.hardware_trust_line.clone(),
     }
 }
 

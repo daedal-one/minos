@@ -44,7 +44,6 @@ pub struct UxpApplet {
     model: AppletModel,
     control: ControlClient,
     uxp_root: PathBuf,
-    updating_os: bool,
     refreshing: bool,
     consent_note: Option<String>,
     /// Device key whose "Shared" or "Request…" drawer is open.
@@ -107,8 +106,6 @@ pub enum Message {
     CreateDropBox,
     CreatePublicReadOnly,
     RevokeGuest(String),
-    CheckOsUpdate,
-    OsUpdateDone(Result<String, String>),
     OpenPath(PathBuf),
     OpenSettings,
 }
@@ -605,27 +602,6 @@ fn render_scrollable_body<'a>(
         ));
     }
 
-    sys_card = sys_card.push(divider::horizontal::light());
-
-    let os_title = format!("MinOS · {}", sections.os_status_line);
-    let os_caption = match (&state.model.os_update_note, &sections.hardware_trust_line) {
-        (Some(note), _) => display_text(note, 96),
-        (None, Some(hw)) => hw.clone(),
-        (None, None) => "Atomic generation updates".into(),
-    };
-    let update_label = if state.updating_os {
-        "Checking…"
-    } else {
-        "Update"
-    };
-    let mut update_btn = button::standard(update_label);
-    if !state.updating_os {
-        update_btn = update_btn.on_press(Message::CheckOsUpdate);
-    }
-    sys_card = sys_card.push(split_row(
-        title_with_caption(os_title, os_caption),
-        update_btn,
-    ));
     body = body.push(card_box(sys_card));
 
     scrollable(padded_control(body)).into()
@@ -760,7 +736,6 @@ impl cosmic::Application for UxpApplet {
             model,
             control,
             uxp_root,
-            updating_os: false,
             refreshing: false,
             consent_note: None,
             grants_open: None,
@@ -1160,30 +1135,6 @@ impl cosmic::Application for UxpApplet {
             }
             Message::RevokeGuest(token_id) => {
                 self.model.revoke_guest_share(&token_id);
-            }
-            Message::CheckOsUpdate => {
-                if self.updating_os {
-                    return Task::none();
-                }
-                self.updating_os = true;
-                self.model.os_update_note = Some("Checking & staging updates…".into());
-                return cosmic::task::future(async move {
-                    let res = tokio::task::spawn_blocking(|| {
-                        let mut tmp_model = AppletModel::new();
-                        tmp_model.trigger_os_update_pull()
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
-                    cosmic::Action::App(Message::OsUpdateDone(res))
-                });
-            }
-            Message::OsUpdateDone(res) => {
-                self.updating_os = false;
-                match res {
-                    Ok(msg) => self.model.os_update_note = Some(msg),
-                    Err(e) => self.model.os_update_note = Some(format!("Update check: {e}")),
-                }
-                return self.spawn_refresh_task();
             }
             Message::OpenPath(path) => {
                 let _ = std::fs::create_dir_all(&path);

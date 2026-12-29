@@ -6,12 +6,15 @@
 #   ./scripts/publish-extension.sh \
 #     --name tailscale \
 #     --revision 1 \
-#     --paths-file /path/to/store-paths \
-#     [--exports /path/to/exports.json] \
+#     --bundle /path/to/bundle \
+#     [--isa-level x86-64-v3] \
 #     [--os-generation 42 --kernel-uname 6.12.7] \
 #     [--os-abi 26.05] \
 #     [--repo ~/UXP-Shared/os] \
 #     [--seed ~/.config/uxp/os-publisher/publisher.seed]
+#
+# A bundle is what nixos/lib/extension-builder.nix builds, e.g. `nix build .#dev-core`. Without one,
+# pass --paths-file and, if needed, --exports and --metadata. `--arch any` is for data only.
 set -euo pipefail
 
 REPO_DIR="${HOME}/UXP-Shared/os"
@@ -23,6 +26,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)
       REPO_DIR="$2"
+      shift 2
+      ;;
+    --bundle)
+      EXTRA_ARGS+=(--paths-file "$2/store-paths" --exports "$2/exports.json" --metadata "$2/metadata.json")
       shift 2
       ;;
     --seed)

@@ -203,7 +203,7 @@ let
           if [ "$name" = "cosmic-settings" ]; then
             python3 ${../patches/apply-cosmic-settings-minos.py} "$app_dir" ${../patches/cosmic_settings_minos_page.rs} \
               ${../patches/cosmic_settings_fingerprints.rs} ${../patches/cosmic-settings-i18n} \
-              ${../patches/cosmic_settings_homed.rs}
+              ${../patches/cosmic_settings_homed.rs} ${../patches/cosmic_settings_updates_page.rs}
           fi
           mkdir -p "$app_dir/.cargo"
           sed "s|@vendor@|$vendor_dir|g" "$vendor_dir/.cargo/config.toml" > "$app_dir/.cargo/config.toml"
