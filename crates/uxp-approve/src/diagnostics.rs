@@ -1025,12 +1025,18 @@ fn execute_recovery_action(action: RecoveryAction) -> (bool, String) {
         }
         RecoveryAction::RestartGraphicalSession => {
             // Always back to the login screen, so that a broken session can be left for another
-            // one. The greeter restarts too: it may be what hangs.
-            if let Some(id) = &seat.session_id {
-                end_session(id);
-            }
+            // one. greetd shows it by itself once the session is gone, and hangs if it is stopped
+            // meanwhile. Without a session, the login screen may be what hangs. Nothing here waits
+            // for greetd: it waits for its terminal, which stays locked until this console closes.
+            let verb = match &seat.session_id {
+                Some(id) => {
+                    end_session(id);
+                    "start"
+                }
+                None => "restart",
+            };
             match Command::new("systemctl")
-                .args(["restart", "greetd.service"])
+                .args([verb, "--no-block", "greetd.service"])
                 .status()
             {
                 Ok(st) if st.success() => (true, "Returning to the login screen.".into()),
