@@ -28,14 +28,23 @@ in
       cmake
       pkg-config
       perl
+      rustPlatform.bindgenHook
+    ];
+    buildInputs = with pkgs; [
+      alsa-lib
+      pipewire
     ];
     cargoBuildFlags = [
       "-p"
       "uxp-fabric-agent"
+      "--features"
+      "pipewire"
     ];
     cargoTestFlags = [
       "-p"
       "uxp-fabric-agent"
+      "--features"
+      "pipewire"
     ];
     postPatch = ''
       rm -rf target ../uxp-core/target
