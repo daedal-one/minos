@@ -3,7 +3,10 @@
 //!
 //! Security & reliability invariants:
 //! - Signed by the same offline ML-DSA-65 `publisher.pub` key as OS releases under distinct
-//!   domain separator `minos-os-extension-v1\0`.
+//!   domain separator `minos-os-extension-v2\0`. The signature covers the whole statement, and a
+//!   statement with an unknown field is refused, so a client never ignores a requirement.
+//! - `arch: any` is for data only: no commands, units, kernel modules, drivers or programs.
+//! - The CPU level is checked on enable and again at boot (the disk can move to another computer).
 //! - Cached per `(name, erofs_cid)` so revision N and revision N+1 coexist for coordinated
 //!   updates and rollback.
 //! - Anti-downgrade on both publish (`latest.json` monotonic) and enable (`revision >= current`).
@@ -30,19 +33,123 @@ use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-pub const EXTENSION_DOMAIN: &[u8] = b"minos-os-extension-v1\0";
+pub const EXTENSION_DOMAIN: &[u8] = b"minos-os-extension-v2\0";
 pub const EXTENSIONS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_OS_ABI: &str = "26.05";
+/// `arch` of an extension that runs nothing and so fits every machine.
+pub const ARCH_ANY: &str = "any";
+/// Features the base image declares (`minos.features`), one per line, for `requires`.
+pub const FEATURES_FILE: &str = "/etc/minos-features";
 pub const ACTIVE_EXTENSIONS_FILENAME: &str = "active-extensions.json";
 
 const ALLOWED_UNIT_SUFFIXES: &[&str] = &[
     ".service", ".socket", ".timer", ".path", ".target", ".mount",
 ];
 
+/// x86-64 microarchitecture level (psABI), lowest first. ARM has no such agreed levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum IsaLevel {
+    #[serde(rename = "x86-64-v2")]
+    X86_64V2,
+    #[serde(rename = "x86-64-v3")]
+    X86_64V3,
+    #[serde(rename = "x86-64-v4")]
+    X86_64V4,
+}
+
+impl IsaLevel {
+    const ALL: [Self; 3] = [Self::X86_64V2, Self::X86_64V3, Self::X86_64V4];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64V2 => "x86-64-v2",
+            Self::X86_64V3 => "x86-64-v3",
+            Self::X86_64V4 => "x86-64-v4",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, BootError> {
+        Self::ALL
+            .into_iter()
+            .find(|l| l.as_str() == raw)
+            .ok_or_else(|| {
+                BootError::ReleaseFormat(format!(
+                    "unknown ISA level {raw:?}: expected x86-64-v2, x86-64-v3 or x86-64-v4"
+                ))
+            })
+    }
+}
+
+/// The highest level this CPU supports, or `None` for baseline x86-64 and other architectures.
+pub fn current_isa_level() -> Option<IsaLevel> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! has {
+            ($($f:tt),+) => { $(std::arch::is_x86_feature_detected!($f))&&+ };
+        }
+        if !has!("cmpxchg16b", "popcnt", "sse3", "ssse3", "sse4.1", "sse4.2") {
+            None
+        } else if !has!("avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "lzcnt", "movbe") {
+            Some(IsaLevel::X86_64V2)
+        } else if !has!("avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl") {
+            Some(IsaLevel::X86_64V3)
+        } else {
+            Some(IsaLevel::X86_64V4)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+/// Repository directory of one build: `x86_64-linux`, `x86_64-linux-v3` or `any`.
+fn repo_arch_dir(arch: &str, isa_level: Option<IsaLevel>) -> String {
+    match isa_level {
+        Some(level) => format!("{arch}{}", level.as_str().trim_start_matches("x86-64")),
+        None => arch.to_string(),
+    }
+}
+
+/// What a person sees when choosing an extension, and what the base image must provide.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionInfo {
+    /// Shown only; `revision` decides which build is newer.
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub homepage: String,
+    /// SPDX expression.
+    #[serde(default)]
+    pub license: String,
+    /// Features of the base image, not other extensions: there is no dependency solver.
+    #[serde(default)]
+    pub requires: Vec<String>,
+}
+
+impl ExtensionInfo {
+    /// These strings are printed on a terminal: refuse control characters and essays.
+    fn validate(&self) -> Result<(), BootError> {
+        for text in [&self.version, &self.summary, &self.homepage, &self.license]
+            .into_iter()
+            .chain(&self.requires)
+        {
+            if text.len() > 1024 || text.chars().any(char::is_control) {
+                return Err(BootError::ReleaseFormat(format!(
+                    "extension metadata {text:?} is too long or contains control characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExtensionAbi {
     /// Strictly pinned to an OS generation & kernel version (required for kmods / GPU drivers).
     Generation {
@@ -54,6 +161,7 @@ pub enum ExtensionAbi {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionExports {
     #[serde(default)]
     pub bin: Vec<String>,
@@ -68,6 +176,9 @@ pub struct ExtensionExports {
     pub dbus_policies: Vec<String>,
     #[serde(default)]
     pub desktop_entries: Vec<String>,
+    /// Manual pages, each in its section directory (`.../man1/gcc.1.gz`).
+    #[serde(default)]
+    pub man: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,11 +199,20 @@ impl ExtensionExports {
             .chain(&self.udev_rules)
             .chain(&self.dbus_policies)
             .chain(&self.desktop_entries)
+            .chain(&self.man)
             .chain(self.firmware.iter())
             .chain(self.kernel_modules.iter())
             .chain(self.opengl_driver.iter())
         {
             validate_store_export_path(p, owned_store_basenames)?;
+        }
+
+        for page in &self.man {
+            if man_section_dir(Path::new(page)).is_none() {
+                return Err(BootError::ReleaseFormat(format!(
+                    "man export {page:?} must be a file in a section directory such as man1"
+                )));
+            }
         }
 
         let mut declared_unit_names = BTreeSet::new();
@@ -125,6 +245,13 @@ impl ExtensionExports {
 
         Ok(())
     }
+}
+
+/// The section directory (`man1`, `man3p`) that holds a manual page.
+fn man_section_dir(page: &Path) -> Option<&str> {
+    let dir = page.parent()?.file_name()?.to_str()?;
+    let section = dir.strip_prefix("man")?;
+    (!section.is_empty() && section.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(dir)
 }
 
 pub fn validate_extension_name(name: &str) -> Result<(), BootError> {
@@ -204,10 +331,19 @@ pub fn current_kernel_uname() -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionStatement {
     pub name: String,
     pub revision: u64,
+    /// `x86_64-linux`, `aarch64-linux`, or `any` for data only.
     pub arch: String,
+    /// The CPU level the programs need, if more than the baseline of `arch`.
+    #[serde(default)]
+    pub isa_level: Option<IsaLevel>,
+    #[serde(default)]
+    pub info: ExtensionInfo,
+    /// Bytes of all files when installed.
+    pub installed_size: u64,
     #[serde(with = "hex32_serde")]
     pub erofs_cid: [u8; 32],
     pub abi: ExtensionAbi,
@@ -220,31 +356,83 @@ pub struct ExtensionStatement {
 }
 
 impl ExtensionStatement {
-    /// Canonical domain-separated bytes signed by the ML-DSA-65 OS Release Publisher key.
+    /// Domain-separated bytes signed by the ML-DSA-65 OS Release Publisher key: the whole
+    /// statement as JSON, whose field order is that of the struct.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, BootError> {
-        let mut buf = Vec::with_capacity(EXTENSION_DOMAIN.len() + 256);
-        buf.extend_from_slice(EXTENSION_DOMAIN);
-        push_len_prefixed(&mut buf, self.name.as_bytes());
-        buf.extend_from_slice(&self.revision.to_be_bytes());
-        push_len_prefixed(&mut buf, self.arch.as_bytes());
-        buf.extend_from_slice(&self.erofs_cid);
-        let abi_json = serde_json::to_vec(&self.abi)
-            .map_err(|e| BootError::ReleaseFormat(format!("serialize extension abi: {e}")))?;
-        push_len_prefixed(&mut buf, &abi_json);
-        let store_paths_json = serde_json::to_vec(&self.store_paths)
-            .map_err(|e| BootError::ReleaseFormat(format!("serialize extension store_paths: {e}")))?;
-        push_len_prefixed(&mut buf, &store_paths_json);
-        let exports_json = serde_json::to_vec(&self.exports)
-            .map_err(|e| BootError::ReleaseFormat(format!("serialize extension exports: {e}")))?;
-        push_len_prefixed(&mut buf, &exports_json);
-        buf.extend_from_slice(&self.timestamp.to_be_bytes());
+        let mut buf = EXTENSION_DOMAIN.to_vec();
+        serde_json::to_writer(&mut buf, self)
+            .map_err(|e| BootError::ReleaseFormat(format!("serialize extension statement: {e}")))?;
         Ok(buf)
+    }
+
+    /// Everything that must hold for a statement to be signed or accepted.
+    pub fn validate(&self) -> Result<(), BootError> {
+        validate_extension_name(&self.name)?;
+        self.info.validate()?;
+        self.exports.validate_paths(&self.store_paths)?;
+        if self.isa_level.is_some() && !self.arch.starts_with("x86_64-") {
+            return Err(BootError::ReleaseFormat(format!(
+                "an x86-64 ISA level does not apply to arch {:?}",
+                self.arch
+            )));
+        }
+        let e = &self.exports;
+        if self.arch == ARCH_ANY
+            && !(e.bin.is_empty()
+                && e.systemd_units.is_empty()
+                && e.kernel_modules.is_none()
+                && e.opengl_driver.is_none())
+        {
+            return Err(BootError::ReleaseFormat(
+                "an extension for any architecture cannot export commands, units, kernel modules \
+                 or graphics drivers"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The reason this CPU cannot run the extension, if any.
+    pub fn cpu_mismatch(&self, cpu: Option<IsaLevel>) -> Option<String> {
+        let needed = self.isa_level?;
+        (cpu < Some(needed)).then(|| {
+            format!(
+                "it needs a CPU with {}, and this one has {}",
+                needed.as_str(),
+                cpu.map_or("less than x86-64-v2", IsaLevel::as_str)
+            )
+        })
     }
 }
 
-fn push_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
+/// Refuse programs for PCs and ARM computers in an extension for any architecture. ELF files for
+/// other processors are allowed: firmware often is one.
+fn reject_native_programs(dir: &Path) -> Result<(), BootError> {
+    const EM_386: u16 = 3;
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+
+    let meta = fs::symlink_metadata(dir).map_err(|e| BootError::io(dir, e))?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(dir).map_err(|e| BootError::io(dir, e))? {
+            reject_native_programs(&entry.map_err(|e| BootError::io(dir, e))?.path())?;
+        }
+    } else if meta.is_file() {
+        let mut head = [0u8; 20];
+        let mut file = fs::File::open(dir).map_err(|e| BootError::io(dir, e))?;
+        if meta.len() >= 20 {
+            file.read_exact(&mut head)
+                .map_err(|e| BootError::io(dir, e))?;
+        }
+        let machine = u16::from_le_bytes([head[18], head[19]]);
+        if head.starts_with(b"\x7fELF") && [EM_386, EM_X86_64, EM_AARCH64].contains(&machine) {
+            return Err(BootError::ReleaseFormat(format!(
+                "{} is a program for one architecture; the extension cannot be for any",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,10 +449,7 @@ impl SignedExtension {
         if trusted_keys.is_empty() {
             return Err(BootError::InvalidSignature);
         }
-        validate_extension_name(&self.statement.name)?;
-        self.statement
-            .exports
-            .validate_paths(&self.statement.store_paths)?;
+        self.statement.validate()?;
 
         let sig_raw = B64_URL
             .decode(self.signature.trim().trim_end_matches('='))
@@ -296,8 +481,7 @@ pub fn sign_extension(
     statement: ExtensionStatement,
     seed: &[u8; SEED_LEN],
 ) -> Result<SignedExtension, BootError> {
-    validate_extension_name(&statement.name)?;
-    statement.exports.validate_paths(&statement.store_paths)?;
+    statement.validate()?;
 
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
     let mut rnd = [0u8; 32];
@@ -315,7 +499,7 @@ pub fn sign_extension(
     })
 }
 
-/// Repo pointer (`extensions/<arch>/<name>/latest.json`).
+/// Repo pointer (`extensions/<arch>[-v<level>]/<name>/latest.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionHead {
     pub name: String,
@@ -419,6 +603,8 @@ pub struct PublishExtensionOptions {
     pub name: String,
     pub revision: u64,
     pub arch: String,
+    pub isa_level: Option<IsaLevel>,
+    pub info: ExtensionInfo,
     pub abi: ExtensionAbi,
     pub exports: ExtensionExports,
     pub publisher_seed: [u8; SEED_LEN],
@@ -445,11 +631,33 @@ pub fn publish_extension(opts: &PublishExtensionOptions) -> Result<PublishExtens
         .iter()
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
         .collect();
-    opts.exports.validate_paths(&owned_store_basenames)?;
+    // Refuse a bad statement before building anything; the image's facts are filled in below.
+    let mut statement = ExtensionStatement {
+        name: opts.name.clone(),
+        revision: opts.revision,
+        arch: opts.arch.clone(),
+        isa_level: opts.isa_level,
+        info: opts.info.clone(),
+        installed_size: 0,
+        erofs_cid: [0; 32],
+        abi: opts.abi.clone(),
+        store_paths: owned_store_basenames,
+        exports: opts.exports.clone(),
+        timestamp: opts.timestamp,
+    };
+    statement.validate()?;
+    if opts.arch == ARCH_ANY {
+        for path in &opts.store_paths {
+            let name = path.file_name().unwrap_or_default();
+            reject_native_programs(&opts.store_root.join(name))?;
+        }
+    }
 
-    let ext_dir = opts
-        .repo_dir
-        .join(format!("extensions/{}/{}", opts.arch, opts.name));
+    let ext_dir = opts.repo_dir.join(format!(
+        "extensions/{}/{}",
+        repo_arch_dir(&opts.arch, opts.isa_level),
+        opts.name
+    ));
     let head_path = ext_dir.join("latest.json");
     if head_path.is_file() {
         let existing_raw = fs::read(&head_path).map_err(|e| BootError::io(&head_path, e))?;
@@ -493,16 +701,8 @@ pub fn publish_extension(opts: &PublishExtensionOptions) -> Result<PublishExtens
         .join(format!("manifests/{erofs_cid_hex}.json"));
     atomic_write_json(&manifest_path, &manifest)?;
 
-    let statement = ExtensionStatement {
-        name: opts.name.clone(),
-        revision: opts.revision,
-        arch: opts.arch.clone(),
-        erofs_cid: built.root_cid,
-        abi: opts.abi.clone(),
-        store_paths: owned_store_basenames,
-        exports: opts.exports.clone(),
-        timestamp: opts.timestamp,
-    };
+    statement.erofs_cid = built.root_cid;
+    statement.installed_size = built.total_logical_bytes;
     let signed = sign_extension(statement, &opts.publisher_seed)?;
 
     let rev_path = ext_dir.join(format!("rev-{}.json", opts.revision));
@@ -526,6 +726,111 @@ pub fn publish_extension(opts: &PublishExtensionOptions) -> Result<PublishExtens
     })
 }
 
+fn free_bytes(dir: &Path) -> Result<u64, BootError> {
+    use std::os::unix::ffi::OsStrExt;
+    fs::create_dir_all(dir).map_err(|e| BootError::io(dir, e))?;
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| BootError::ReleaseFormat(format!("invalid path {dir:?}")))?;
+    // SAFETY: `statvfs` is a plain C struct, and `c_dir` is a NUL-terminated string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_dir.as_ptr(), &mut st) } != 0 {
+        return Err(BootError::io(dir, std::io::Error::last_os_error()));
+    }
+    #[allow(clippy::unnecessary_cast)] // the field types differ between systems
+    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// The builds of an extension that a machine could use, best first.
+fn repo_arch_dirs(arch: &str, cpu: Option<IsaLevel>) -> Vec<(String, Option<IsaLevel>, String)> {
+    let mut dirs = Vec::new();
+    if arch.starts_with("x86_64-") {
+        for level in IsaLevel::ALL.into_iter().rev().filter(|l| Some(*l) <= cpu) {
+            dirs.push((arch.to_string(), Some(level), repo_arch_dir(arch, Some(level))));
+        }
+    }
+    for a in [arch, ARCH_ANY] {
+        dirs.push((a.to_string(), None, a.to_string()));
+    }
+    dirs
+}
+
+/// Find the newest revision of an extension that this machine can run, and among builds of the
+/// same revision the one for the highest CPU level. The signature is verified.
+pub fn find_extension_in_repo(
+    repo_dir: &Path,
+    name: &str,
+    arch: &str,
+    cpu: Option<IsaLevel>,
+    trusted_keys: &[[u8; PUBKEY_LEN]],
+) -> Result<SignedExtension, BootError> {
+    validate_extension_name(name)?;
+    let mut best: Option<SignedExtension> = None;
+    for (build_arch, isa_level, dir) in repo_arch_dirs(arch, cpu) {
+        let head_path = repo_dir.join(format!("extensions/{dir}/{name}/latest.json"));
+        let head_raw = match fs::read(&head_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(BootError::io(&head_path, e)),
+        };
+        let head: ExtensionHead = serde_json::from_slice(&head_raw)
+            .map_err(|e| BootError::ReleaseFormat(format!("invalid ExtensionHead JSON: {e}")))?;
+        let st = &head.extension.statement;
+        if head.name != name
+            || st.name != name
+            || head.latest_revision != st.revision
+            || st.arch != build_arch
+            || st.isa_level != isa_level
+        {
+            return Err(BootError::ReleaseFormat(format!(
+                "{} does not match the extension it contains ({} rev {}, {})",
+                head_path.display(),
+                st.name,
+                st.revision,
+                repo_arch_dir(&st.arch, st.isa_level)
+            )));
+        }
+        head.extension.verify_against_keys(trusted_keys)?;
+        if best
+            .as_ref()
+            .is_none_or(|b| b.statement.revision < head.extension.statement.revision)
+        {
+            best = Some(head.extension);
+        }
+    }
+    best.ok_or_else(|| {
+        BootError::ReleaseFormat(format!(
+            "no extension {name:?} for this computer in {}",
+            repo_dir.display()
+        ))
+    })
+}
+
+/// Names of all extensions in a repository that have a build this machine could use.
+pub fn list_repo_extensions(repo_dir: &Path, arch: &str, cpu: Option<IsaLevel>) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for (_, _, dir) in repo_arch_dirs(arch, cpu) {
+        if let Ok(entries) = fs::read_dir(repo_dir.join("extensions").join(dir)) {
+            names.extend(
+                entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| validate_extension_name(n).is_ok()),
+            );
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// The features the running base image declares; none if the file is missing.
+pub fn load_features(path: &Path) -> BTreeSet<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
 /// Fetch, verify (ML-DSA-65 + anti-downgrade + BLAKE3 EROFS + BLAKE3 CAS blobs), and enable an
 /// extension from a local or mounted UXP fabric repository. Takes effect on next reboot.
 pub fn enable_extension_from_repo(
@@ -533,50 +838,32 @@ pub fn enable_extension_from_repo(
     repo_dir: &Path,
     name: &str,
     arch: &str,
+    cpu: Option<IsaLevel>,
+    features: &BTreeSet<String>,
     trusted_keys: &[[u8; PUBKEY_LEN]],
     allow_downgrade: bool,
 ) -> Result<SignedExtension, BootError> {
-    validate_extension_name(name)?;
-
-    let head_path = repo_dir.join(format!("extensions/{arch}/{name}/latest.json"));
-    let head_raw = fs::read(&head_path).map_err(|e| BootError::io(&head_path, e))?;
-    let head: ExtensionHead = serde_json::from_slice(&head_raw)
-        .map_err(|e| BootError::ReleaseFormat(format!("invalid ExtensionHead JSON: {e}")))?;
-
-    if head.name != name || head.extension.statement.name != name {
+    let extension = find_extension_in_repo(repo_dir, name, arch, cpu, trusted_keys)?;
+    let statement = &extension.statement;
+    if let Some(missing) = statement.info.requires.iter().find(|f| !features.contains(*f)) {
         return Err(BootError::ReleaseFormat(format!(
-            "extension name mismatch: requested {name:?}, got {:?}",
-            head.extension.statement.name
+            "extension {name} needs {missing:?}, which this version of MinOS does not provide"
         )));
     }
-    if head.latest_revision != head.extension.statement.revision {
-        return Err(BootError::ReleaseFormat(format!(
-            "extension head latest_revision ({}) mismatches signed revision ({})",
-            head.latest_revision, head.extension.statement.revision
-        )));
-    }
-    if head.extension.statement.arch != arch {
-        return Err(BootError::ReleaseFormat(format!(
-            "extension arch mismatch: expected {arch:?}, got {:?}",
-            head.extension.statement.arch
-        )));
-    }
-
-    head.extension.verify_against_keys(trusted_keys)?;
 
     // Anti-downgrade against currently enabled revision.
     let mut cfg = load_extensions_config(state_dir)?;
     if !allow_downgrade
         && let Some(existing) = cfg.enabled.iter().find(|e| e.name == name)
-        && head.extension.statement.revision < existing.revision
+        && statement.revision < existing.revision
     {
         return Err(BootError::RollbackRejected {
-            generation: head.extension.statement.revision,
+            generation: statement.revision,
             watermark: existing.revision,
         });
     }
 
-    let erofs_cid = head.extension.statement.erofs_cid;
+    let erofs_cid = statement.erofs_cid;
     let erofs_cid_hex = encode_hex(&erofs_cid);
     let src_erofs = repo_dir.join(format!("images/{erofs_cid_hex}.erofs"));
     let erofs_bytes = fs::read(&src_erofs).map_err(|e| BootError::io(&src_erofs, e))?;
@@ -591,11 +878,27 @@ pub fn enable_extension_from_repo(
     let needed_cids = extract_cas_redirect_cids(&erofs_bytes)?;
     let cas = CasStore::new(state_dir.join("cache/uxp/blobs"));
     let repo_cas = CasStore::new(repo_dir.join("blobs"));
+    let mut missing = Vec::new();
+    let mut missing_bytes = 0;
     for cid_hex in &needed_cids {
         let cid = decode_hex_32(cid_hex)?;
-        if cas.read_verified_blob(&cid).is_ok() {
-            continue;
+        if cas.read_verified_blob(&cid).is_err() {
+            let path = repo_cas.blob_path(cid_hex);
+            missing_bytes += fs::metadata(&path)
+                .map_err(|e| BootError::io(&path, e))?
+                .len();
+            missing.push((cid_hex, cid));
         }
+    }
+    let free = free_bytes(state_dir)?;
+    if missing_bytes > free {
+        return Err(BootError::ReleaseFormat(format!(
+            "not enough disk space for extension {name}: it needs {} MB more and {} MB are free",
+            missing_bytes / 1_000_000,
+            free / 1_000_000
+        )));
+    }
+    for (cid_hex, cid) in missing {
         let blob_bytes = repo_cas.read_verified_blob(&cid)?;
         cas.write_preverified_blob_unsynced(cid_hex, &blob_bytes)?;
     }
@@ -610,19 +913,19 @@ pub fn enable_extension_from_repo(
     )?;
     atomic_write_json(
         &cached_extension_meta_path(state_dir, name, &erofs_cid_hex),
-        &head.extension,
+        &extension,
     )?;
 
     cfg.enabled.retain(|e| e.name != name);
     cfg.enabled.push(EnabledExtensionEntry {
         name: name.to_string(),
-        revision: head.extension.statement.revision,
+        revision: statement.revision,
         erofs_cid: erofs_cid_hex,
     });
     cfg.enabled.sort_by(|a, b| a.name.cmp(&b.name));
     save_extensions_config(state_dir, &cfg)?;
 
-    Ok(head.extension)
+    Ok(extension)
 }
 
 /// Disable an extension in `extensions.json` (unmounted on next reboot).
@@ -648,17 +951,18 @@ pub struct ResolvedExtension {
 }
 
 /// Verify and resolve all enabled extensions from `persist_dir` compatible with
-/// `(booting_gen, kernel_uname, os_abi)`.
+/// `(booting_gen, kernel_uname, os_abi, cpu)`.
 ///
 /// Fails open to the base OS: any extension that is missing, fails ML-DSA-65 or BLAKE3
 /// verification, mismatches the pinned `(revision, erofs_cid)`, or mismatches the booting
-/// generation/kernel ABI is skipped with a warning so a bad extension never strands boot.
+/// generation/kernel ABI or the CPU is skipped with a warning so a bad extension never strands boot.
 pub fn resolve_boot_extensions_from_persist(
     state_dir: &Path,
     persist_dir: &Path,
     booting_gen: u64,
     kernel_uname: Option<&str>,
     os_abi: &str,
+    cpu: Option<IsaLevel>,
     trusted_keys: &[[u8; PUBKEY_LEN]],
 ) -> Vec<ResolvedExtension> {
     let Ok(cfg) = load_extensions_config_from_persist(persist_dir) else {
@@ -697,6 +1001,11 @@ pub fn resolve_boot_extensions_from_persist(
                 name = %entry.name,
                 "skipping extension: cached metadata mismatches pinned (name, revision, erofs_cid)"
             );
+            continue;
+        }
+
+        if let Some(reason) = signed.statement.cpu_mismatch(cpu) {
+            tracing::warn!(name = %entry.name, reason, "skipping extension: unsupported CPU");
             continue;
         }
 
@@ -775,6 +1084,7 @@ pub fn resolve_boot_extensions(
     booting_gen: u64,
     kernel_uname: Option<&str>,
     os_abi: &str,
+    cpu: Option<IsaLevel>,
     trusted_keys: &[[u8; PUBKEY_LEN]],
 ) -> Vec<ResolvedExtension> {
     resolve_boot_extensions_from_persist(
@@ -783,6 +1093,7 @@ pub fn resolve_boot_extensions(
         booting_gen,
         kernel_uname,
         os_abi,
+        cpu,
         trusted_keys,
     )
 }
@@ -867,6 +1178,16 @@ pub fn activate_signed_extensions(
         let desktop_dir = targets.run_ext_dir.join("share/applications");
         for store_path in &exports.desktop_entries {
             if project_symlink(Path::new(store_path), &desktop_dir)? {
+                summary.symlinks_created += 1;
+            }
+        }
+
+        // `man` finds these next to /run/minos-ext/bin.
+        for page in &exports.man {
+            let page = Path::new(page);
+            if let Some(section) = man_section_dir(page)
+                && project_symlink(page, &targets.run_ext_dir.join("share/man").join(section))?
+            {
                 summary.symlinks_created += 1;
             }
         }
@@ -1035,6 +1356,8 @@ mod tests {
             name: "tailscale".into(),
             revision: 2,
             arch: "x86_64-linux".into(),
+            isa_level: None,
+            info: Default::default(),
             abi: ExtensionAbi::Userspace {
                 os_abi: DEFAULT_OS_ABI.into(),
             },
@@ -1054,6 +1377,8 @@ mod tests {
                 name: "tailscale".into(),
                 revision: 1,
                 arch: "x86_64-linux".into(),
+                isa_level: None,
+                info: Default::default(),
                 abi: ExtensionAbi::Userspace {
                     os_abi: DEFAULT_OS_ABI.into(),
                 },
@@ -1067,7 +1392,7 @@ mod tests {
         // Wrong publisher key is rejected.
         let wrong_pk = public_key_from_seed(&[0x99u8; SEED_LEN]);
         assert!(matches!(
-            enable_extension_from_repo(&state, &repo, "tailscale", "x86_64-linux", &[wrong_pk], false),
+            enable_extension_from_repo(&state, &repo, "tailscale", "x86_64-linux", None, &Default::default(), &[wrong_pk], false),
             Err(BootError::InvalidSignature)
         ));
 
@@ -1077,6 +1402,8 @@ mod tests {
             &repo,
             "tailscale",
             "x86_64-linux",
+            None,
+            &Default::default(),
             &[pk],
             false,
         )
@@ -1122,6 +1449,173 @@ mod tests {
         let (pinned_erofs, pinned_blobs) = collect_pinned_extension_objects(&state);
         assert!(pinned_erofs.contains(&pub2.erofs_cid_hex));
         assert!(!pinned_blobs.is_empty());
+    }
+
+    /// A store with one package holding `files`, and options to publish it.
+    fn demo(root: &Path, files: &[(&str, &[u8])]) -> PublishExtensionOptions {
+        let store = root.join("store");
+        let pkg = store.join("00000000000000000000000000000000-demo-1.0");
+        for (file, data) in files {
+            let path = pkg.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        PublishExtensionOptions {
+            repo_dir: root.join("repo"),
+            store_root: store,
+            store_paths: vec![pkg],
+            name: "demo".into(),
+            revision: 1,
+            arch: "x86_64-linux".into(),
+            isa_level: None,
+            info: ExtensionInfo::default(),
+            abi: ExtensionAbi::Userspace {
+                os_abi: DEFAULT_OS_ABI.into(),
+            },
+            exports: ExtensionExports::default(),
+            publisher_seed: [0x5A; SEED_LEN],
+            timestamp: 1000,
+        }
+    }
+
+    fn enable(root: &Path, arch: &str, cpu: Option<IsaLevel>) -> Result<SignedExtension, BootError> {
+        enable_extension_from_repo(
+            &root.join("state"),
+            &root.join("repo"),
+            "demo",
+            arch,
+            cpu,
+            &BTreeSet::from(["containers".to_string()]),
+            &[public_key_from_seed(&[0x5A; SEED_LEN])],
+            false,
+        )
+    }
+
+    #[test]
+    fn picks_the_best_build_for_the_cpu_and_skips_it_at_boot_on_an_older_one() {
+        use IsaLevel::{X86_64V2, X86_64V3, X86_64V4};
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let pk = public_key_from_seed(&[0x5A; SEED_LEN]);
+        let mut opts = demo(root, &[("share/doc/x", b"x")]);
+        let boot = |cpu| {
+            resolve_boot_extensions(&root.join("state"), 1, None, DEFAULT_OS_ABI, cpu, &[pk]).len()
+        };
+
+        opts.isa_level = Some(X86_64V3);
+        publish_extension(&opts).unwrap();
+        assert!(root.join("repo/extensions/x86_64-linux-v3/demo/latest.json").is_file());
+        // Only a v3 build exists.
+        assert!(enable(root, "x86_64-linux", Some(X86_64V2)).is_err());
+        assert!(enable(root, "aarch64-linux", None).is_err());
+        enable(root, "x86_64-linux", Some(X86_64V4)).unwrap();
+        assert_eq!((boot(Some(X86_64V3)), boot(Some(X86_64V2)), boot(None)), (1, 0, 0));
+
+        // Same revision: the higher level wins where it runs, the baseline elsewhere.
+        opts.isa_level = None;
+        publish_extension(&opts).unwrap();
+        let level = |cpu| enable(root, "x86_64-linux", cpu).unwrap().statement.isa_level;
+        assert_eq!(level(Some(X86_64V3)), Some(X86_64V3));
+        assert_eq!(level(Some(X86_64V2)), None);
+        assert_eq!(boot(None), 1);
+
+        // A newer revision wins over a higher level.
+        opts.revision = 2;
+        publish_extension(&opts).unwrap();
+        assert_eq!(level(Some(X86_64V3)), None);
+        assert_eq!(
+            list_repo_extensions(&root.join("repo"), "x86_64-linux", Some(X86_64V3)),
+            ["demo"]
+        );
+
+        // A build copied to the directory of another level is refused.
+        fs::copy(
+            root.join("repo/extensions/x86_64-linux-v3/demo/latest.json"),
+            root.join("repo/extensions/x86_64-linux/demo/latest.json"),
+        )
+        .unwrap();
+        assert!(enable(root, "x86_64-linux", None).is_err());
+    }
+
+    #[test]
+    fn extensions_for_any_architecture_hold_only_data() {
+        let elf = |machine: u16| {
+            let mut f = vec![0u8; 64];
+            f[..4].copy_from_slice(b"\x7fELF");
+            f[18..20].copy_from_slice(&machine.to_le_bytes());
+            f
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut opts = demo(tmp.path(), &[("lib/firmware/dsp.elf", &elf(243)), ("short", b"x")]);
+        opts.arch = ARCH_ANY.into();
+        publish_extension(&opts).unwrap();
+        for arch in ["x86_64-linux", "aarch64-linux"] {
+            assert_eq!(enable(tmp.path(), arch, None).unwrap().statement.arch, ARCH_ANY);
+        }
+
+        opts.isa_level = Some(IsaLevel::X86_64V3);
+        assert!(publish_extension(&opts).is_err());
+        opts.isa_level = None;
+        opts.exports.bin = vec!["/nix/store/00000000000000000000000000000000-demo-1.0/short".into()];
+        assert!(publish_extension(&opts).is_err());
+
+        for machine in [62, 183] {
+            let tmp = TempDir::new().unwrap();
+            let mut opts = demo(tmp.path(), &[("lib/x.so", &elf(machine))]);
+            opts.arch = ARCH_ANY.into();
+            assert!(publish_extension(&opts).is_err());
+        }
+    }
+
+    #[test]
+    fn signature_covers_metadata_and_unknown_fields_are_refused() {
+        let tmp = TempDir::new().unwrap();
+        let mut opts = demo(tmp.path(), &[("share/doc/x", b"x")]);
+        opts.info.requires = vec!["containers".into()];
+        opts.info.summary = "Demo".into();
+        publish_extension(&opts).unwrap();
+        let ext = enable(tmp.path(), "x86_64-linux", None).unwrap();
+        assert_eq!(ext.statement.installed_size, 1);
+
+        let pk = public_key_from_seed(&[0x5A; SEED_LEN]);
+        let mut changed = ext.clone();
+        changed.statement.info.requires.clear();
+        assert!(changed.verify_against_keys(&[pk]).is_err());
+
+        let mut json = serde_json::to_value(&ext).unwrap();
+        json["statement"]["needs_something_new"] = true.into();
+        assert!(serde_json::from_value::<SignedExtension>(json).is_err());
+
+        opts.revision = 2;
+        opts.info.requires = vec!["time-travel".into()];
+        publish_extension(&opts).unwrap();
+        let err = enable(tmp.path(), "x86_64-linux", None).unwrap_err().to_string();
+        assert!(err.contains("time-travel"), "{err}");
+
+        opts.info.summary = "\x1b[2J".into();
+        assert!(publish_extension(&opts).is_err());
+    }
+
+    #[test]
+    fn man_pages_are_projected_by_section() {
+        let tmp = TempDir::new().unwrap();
+        let base = "/nix/store/00000000000000000000000000000000-demo-1.0/share/man";
+        let mut opts = demo(tmp.path(), &[("share/man/man1/demo.1.gz", b"x")]);
+        opts.exports.man = vec![format!("{base}/man1/demo.1.gz")];
+        publish_extension(&opts).unwrap();
+        let ext = enable(tmp.path(), "x86_64-linux", None).unwrap();
+        let run = tmp.path().join("run");
+        let targets = ActivateTargets {
+            run_ext_dir: run.clone(),
+            ..Default::default()
+        };
+        activate_signed_extensions(&[ext], &targets).unwrap();
+        assert!(run.join("share/man/man1/demo.1.gz").is_symlink());
+
+        for bad in ["demo.1.gz", "man/demo.1.gz", "de/demo.1.gz"] {
+            opts.exports.man = vec![format!("{base}/{bad}")];
+            assert!(publish_extension(&opts).is_err(), "{bad}");
+        }
     }
 
     #[test]

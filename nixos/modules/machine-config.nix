@@ -76,6 +76,12 @@ let
   '';
 in
 {
+  options.minos.features = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    description = "Features of this image that an extension can require, listed in /etc/minos-features.";
+  };
+
   options.minos.machineConfig = {
     enable = lib.mkEnableOption "MinOS persistent per-machine /etc config, minos-kargs, and minos-ext";
 
@@ -92,7 +98,9 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkMerge [
+    { environment.etc."minos-features".text = lib.concatLines config.minos.features; }
+    (lib.mkIf cfg.enable {
     # Leave single-file per-machine /etc entries unmanaged by NixOS's /etc/static so:
     # 1. Initrd (`uxp-boot initrd-mount`) restores them into `/sysroot/etc` before `switch-root`
     #    (so PID 1, NetworkManager, and systemd-vconsole-setup see them from boot start).
@@ -145,5 +153,6 @@ in
         ExecStart = "${bootBin} machine-config sync --state ${cfg.stateDir} --etc /etc";
       };
     };
-  };
+    })
+  ];
 }

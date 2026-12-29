@@ -53,7 +53,7 @@ BOOT & LIFECYCLE COMMANDS:
   gc                Garbage-collect unpinned CAS blobs and EROFS images
   machine-config    Restore or sync per-machine /etc config (hostname, localtime, locale, keymap)
   kargs             Manage locally PE-signed .addon.efi kernel parameters (list/append/remove/clear/sync)
-  ext               Manage publisher-signed EROFS system extensions (publish/enable/disable/list/status/activate)
+  ext               Manage publisher-signed EROFS system extensions (publish/info/enable/disable/list/status/activate)
 
 HYBRID OTA UPDATE COMMANDS:
   check-update    Query LAN UXP peers (/uxp/dev/*/fs/os) and HTTPS channels for updates
@@ -1422,10 +1422,42 @@ fn cmd_kargs(args: &[String]) -> Result<(), BootError> {
     }
 }
 
+fn read_json_or_default<T: Default + serde::de::DeserializeOwned>(
+    path: Option<PathBuf>,
+) -> Result<T, BootError> {
+    let Some(path) = path else {
+        return Ok(T::default());
+    };
+    let raw = fs::read(&path).map_err(|e| BootError::io(&path, e))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| BootError::ReleaseFormat(format!("invalid JSON in {}: {e}", path.display())))
+}
+
+fn print_extension(st: &uxp_boot::ext::ExtensionStatement) {
+    let cpu = st
+        .isa_level
+        .map_or(String::new(), |l| format!(" ({})", l.as_str()));
+    println!("{} rev={}", st.name, st.revision);
+    for (label, value) in [
+        ("Summary", st.info.summary.clone()),
+        ("Version", st.info.version.clone()),
+        ("Homepage", st.info.homepage.clone()),
+        ("License", st.info.license.clone()),
+        ("Architecture", format!("{}{cpu}", st.arch)),
+        ("Installed size", format!("{} MB", st.installed_size / 1_000_000)),
+        ("Requires", st.info.requires.join(", ")),
+        ("Commands", st.exports.bin.len().to_string()),
+    ] {
+        if !value.is_empty() {
+            println!("  {label}: {value}");
+        }
+    }
+}
+
 fn cmd_ext(args: &[String]) -> Result<(), BootError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(BootError::Cmdline(
-            "usage: uxp-boot ext <publish|enable|disable|list|status|activate> [OPTIONS]".into(),
+            "usage: uxp-boot ext <publish|info|enable|disable|list|status|activate> [OPTIONS]".into(),
         ));
     };
 
@@ -1441,6 +1473,8 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             let mut kernel_uname = String::new();
             let mut os_abi = uxp_boot::ext::DEFAULT_OS_ABI.to_string();
             let mut exports_file: Option<PathBuf> = None;
+            let mut metadata_file: Option<PathBuf> = None;
+            let mut isa_level = None;
             let mut seed_file: Option<PathBuf> = None;
 
             let mut i = 1;
@@ -1478,6 +1512,17 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                     "--exports" => {
                         exports_file = Some(PathBuf::from(next_arg(args, &mut i, "--exports")?))
                     }
+                    "--metadata" => {
+                        metadata_file =
+                            Some(PathBuf::from(next_arg(args, &mut i, "--metadata")?))
+                    }
+                    "--isa-level" => {
+                        isa_level = Some(uxp_boot::ext::IsaLevel::parse(next_arg(
+                            args,
+                            &mut i,
+                            "--isa-level",
+                        )?)?)
+                    }
                     "--seed" => seed_file = Some(PathBuf::from(next_arg(args, &mut i, "--seed")?)),
                     other => {
                         return Err(BootError::Cmdline(format!(
@@ -1500,15 +1545,8 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
 
             let store_paths = read_store_paths_file(&paths_file)?;
             let publisher_seed = load_publisher_seed(&seed_file)?;
-            let exports: uxp_boot::ext::ExtensionExports = match exports_file {
-                Some(p) => {
-                    let raw = fs::read(&p).map_err(|e| BootError::io(&p, e))?;
-                    serde_json::from_slice(&raw).map_err(|e| {
-                        BootError::ReleaseFormat(format!("invalid --exports JSON: {e}"))
-                    })?
-                }
-                None => Default::default(),
-            };
+            let exports = read_json_or_default(exports_file)?;
+            let info = read_json_or_default(metadata_file)?;
             let abi = match os_gen {
                 Some(os_generation) => uxp_boot::ext::ExtensionAbi::Generation {
                     os_generation,
@@ -1524,6 +1562,8 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                 name,
                 revision,
                 arch,
+                isa_level,
+                info,
                 abi,
                 exports,
                 publisher_seed,
@@ -1535,7 +1575,7 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             );
             Ok(())
         }
-        "enable" => {
+        "enable" | "info" => {
             let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
             let mut repo_dir: Option<PathBuf> = None;
             let mut name: Option<String> = None;
@@ -1556,14 +1596,14 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                     other if name.is_none() => name = Some(other.to_string()),
                     other => {
                         return Err(BootError::Cmdline(format!(
-                            "unknown ext enable argument {other:?}"
+                            "unknown ext {action} argument {other:?}"
                         )));
                     }
                 }
                 i += 1;
             }
             let name =
-                name.ok_or_else(|| BootError::Cmdline("ext enable requires <name>".into()))?;
+                name.ok_or_else(|| BootError::Cmdline(format!("ext {action} requires <name>")))?;
             let repo_dir =
                 repo_dir.ok_or_else(|| BootError::Cmdline("--repo is required".into()))?;
             if pubkey_paths.is_empty() {
@@ -1573,11 +1613,25 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
                 }
             }
             let trusted_keys = load_public_keys(&pubkey_paths)?;
+            let cpu = uxp_boot::ext::current_isa_level();
+            if action == "info" {
+                let ext = uxp_boot::ext::find_extension_in_repo(
+                    &repo_dir,
+                    &name,
+                    &arch,
+                    cpu,
+                    &trusted_keys,
+                )?;
+                print_extension(&ext.statement);
+                return Ok(());
+            }
             let signed = uxp_boot::ext::enable_extension_from_repo(
                 &state_dir,
                 &repo_dir,
                 &name,
                 &arch,
+                cpu,
+                &uxp_boot::ext::load_features(uxp_boot::ext::FEATURES_FILE.as_ref()),
                 &trusted_keys,
                 allow_downgrade,
             )?;
@@ -1615,10 +1669,16 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
         }
         "list" | "status" => {
             let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+            let mut repo_dir: Option<PathBuf> = None;
+            let mut pubkey_paths: Vec<PathBuf> = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--state" => state_dir = PathBuf::from(next_arg(args, &mut i, "--state")?),
+                    "--repo" => repo_dir = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
+                    "--pubkey" => {
+                        pubkey_paths.push(PathBuf::from(next_arg(args, &mut i, "--pubkey")?))
+                    }
                     other => {
                         return Err(BootError::Cmdline(format!(
                             "unknown ext {action} argument {other:?}"
@@ -1633,6 +1693,34 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             } else {
                 for e in &cfg.enabled {
                     println!("{} rev={} cid={}", e.name, e.revision, &e.erofs_cid[..16.min(e.erofs_cid.len())]);
+                }
+            }
+            if let Some(repo_dir) = repo_dir {
+                if pubkey_paths.is_empty() {
+                    let default_pub = state_dir.join("persist/current/etc/minos/publisher.pub");
+                    if default_pub.exists() {
+                        pubkey_paths.push(default_pub);
+                    }
+                }
+                let trusted_keys = load_public_keys(&pubkey_paths)?;
+                let (arch, cpu) = (current_arch(), uxp_boot::ext::current_isa_level());
+                println!("\nAvailable in {}:", repo_dir.display());
+                for name in uxp_boot::ext::list_repo_extensions(&repo_dir, arch, cpu) {
+                    match uxp_boot::ext::find_extension_in_repo(
+                        &repo_dir,
+                        &name,
+                        arch,
+                        cpu,
+                        &trusted_keys,
+                    ) {
+                        Ok(ext) => println!(
+                            "{name} rev={} ({} MB) {}",
+                            ext.statement.revision,
+                            ext.statement.installed_size / 1_000_000,
+                            ext.statement.info.summary
+                        ),
+                        Err(e) => println!("{name} cannot be used: {e}"),
+                    }
                 }
             }
             Ok(())
@@ -1709,7 +1797,7 @@ fn cmd_ext(args: &[String]) -> Result<(), BootError> {
             Ok(())
         }
         other => Err(BootError::Cmdline(format!(
-            "unknown ext action {other:?}: expected publish, enable, disable, list, status, or activate"
+            "unknown ext action {other:?}: expected publish, info, enable, disable, list, status, or activate"
         ))),
     }
 }

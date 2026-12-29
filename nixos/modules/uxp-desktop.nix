@@ -34,6 +34,8 @@ let
     "%t/minos-apps"
     "%t/minos-hud"
     "%t/doc"
+    # Podman's API socket, if the user turns it on, starts containers outside the sandbox.
+    "%t/podman"
   ];
   agentReadOnly = [
     "%h/.bashrc"
@@ -59,6 +61,9 @@ let
     "%h/.local/share/mise"
     "%h/.local/state/mise"
     "%h/.cache/mise"
+    # Podman's settings can name programs to run, and its images hold what the user runs next.
+    "%h/.config/containers"
+    "%h/.local/share/containers"
   ];
   # A path that does not exist cannot be protected by systemd's `-` prefix, so pre-create
   # every hidden and read-only target a command could otherwise create after unit start.
@@ -70,7 +75,8 @@ let
       .config/mozilla .config/chromium .config/minos .local/bin .local/share/applications \
       .local/share/dbus-1 .local/share/systemd .local/share/flatpak \
       .local/share/minos-apps/org.mozilla.firefox .local/state/nix \
-      .config/mise .local/share/mise .local/state/mise .cache/mise
+      .config/mise .local/share/mise .local/state/mise .cache/mise \
+      .config/containers .local/share/containers
     mkdir -p -m 0700 .ssh .gnupg .local/share/keyrings
     if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
       mkdir -p -m 0700 \
@@ -80,7 +86,8 @@ let
         "$XDG_RUNTIME_DIR/minos-mcp" \
         "$XDG_RUNTIME_DIR/minos-apps" \
         "$XDG_RUNTIME_DIR/minos-hud" \
-        "$XDG_RUNTIME_DIR/doc"
+        "$XDG_RUNTIME_DIR/doc" \
+        "$XDG_RUNTIME_DIR/podman"
     fi
     # bash reads only the first of `.bash_profile`, `.bash_login`, `.profile`, so ensure
     # `.bash_profile` exists first before creating an empty `.bash_login` for read-only masking.

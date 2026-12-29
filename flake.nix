@@ -341,6 +341,13 @@
               pkgs.sbsigntool
             ];
           });
+          # Developer system extensions, ready for scripts/publish-extension.sh.
+          inherit (import ./nixos/lib/dev-extensions.nix { inherit pkgs; })
+            dev-core
+            dev-tracing
+            dev-containers
+            dev-hardware
+            ;
           minos-installer = mkCrate pkgs "minos-installer";
           bare-metal-erofs = release.erofsBundle;
           bare-metal-uki = release.uki;
@@ -581,6 +588,9 @@
           inherit pkgs self;
         };
         approval-screen = import ./nixos/tests/approval-screen {
+          inherit pkgs self;
+        };
+        rootless-podman = import ./nixos/tests/rootless-podman.nix {
           inherit pkgs self;
         };
         key-service = import ./nixos/tests/key-service.nix {

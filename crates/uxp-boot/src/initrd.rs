@@ -231,6 +231,7 @@ pub fn prepare_initrd_plan(opts: &InitrdMountOptions) -> Result<MountPlan, BootE
         cmdline.generation,
         kernel_uname.as_deref(),
         crate::ext::DEFAULT_OS_ABI,
+        crate::ext::current_isa_level(),
         &effective_keys,
     );
     let mut extension_erofs = Vec::with_capacity(resolved_exts.len());
@@ -1087,6 +1088,8 @@ mod tests {
             name: "demo".into(),
             revision: 1,
             arch: "x86_64-linux".into(),
+            isa_level: None,
+            info: Default::default(),
             abi: crate::ext::ExtensionAbi::Userspace {
                 os_abi: crate::ext::DEFAULT_OS_ABI.into(),
             },
@@ -1095,8 +1098,17 @@ mod tests {
             timestamp: 1000,
         })
         .unwrap();
-        crate::ext::enable_extension_from_repo(&state, &repo, "demo", "x86_64-linux", &[pk], false)
-            .unwrap();
+        crate::ext::enable_extension_from_repo(
+            &state,
+            &repo,
+            "demo",
+            "x86_64-linux",
+            None,
+            &Default::default(),
+            &[pk],
+            false,
+        )
+        .unwrap();
 
         fs::write(
             &cmdline_file,
