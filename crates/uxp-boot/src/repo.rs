@@ -6,6 +6,7 @@
 //! ```text
 //! <repo>/
 //! ├── channels/<arch>/<channel>.json     # ChannelHead (embeds ML-DSA-65 SignedRelease)
+//! ├── channels/<arch>/<channel>.<key>.json # Newest release signed with that key
 //! ├── releases/gen-<N>.json              # SignedRelease
 //! ├── manifests/<root_cid>.json          # GenerationManifest (blob list for delta hydration & GC)
 //! ├── images/<root_cid>.erofs            # Deterministic composefs EROFS metadata image
@@ -47,7 +48,7 @@ use zeroize::Zeroize;
 
 const MAX_DECOMPRESSED_METADATA_BYTES: u64 = 512 * 1024 * 1024;
 
-fn gzip_compress_bytes(raw: &[u8]) -> Result<Vec<u8>, BootError> {
+pub(crate) fn gzip_compress_bytes(raw: &[u8]) -> Result<Vec<u8>, BootError> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(raw)
         .map_err(|e| BootError::ReleaseFormat(format!("gzip compress failed: {e}")))?;
@@ -290,6 +291,8 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
         .join("channels")
         .join(&opts.arch)
         .join(format!("{}.json", opts.channel));
+    let key_path = channel_path.with_file_name(key_head_name(&opts.channel, &pubkey));
+    atomic_write_json(&key_path, &head)?;
     atomic_write_json(&channel_path, &head)?;
 
     Ok(PublishResult {
@@ -302,6 +305,39 @@ pub fn publish_release(opts: &PublishOptions) -> Result<PublishResult, BootError
         channel_path,
         release_path,
     })
+}
+
+/// Name of the head that holds the newest release signed with `key`. When the publisher's key is
+/// replaced, a computer that knows only the old one finds here the release that brings the new one.
+fn key_head_name(channel: &str, key: &[u8; PUBKEY_LEN]) -> String {
+    let id = encode_hex(&blake3::hash(key).as_bytes()[..8]);
+    format!("{channel}.{id}.json")
+}
+
+fn fetch_channel_head(
+    source: &str,
+    file: &str,
+    channel: &str,
+    arch: &str,
+    trusted_keys: &[[u8; PUBKEY_LEN]],
+) -> Result<ChannelHead, BootError> {
+    let bytes = probe_upstream_object(source, &format!("channels/{arch}/{file}"))?;
+    let head: ChannelHead = serde_json::from_slice(&bytes).map_err(|e| {
+        BootError::ReleaseFormat(format!("malformed channel head from {source}: {e}"))
+    })?;
+    if head.arch != arch || head.channel != channel {
+        return Err(BootError::ReleaseFormat(format!(
+            "channel/arch mismatch from {source} (got {}/{})",
+            head.arch, head.channel
+        )));
+    }
+    if head.latest_generation != head.release.statement.generation {
+        return Err(BootError::ReleaseFormat(
+            "channel latest_generation does not match signed statement".into(),
+        ));
+    }
+    head.release.verify_against_keys(trusted_keys)?;
+    Ok(head)
 }
 
 /// Discover ordered update sources across the personal UXP fabric:
@@ -519,52 +555,31 @@ pub fn check_for_updates(
         ));
     }
 
-    let rel_channel = format!("channels/{arch}/{channel}.json");
     let mut best: Option<(String, ChannelHead)> = None;
     let mut last_err: Option<BootError> = None;
 
     for source in &sources {
         tty_stage_active("1/5", &format!("Probing {source}..."));
-        match probe_upstream_object(source, &rel_channel) {
-            Ok(bytes) => {
-                let head: ChannelHead = match serde_json::from_slice(&bytes) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        last_err = Some(BootError::ReleaseFormat(format!(
-                            "malformed channel head from {source}: {e}"
-                        )));
-                        continue;
-                    }
-                };
-                if head.arch != arch || head.channel != channel {
-                    last_err = Some(BootError::ReleaseFormat(format!(
-                        "channel/arch mismatch from {source} (got {}/{})",
-                        head.arch, head.channel
-                    )));
-                    continue;
-                }
-                if head.latest_generation != head.release.statement.generation {
-                    last_err = Some(BootError::ReleaseFormat(
-                        "channel latest_generation does not match signed statement".into(),
-                    ));
-                    continue;
-                }
-                if let Err(e) = head.release.verify_against_keys(trusted_keys) {
-                    last_err = Some(e);
-                    continue;
-                }
-                let take = match &best {
-                    None => true,
-                    Some((_, prev)) => {
-                        head.release.statement.generation > prev.release.statement.generation
-                    }
-                };
-                if take {
-                    best = Some((source.clone(), head));
-                }
+        let fetch = |file: &str| fetch_channel_head(source, file, channel, arch, trusted_keys);
+        let heads = match fetch(&format!("{channel}.json")) {
+            Err(BootError::InvalidSignature) => {
+                last_err = Some(BootError::InvalidSignature);
+                trusted_keys
+                    .iter()
+                    .filter_map(|key| fetch(&key_head_name(channel, key)).ok())
+                    .collect()
             }
             Err(e) => {
                 last_err = Some(e);
+                Vec::new()
+            }
+            Ok(head) => vec![head],
+        };
+        for head in heads {
+            if best.as_ref().is_none_or(|(_, prev)| {
+                head.release.statement.generation > prev.release.statement.generation
+            }) {
+                best = Some((source.clone(), head));
             }
         }
     }
@@ -997,7 +1012,7 @@ pub fn pull_and_stage_update(opts: &PullUpdateOptions) -> Result<PullUpdateResul
     })
 }
 
-struct HydrateStats {
+pub(crate) struct HydrateStats {
     fetched_blobs: usize,
     reused_blobs: usize,
     fetched_bytes: u64,
@@ -1086,7 +1101,7 @@ fn render_progress_bar(
 /// 1. Verify existing local CAS blobs so SSD hash checks do not skew network transfer rate/ETA.
 /// 2. Download only missing delta blobs (scheduled largest-first so a single large blob never stalls
 ///    at 99% on one worker thread), followed by a single store sync at the end.
-fn hydrate_manifest_blobs(
+pub(crate) fn hydrate_manifest_blobs(
     cas: &CasStore,
     sources: &[String],
     blobs: &[ManifestBlob],
@@ -1513,7 +1528,7 @@ fn prefers_compressed_metadata(source: &str) -> bool {
         || s.starts_with("/uxp/")
 }
 
-fn fetch_first_available_maybe_gzipped(
+pub(crate) fn fetch_first_available_maybe_gzipped(
     sources: &[String],
     rel_path: &str,
     on_progress: Option<FetchProgressFn<'_>>,
@@ -1552,7 +1567,7 @@ fn fetch_first_available_maybe_gzipped(
     )))
 }
 
-fn fetch_verified_metadata_maybe_gzipped(
+pub(crate) fn fetch_verified_metadata_maybe_gzipped(
     sources: &[String],
     rel_path: &str,
     expected_cid: &[u8; 32],
@@ -2355,6 +2370,45 @@ mod tests {
             fs::read(esp_dir.join("EFI/Linux/minos-rescue.efi")).unwrap(),
             b"authentic-rescue-uki"
         );
+    }
+
+    #[test]
+    fn a_computer_that_missed_the_new_key_still_finds_the_release_that_brings_it() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let store_root = tmp.path().join("nix/store");
+        let pkg = store_root.join("eee-pkg-1.0");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("file"), b"content").unwrap();
+        let uki = tmp.path().join("uki.efi");
+        fs::write(&uki, b"signed-uki").unwrap();
+        let (old, new) = ([0x11; 32], [0x22; 32]);
+        for (generation, seed) in [(1, old), (2, old), (3, new), (4, new)] {
+            publish_release(&PublishOptions {
+                repo_dir: repo_dir.clone(),
+                store_root: store_root.clone(),
+                store_paths: vec![pkg.clone()],
+                uki_path: uki.clone(),
+                rescue_uki_path: None,
+                generation,
+                channel: "stable".into(),
+                arch: "x86_64-linux".into(),
+                publisher_seed: seed,
+                timestamp: 3000 + generation,
+            })
+            .unwrap();
+        }
+        let sources = [repo_dir.to_string_lossy().into_owned()];
+        let newest = |seeds: &[[u8; 32]]| {
+            let keys: Vec<_> = seeds.iter().map(public_key_from_seed).collect();
+            let state = tmp.path().join("state");
+            check_for_updates(&state, None, &sources, "stable", "x86_64-linux", &keys, 4000)
+                .map(|found| found.unwrap().head.latest_generation)
+        };
+        assert_eq!(newest(&[old]).unwrap(), 2);
+        assert_eq!(newest(&[old, new]).unwrap(), 4);
+        assert_eq!(newest(&[new]).unwrap(), 4);
+        assert!(matches!(newest(&[[0x33; 32]]), Err(BootError::InvalidSignature)));
     }
 
     #[test]

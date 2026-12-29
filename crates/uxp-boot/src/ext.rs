@@ -2,7 +2,7 @@
 //! `docs/machine-customization.md`).
 //!
 //! Security & reliability invariants:
-//! - Signed by the same offline ML-DSA-65 `publisher.pub` key as OS releases under distinct
+//! - Signed with an ML-DSA-65 key of the repository it comes from (`repositories.rs`) under the
 //!   domain separator `minos-os-extension-v2\0`. The signature covers the whole statement, and a
 //!   statement with an unknown field is refused, so a client never ignores a requirement.
 //! - `arch: any` is for data only: no commands, units, kernel modules, drivers or programs.
@@ -21,17 +21,22 @@ use crate::erofs::{
     ErofsOptions, ManifestBlob, build_erofs_from_store_paths, extract_cas_redirect_cids,
     validate_erofs_superblock,
 };
+use crate::cas_fuse::probe_upstream_object;
 use crate::initrd::CasStore;
+use crate::repo::{
+    fetch_first_available_maybe_gzipped, fetch_verified_metadata_maybe_gzipped,
+    gzip_compress_bytes, hydrate_manifest_blobs,
+};
 use crate::release::{PUBKEY_LEN, SEED_LEN, SIGNATURE_LEN};
 use crate::{
-    BootError, atomic_write_bytes, atomic_write_json, decode_hex_32, encode_hex, hex32_serde,
+    BootError, atomic_write_bytes, atomic_write_json, encode_hex, hex32_serde,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -41,6 +46,8 @@ pub const EXTENSIONS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_OS_ABI: &str = "26.05";
 /// `arch` of an extension that runs nothing and so fits every machine.
 pub const ARCH_ANY: &str = "any";
+/// Names of the extensions in a repository, by architecture directory.
+pub const EXTENSION_INDEX: &str = "extensions/index.json";
 /// Features the base image declares (`minos.features`), one per line, for `requires`.
 pub const FEATURES_FILE: &str = "/etc/minos-features";
 pub const ACTIVE_EXTENSIONS_FILENAME: &str = "active-extensions.json";
@@ -549,6 +556,9 @@ pub struct EnabledExtensionEntry {
     pub name: String,
     pub revision: u64,
     pub erofs_cid: String,
+    /// The repository it came from, whose keys sign it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Handoff record written by initrd to `/run/uxp/active-extensions.json` so `minos-ext-generator`
@@ -700,6 +710,17 @@ pub fn publish_extension(opts: &PublishExtensionOptions) -> Result<PublishExtens
         .repo_dir
         .join(format!("manifests/{erofs_cid_hex}.json"));
     atomic_write_json(&manifest_path, &manifest)?;
+    // Smaller copies for downloads.
+    let manifest_json = serde_json::to_vec(&manifest)
+        .map_err(|e| BootError::ReleaseFormat(format!("extension manifest: {e}")))?;
+    for (path, bytes) in [
+        (&erofs_path, built.erofs_bytes.as_slice()),
+        (&manifest_path, manifest_json.as_slice()),
+    ] {
+        let mut gz = path.clone().into_os_string();
+        gz.push(".gz");
+        atomic_write_bytes(gz.as_ref(), &gzip_compress_bytes(bytes)?)?;
+    }
 
     statement.erofs_cid = built.root_cid;
     statement.installed_size = built.total_logical_bytes;
@@ -715,6 +736,7 @@ pub fn publish_extension(opts: &PublishExtensionOptions) -> Result<PublishExtens
         extension: signed,
     };
     atomic_write_json(&head_path, &head)?;
+    write_extension_index(&opts.repo_dir)?;
 
     Ok(PublishExtensionResult {
         name: opts.name.clone(),
@@ -754,71 +776,189 @@ fn repo_arch_dirs(arch: &str, cpu: Option<IsaLevel>) -> Vec<(String, Option<IsaL
     dirs
 }
 
+/// Where to look for extensions, and who may sign them there.
+#[derive(Debug, Clone)]
+pub struct ExtensionOrigin {
+    /// A repository of [`crate::repositories`]; none for a folder the user named.
+    pub repository: Option<String>,
+    pub sources: Vec<String>,
+    pub keys: Vec<[u8; PUBKEY_LEN]>,
+}
+
+impl ExtensionOrigin {
+    pub fn folder(dir: &Path, keys: Vec<[u8; PUBKEY_LEN]>) -> Self {
+        Self {
+            repository: None,
+            sources: vec![dir.to_string_lossy().into_owned()],
+            keys,
+        }
+    }
+
+    fn label(&self) -> String {
+        match &self.repository {
+            Some(name) => format!("repository {name}"),
+            None => self.sources.join(", "),
+        }
+    }
+}
+
+/// Whether a source answered that it does not have the object.
+fn is_absent(e: &BootError) -> bool {
+    match e {
+        BootError::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+        BootError::Command(message) => message.contains(" 404"),
+        _ => false,
+    }
+}
+
 /// Find the newest revision of an extension that this machine can run, and among builds of the
-/// same revision the one for the highest CPU level. The signature is verified.
-pub fn find_extension_in_repo(
-    repo_dir: &Path,
+/// same revision the one for the highest CPU level. The signature is verified. A source may be out
+/// of date or unreachable, so all are asked.
+pub fn find_extension(
+    origin: &ExtensionOrigin,
     name: &str,
     arch: &str,
     cpu: Option<IsaLevel>,
-    trusted_keys: &[[u8; PUBKEY_LEN]],
 ) -> Result<SignedExtension, BootError> {
     validate_extension_name(name)?;
     let mut best: Option<SignedExtension> = None;
+    let mut problem = None;
     for (build_arch, isa_level, dir) in repo_arch_dirs(arch, cpu) {
-        let head_path = repo_dir.join(format!("extensions/{dir}/{name}/latest.json"));
-        let head_raw = match fs::read(&head_path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(BootError::io(&head_path, e)),
-        };
-        let head: ExtensionHead = serde_json::from_slice(&head_raw)
-            .map_err(|e| BootError::ReleaseFormat(format!("invalid ExtensionHead JSON: {e}")))?;
-        let st = &head.extension.statement;
-        if head.name != name
-            || st.name != name
-            || head.latest_revision != st.revision
-            || st.arch != build_arch
-            || st.isa_level != isa_level
-        {
-            return Err(BootError::ReleaseFormat(format!(
-                "{} does not match the extension it contains ({} rev {}, {})",
-                head_path.display(),
-                st.name,
-                st.revision,
-                repo_arch_dir(&st.arch, st.isa_level)
-            )));
-        }
-        head.extension.verify_against_keys(trusted_keys)?;
-        if best
-            .as_ref()
-            .is_none_or(|b| b.statement.revision < head.extension.statement.revision)
-        {
-            best = Some(head.extension);
+        for source in &origin.sources {
+            match fetch_extension_head(source, &dir, name, &build_arch, isa_level, &origin.keys) {
+                Ok(found) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| b.statement.revision < found.statement.revision)
+                    {
+                        best = Some(found);
+                    }
+                }
+                Err(e) if is_absent(&e) => {}
+                Err(e) => problem = Some(e),
+            }
         }
     }
-    best.ok_or_else(|| {
-        BootError::ReleaseFormat(format!(
+    match (best, problem) {
+        (Some(found), _) => Ok(found),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(BootError::ReleaseFormat(format!(
             "no extension {name:?} for this computer in {}",
-            repo_dir.display()
-        ))
+            origin.label()
+        ))),
+    }
+}
+
+fn fetch_extension_head(
+    source: &str,
+    dir: &str,
+    name: &str,
+    build_arch: &str,
+    isa_level: Option<IsaLevel>,
+    keys: &[[u8; PUBKEY_LEN]],
+) -> Result<SignedExtension, BootError> {
+    let path = format!("extensions/{dir}/{name}/latest.json");
+    let head: ExtensionHead = serde_json::from_slice(&probe_upstream_object(source, &path)?)
+        .map_err(|e| BootError::ReleaseFormat(format!("invalid ExtensionHead JSON: {e}")))?;
+    let st = &head.extension.statement;
+    if head.name != name
+        || st.name != name
+        || head.latest_revision != st.revision
+        || st.arch != build_arch
+        || st.isa_level != isa_level
+    {
+        return Err(BootError::ReleaseFormat(format!(
+            "{source}/{path} does not match the extension it contains ({} rev {}, {})",
+            st.name,
+            st.revision,
+            repo_arch_dir(&st.arch, st.isa_level)
+        )));
+    }
+    head.extension.verify_against_keys(keys)?;
+    Ok(head.extension)
+}
+
+/// Finds an extension among several repositories. A name that two of them offer is refused: which
+/// one the user means decides whose software runs.
+pub fn locate_extension<'a>(
+    origins: &'a [ExtensionOrigin],
+    name: &str,
+    arch: &str,
+    cpu: Option<IsaLevel>,
+) -> Result<(&'a ExtensionOrigin, SignedExtension), BootError> {
+    let mut found = Vec::new();
+    let mut problem = None;
+    for origin in origins {
+        match find_extension(origin, name, arch, cpu) {
+            Ok(extension) => found.push((origin, extension)),
+            Err(e) => problem = Some(e),
+        }
+    }
+    if found.len() > 1 {
+        let choices: Vec<String> = found
+            .iter()
+            .filter_map(|(o, _)| Some(format!("{}/{name}", o.repository.as_ref()?)))
+            .collect();
+        return Err(BootError::ReleaseFormat(format!(
+            "several repositories offer {name}: choose {}",
+            choices.join(" or ")
+        )));
+    }
+    found.pop().ok_or_else(|| {
+        problem.unwrap_or_else(|| {
+            BootError::ReleaseFormat("no repository provides extensions".into())
+        })
     })
 }
 
-/// Names of all extensions in a repository that have a build this machine could use.
-pub fn list_repo_extensions(repo_dir: &Path, arch: &str, cpu: Option<IsaLevel>) -> Vec<String> {
+/// Names of all extensions that have a build this machine could use. The index is not signed: it
+/// only says what to look for.
+pub fn list_extensions(origin: &ExtensionOrigin, arch: &str, cpu: Option<IsaLevel>) -> Vec<String> {
     let mut names = BTreeSet::new();
-    for (_, _, dir) in repo_arch_dirs(arch, cpu) {
-        if let Ok(entries) = fs::read_dir(repo_dir.join("extensions").join(dir)) {
-            names.extend(
-                entries
-                    .flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|n| validate_extension_name(n).is_ok()),
-            );
+    for source in &origin.sources {
+        let index: BTreeMap<String, Vec<String>> = match probe_upstream_object(source, EXTENSION_INDEX)
+            .and_then(|raw| {
+                serde_json::from_slice(&raw)
+                    .map_err(|e| BootError::ReleaseFormat(format!("{source}/{EXTENSION_INDEX}: {e}")))
+            }) {
+            Ok(index) => index,
+            Err(e) => {
+                if !is_absent(&e) {
+                    tracing::warn!("{e}");
+                }
+                continue;
+            }
+        };
+        for (_, _, dir) in repo_arch_dirs(arch, cpu) {
+            names.extend(index.get(&dir).into_iter().flatten().cloned());
         }
     }
+    names.retain(|n| validate_extension_name(n).is_ok());
     names.into_iter().collect()
+}
+
+/// Lists what the repository holds, for clients that cannot read its folders.
+fn write_extension_index(repo_dir: &Path) -> Result<(), BootError> {
+    let subdirs = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names
+    };
+    let root = repo_dir.join("extensions");
+    let index: BTreeMap<String, Vec<String>> = subdirs(&root)
+        .into_iter()
+        .map(|arch| {
+            let names = subdirs(&root.join(&arch));
+            (arch, names)
+        })
+        .collect();
+    atomic_write_json(&repo_dir.join(EXTENSION_INDEX), &index)
 }
 
 /// The features the running base image declares; none if the file is missing.
@@ -833,17 +973,16 @@ pub fn load_features(path: &Path) -> BTreeSet<String> {
 
 /// Fetch, verify (ML-DSA-65 + anti-downgrade + BLAKE3 EROFS + BLAKE3 CAS blobs), and enable an
 /// extension from a local or mounted UXP fabric repository. Takes effect on next reboot.
-pub fn enable_extension_from_repo(
+pub fn enable_extension(
     state_dir: &Path,
-    repo_dir: &Path,
+    origin: &ExtensionOrigin,
     name: &str,
     arch: &str,
     cpu: Option<IsaLevel>,
     features: &BTreeSet<String>,
-    trusted_keys: &[[u8; PUBKEY_LEN]],
     allow_downgrade: bool,
 ) -> Result<SignedExtension, BootError> {
-    let extension = find_extension_in_repo(repo_dir, name, arch, cpu, trusted_keys)?;
+    let extension = find_extension(origin, name, arch, cpu)?;
     let statement = &extension.statement;
     if let Some(missing) = statement.info.requires.iter().find(|f| !features.contains(*f)) {
         return Err(BootError::ReleaseFormat(format!(
@@ -855,6 +994,8 @@ pub fn enable_extension_from_repo(
     let mut cfg = load_extensions_config(state_dir)?;
     if !allow_downgrade
         && let Some(existing) = cfg.enabled.iter().find(|e| e.name == name)
+        // Revisions of different repositories say nothing about each other.
+        && existing.repository == origin.repository
         && statement.revision < existing.revision
     {
         return Err(BootError::RollbackRejected {
@@ -865,31 +1006,37 @@ pub fn enable_extension_from_repo(
 
     let erofs_cid = statement.erofs_cid;
     let erofs_cid_hex = encode_hex(&erofs_cid);
-    let src_erofs = repo_dir.join(format!("images/{erofs_cid_hex}.erofs"));
-    let erofs_bytes = fs::read(&src_erofs).map_err(|e| BootError::io(&src_erofs, e))?;
-    if *blake3::hash(&erofs_bytes).as_bytes() != erofs_cid {
-        return Err(BootError::IntegrityMismatch {
-            cid: erofs_cid_hex,
-        });
-    }
+    let (erofs_bytes, _) = fetch_verified_metadata_maybe_gzipped(
+        &origin.sources,
+        &format!("images/{erofs_cid_hex}.erofs"),
+        &erofs_cid,
+        None,
+    )?;
     validate_erofs_superblock(&erofs_bytes)?;
 
-    // Hydrate every CAS blob referenced by the EROFS image, verifying each BLAKE3 digest.
-    let needed_cids = extract_cas_redirect_cids(&erofs_bytes)?;
-    let cas = CasStore::new(state_dir.join("cache/uxp/blobs"));
-    let repo_cas = CasStore::new(repo_dir.join("blobs"));
-    let mut missing = Vec::new();
-    let mut missing_bytes = 0;
-    for cid_hex in &needed_cids {
-        let cid = decode_hex_32(cid_hex)?;
-        if cas.read_verified_blob(&cid).is_err() {
-            let path = repo_cas.blob_path(cid_hex);
-            missing_bytes += fs::metadata(&path)
-                .map_err(|e| BootError::io(&path, e))?
-                .len();
-            missing.push((cid_hex, cid));
-        }
+    // The manifest is not signed: the signed image decides which files there are.
+    let (manifest, _) = fetch_first_available_maybe_gzipped(
+        &origin.sources,
+        &format!("manifests/{erofs_cid_hex}.json"),
+        None,
+    )?;
+    let manifest: ExtensionManifest = serde_json::from_slice(&manifest)
+        .map_err(|e| BootError::ReleaseFormat(format!("invalid extension manifest: {e}")))?;
+    let listed: BTreeSet<String> = manifest.blobs.iter().map(|b| b.cid.clone()).collect();
+    if listed != extract_cas_redirect_cids(&erofs_bytes)? {
+        return Err(BootError::ReleaseFormat(format!(
+            "the manifest of extension {name} does not match its signed image"
+        )));
     }
+
+    let cas = CasStore::new(state_dir.join("cache/uxp/blobs"));
+    cas.ensure_shard_dirs()?;
+    let missing_bytes: u64 = manifest
+        .blobs
+        .iter()
+        .filter(|b| !cas.blob_path(&b.cid).is_file())
+        .map(|b| b.size)
+        .sum();
     let free = free_bytes(state_dir)?;
     if missing_bytes > free {
         return Err(BootError::ReleaseFormat(format!(
@@ -898,13 +1045,7 @@ pub fn enable_extension_from_repo(
             free / 1_000_000
         )));
     }
-    for (cid_hex, cid) in missing {
-        let blob_bytes = repo_cas.read_verified_blob(&cid)?;
-        cas.write_preverified_blob_unsynced(cid_hex, &blob_bytes)?;
-    }
-    if !needed_cids.is_empty() {
-        cas.sync_store()?;
-    }
+    hydrate_manifest_blobs(&cas, &origin.sources, &manifest.blobs, &[], true)?;
 
     // Persist verified EROFS + per-CID SignedExtension in cache and enable in persist/current.
     atomic_write_bytes(
@@ -921,6 +1062,7 @@ pub fn enable_extension_from_repo(
         name: name.to_string(),
         revision: statement.revision,
         erofs_cid: erofs_cid_hex,
+        repository: origin.repository.clone(),
     });
     cfg.enabled.sort_by(|a, b| a.name.cmp(&b.name));
     save_extensions_config(state_dir, &cfg)?;
@@ -963,7 +1105,7 @@ pub fn resolve_boot_extensions_from_persist(
     kernel_uname: Option<&str>,
     os_abi: &str,
     cpu: Option<IsaLevel>,
-    trusted_keys: &[[u8; PUBKEY_LEN]],
+    keys_of: &dyn Fn(Option<&str>) -> Vec<[u8; PUBKEY_LEN]>,
 ) -> Vec<ResolvedExtension> {
     let Ok(cfg) = load_extensions_config_from_persist(persist_dir) else {
         tracing::warn!("failed to read extensions.json; booting base OS without extensions");
@@ -988,7 +1130,7 @@ pub fn resolve_boot_extensions_from_persist(
                 continue;
             }
         };
-        if let Err(e) = signed.verify_against_keys(trusted_keys) {
+        if let Err(e) = signed.verify_against_keys(&keys_of(entry.repository.as_deref())) {
             tracing::warn!(name = %entry.name, error = %e, "skipping extension: signature verification failed");
             continue;
         }
@@ -1094,7 +1236,7 @@ pub fn resolve_boot_extensions(
         kernel_uname,
         os_abi,
         cpu,
-        trusted_keys,
+        &|_| trusted_keys.to_vec(),
     )
 }
 
@@ -1392,19 +1534,18 @@ mod tests {
         // Wrong publisher key is rejected.
         let wrong_pk = public_key_from_seed(&[0x99u8; SEED_LEN]);
         assert!(matches!(
-            enable_extension_from_repo(&state, &repo, "tailscale", "x86_64-linux", None, &Default::default(), &[wrong_pk], false),
+            enable_extension(&state, &ExtensionOrigin::folder(&repo, vec![wrong_pk]), "tailscale", "x86_64-linux", None, &Default::default(), false),
             Err(BootError::InvalidSignature)
         ));
 
         // Valid enable succeeds and caches per-(name, erofs_cid).
-        let enabled = enable_extension_from_repo(
+        let enabled = enable_extension(
             &state,
-            &repo,
+            &ExtensionOrigin::folder(&repo, vec![pk]),
             "tailscale",
             "x86_64-linux",
             None,
             &Default::default(),
-            &[pk],
             false,
         )
         .unwrap();
@@ -1478,15 +1619,18 @@ mod tests {
         }
     }
 
+    fn origin(root: &Path) -> ExtensionOrigin {
+        ExtensionOrigin::folder(&root.join("repo"), vec![public_key_from_seed(&[0x5A; SEED_LEN])])
+    }
+
     fn enable(root: &Path, arch: &str, cpu: Option<IsaLevel>) -> Result<SignedExtension, BootError> {
-        enable_extension_from_repo(
+        enable_extension(
             &root.join("state"),
-            &root.join("repo"),
+            &origin(root),
             "demo",
             arch,
             cpu,
             &BTreeSet::from(["containers".to_string()]),
-            &[public_key_from_seed(&[0x5A; SEED_LEN])],
             false,
         )
     }
@@ -1524,7 +1668,7 @@ mod tests {
         publish_extension(&opts).unwrap();
         assert_eq!(level(Some(X86_64V3)), None);
         assert_eq!(
-            list_repo_extensions(&root.join("repo"), "x86_64-linux", Some(X86_64V3)),
+            list_extensions(&origin(root), "x86_64-linux", Some(X86_64V3)),
             ["demo"]
         );
 
@@ -1535,6 +1679,35 @@ mod tests {
         )
         .unwrap();
         assert!(enable(root, "x86_64-linux", None).is_err());
+    }
+
+    #[test]
+    fn a_name_in_two_repositories_must_be_chosen_and_its_keys_decide_at_boot() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        publish_extension(&demo(root, &[("share/doc/x", b"x")])).unwrap();
+        let named = |name: &str| ExtensionOrigin { repository: Some(name.into()), ..origin(root) };
+        let origins = [named("minos"), named("friend")];
+        let arch = "x86_64-linux";
+        let err = locate_extension(&origins, "demo", arch, None).unwrap_err().to_string();
+        assert!(err.contains("minos/demo or friend/demo"), "{err}");
+        assert!(locate_extension(&origins, "other", arch, None).is_err());
+        // An unreachable source does not hide the others.
+        let mut origin = named("friend");
+        origin.sources.insert(0, root.join("offline").to_string_lossy().into_owned());
+        let (found, _) = locate_extension(std::slice::from_ref(&origin), "demo", arch, None).unwrap();
+
+        let state = root.join("state");
+        enable_extension(&state, found, "demo", arch, None, &BTreeSet::new(), false).unwrap();
+        let boots = |owner: &str| {
+            let keys = |r: Option<&str>| {
+                if r == Some(owner) { origin.keys.clone() } else { Vec::new() }
+            };
+            let persist = state.join("persist/current");
+            resolve_boot_extensions_from_persist(&state, &persist, 1, None, DEFAULT_OS_ABI, None, &keys)
+                .len()
+        };
+        assert_eq!((boots("friend"), boots("minos")), (1, 0));
     }
 
     #[test]

@@ -49,11 +49,17 @@ let
       lib.makeBinPath [
         bootPkg
         pkgs.coreutils
+        pkgs.curl
       ]
     }:$PATH"
     ACTION="''${1:-list}"
     shift || true
     exec "${bootBin}" ext "$ACTION" --state "${cfg.stateDir}" "$@"
+  '';
+
+  minosRepoBin = pkgs.writeShellScript "minos-repo" ''
+    export PATH="${lib.makeBinPath [ pkgs.curl ]}:$PATH"
+    exec "${bootBin}" repo "$@" --state "${cfg.stateDir}"
   '';
 
   # Systemd generator reading `/run/uxp/active-extensions.json` (written by initrd after
@@ -122,6 +128,76 @@ in
     # Register generator via NixOS's `systemd.generators` (avoiding collision with NixOS's
     # `/etc/systemd/system-generators` directory symlink).
     systemd.generators.minos-ext-generator = minosExtGenerator;
+
+    minos.cli.commands = {
+      ext = {
+        summary = "Add system extensions: compilers, containers, device tools";
+        order = 30;
+        actions = {
+          list = {
+            summary = "Show enabled extensions, and those you can add";
+            run = "${minosExtBin}/bin/minos-ext list";
+          };
+          info = {
+            summary = "Describe an extension";
+            arguments = "<name>";
+            run = "${minosExtBin}/bin/minos-ext info";
+          };
+          enable = {
+            summary = "Add an extension at the next restart";
+            arguments = "<name>";
+            run = "${minosExtBin}/bin/minos-ext enable";
+            root = true;
+          };
+          disable = {
+            summary = "Remove an extension at the next restart";
+            arguments = "<name>";
+            run = "${minosExtBin}/bin/minos-ext disable";
+            root = true;
+          };
+        };
+      };
+      repo = {
+        summary = "Choose where extensions come from";
+        order = 35;
+        actions =
+          lib.mapAttrs (action: entry: entry // { run = "${minosRepoBin} ${action}"; }) {
+            list.summary = "Show the repositories and their keys";
+            add = {
+              summary = "Trust a repository, after showing its key";
+              arguments = "<address>";
+              root = true;
+            };
+            remove = {
+              summary = "Stop using a repository";
+              arguments = "<name>";
+              root = true;
+            };
+          };
+      };
+      kargs = {
+        summary = "Change the kernel arguments of this computer";
+        order = 60;
+        actions =
+          lib.mapAttrs
+            (action: entry: entry // {
+              run = "${minosKargsBin}/bin/minos-kargs ${action}";
+              root = true;
+            })
+            {
+              list.summary = "Show the added arguments";
+              append = {
+                summary = "Add arguments at the next restart";
+                arguments = "<argument>...";
+              };
+              remove = {
+                summary = "Remove added arguments";
+                arguments = "<argument>...";
+              };
+              clear.summary = "Remove all added arguments";
+            };
+      };
+    };
 
     environment.systemPackages = [
       minosKargsBin

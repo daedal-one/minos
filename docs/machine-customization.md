@@ -71,7 +71,7 @@ Therefore, persisted machine configuration is split into two classes:
 | `/etc/NetworkManager/system-connections` | Existing | Saved Wi-Fi / Ethernet / VPN profiles |
 | `/var/lib/systemd/home` | Existing | `systemd-homed` identities |
 | `/var/lib/bluetooth` | Existing | Paired Bluetooth devices |
-| `/etc/minos` | Machine-local MinOS config | Holds `publisher.pub`, `update-sources.conf`, `firefox-policies.d/`, `kargs.json`, `extensions.json`, and `udev-rules.d/` + `sysctl.d/` drop-ins projected into `/run/udev/rules.d` and `/run/sysctl.d` (never bind-mounted over NixOS's `/etc/udev/rules.d` or `/etc/sysctl.d` symlinks) |
+| `/etc/minos` | Machine-local MinOS config | Holds `publisher.pub`, `repositories.json` (added by the user), `update-sources.conf`, `firefox-policies.d/`, `kargs.json`, `extensions.json`, and `udev-rules.d/` + `sysctl.d/` drop-ins projected into `/run/udev/rules.d` and `/run/sysctl.d` (never bind-mounted over NixOS's `/etc/udev/rules.d` or `/etc/sysctl.d` symlinks) |
 
 #### Class B — Single-file `/etc` config (boot restore + sync-back)
 
@@ -343,14 +343,14 @@ belonging to the verified extension manifest (no path traversal, no symlinks int
     ]
   }
   ```
-- **CLI (`minos-ext`, requires `sudo`):**
-  - `minos-ext list [--repo <dir>]` — list enabled extensions, and those a repository has for this
-    computer.
-  - `minos-ext info <name> --repo <dir>` — show what an extension is, before enabling it.
-  - `sudo minos-ext enable <name>` — fetch `SignedExtension` + `ext.erofs` + missing CAS blobs,
+- **CLI** (`minos ext`; changes ask for `sudo`). Extensions come from the repositories in
+  [minos-command.md](./minos-command.md), section 2; `--repo <dir>` uses a folder instead.
+  - `minos ext list` — list enabled extensions, and those the repositories have for this computer.
+  - `minos ext info <name>` — show what an extension is, before enabling it.
+  - `minos ext enable <name>` — fetch `SignedExtension` + `ext.erofs` + missing CAS blobs,
     verify ML-DSA-65 signature and `erofs_cid`, pin blobs, record in `extensions.json`. Takes
     effect on next reboot (reboot-only, matching the OS update model).
-  - `sudo minos-ext disable <name>` — remove from `extensions.json` (unmounted on next reboot;
+  - `minos ext disable <name>` — remove from `extensions.json` (unmounted on next reboot;
     blobs eligible for GC once unpinned).
   - `minos-ext status` — show mounted extensions, skipped extensions (e.g. ABI mismatch), and
     exported units/binaries.
@@ -424,7 +424,7 @@ nix build .#dev-core
 
 **Several builds of one extension** keep one name and live side by side:
 `extensions/x86_64-linux/<name>/`, `extensions/x86_64-linux-v3/<name>/` and `extensions/any/<name>/`.
-`minos-ext enable <name>` takes the newest revision that this computer can run and, among builds of
+`minos ext enable <name>` takes the newest revision that this computer can run and, among builds of
 the same revision, the one for the highest CPU level.
 
 **Signature.** It covers the whole statement as JSON, and a statement with an unknown field is

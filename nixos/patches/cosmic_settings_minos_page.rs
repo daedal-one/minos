@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native MinOS & UXP Settings page embedded inside `cosmic-settings` (`cosmic-settings minos`).
 //!
-//! Unifies UXP fabric pairing, Continuity permissions, auto-sync toggles, hardware trust posture,
+//! Unifies UXP fabric pairing, Continuity permissions, auto-sync toggles
 //! and MinOS AI assistant configuration (`~/.config/minos/agent.json`, `0600`) inside COSMIC's
 //! single system Settings application so there is no separate duplicate MinOS Settings app.
 
@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -187,7 +187,7 @@ pub struct UxpSnapshot {
 #[derive(Clone, Debug)]
 pub enum Message {
     Tick,
-    Refreshed(Box<UxpSnapshot>, Option<HardwareTrust>),
+    Refreshed(Box<UxpSnapshot>),
     UxpNote(String),
     ToggleAutoClip(bool),
     ToggleAutoNotif(bool),
@@ -233,7 +233,6 @@ impl From<Message> for crate::app::Message {
 pub struct Page {
     entity: page::Entity,
     pub uxp: UxpSnapshot,
-    pub hardware_trust: Option<HardwareTrust>,
     pub join_uri_input: String,
     pub generated_invite: Option<String>,
     pub uxp_note: String,
@@ -247,7 +246,6 @@ impl Default for Page {
         Self {
             entity: page::Entity::default(),
             uxp: UxpSnapshot::default(),
-            hardware_trust: read_hardware_trust_summary(),
             join_uri_input: String::new(),
             generated_invite: None,
             uxp_note: String::new(),
@@ -284,7 +282,6 @@ impl page::Page<crate::pages::Message> for Page {
 
     fn on_enter(&mut self) -> Task<crate::pages::Message> {
         self.ai = AgentConfig::load();
-        self.hardware_trust = read_hardware_trust_summary();
         refresh_uxp_task()
     }
 
@@ -300,9 +297,8 @@ impl Page {
             Message::Tick => {
                 return refresh_uxp_task().map(crate::app::Message::from);
             }
-            Message::Refreshed(snap, hw) => {
+            Message::Refreshed(snap) => {
                 self.uxp = *snap;
-                self.hardware_trust = hw;
             }
             Message::UxpNote(note) => {
                 self.uxp_note = note;
@@ -573,25 +569,13 @@ impl Page {
 
 fn uxp_fabric_section() -> Section<crate::pages::Message> {
     let mut descriptions = slab::Slab::new();
-    let _ = descriptions.insert("UXP Devices, Pairing Mode, Continuity clipboard, notifications, shared folder, and hardware vault escrow".to_string());
+    let _ = descriptions.insert("UXP Devices, Pairing Mode, Continuity clipboard, notifications and shared folder".to_string());
 
     Section::default()
         .title("UXP Devices & Continuity")
         .descriptions(descriptions)
         .view::<Page>(move |_binder, page, section| {
             let mut sec = settings::section().title(&section.title);
-
-            if let Some(ref hw) = page.hardware_trust {
-                sec = sec.add(
-                    settings::item::builder("Hardware Trust")
-                        .description(hw.summary.as_str())
-                        .control(text::caption(if hw.protected {
-                            "Protected"
-                        } else {
-                            "Not protected"
-                        })),
-                );
-            }
 
             let status_desc = if page.uxp.connected {
                 let short_dev: String = page.uxp.device_id.chars().take(14).collect();
@@ -1213,11 +1197,10 @@ fn query_uxp_snapshot() -> UxpSnapshot {
 
 fn refresh_uxp_task() -> Task<crate::pages::Message> {
     Task::future(async move {
-        let (snap, hw) =
-            tokio::task::spawn_blocking(|| (query_uxp_snapshot(), read_hardware_trust_summary()))
-                .await
-                .unwrap_or_default();
-        crate::pages::Message::Minos(Message::Refreshed(Box::new(snap), hw))
+        let snap = tokio::task::spawn_blocking(query_uxp_snapshot)
+            .await
+            .unwrap_or_default();
+        crate::pages::Message::Minos(Message::Refreshed(Box::new(snap)))
     })
 }
 
@@ -1258,62 +1241,4 @@ fn copy_to_wayland_clipboard(text: &str) {
             let _ = stdin.write_all(text.as_bytes());
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HardwareTrust {
-    pub summary: String,
-    /// Secure Boot runs on this device's own keys and the disk key is sealed to the TPM.
-    pub protected: bool,
-}
-
-fn read_hardware_trust_summary() -> Option<HardwareTrust> {
-    for p in [
-        "/run/minos/hardware-trust.json",
-        "/mnt/state/persist/current/var/lib/uxp/hardware-trust.json",
-    ] {
-        if let Ok(raw) = fs::read_to_string(Path::new(p))
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        {
-            let sb = match v
-                .get("secure_boot_posture")
-                .and_then(Value::as_str)
-                .unwrap_or("uninitialized")
-            {
-                "enrolled_custom" => "Secure Boot Enrolled",
-                "staged_for_setup_mode" => "Secure Boot Staged",
-                "generated_local_only" => "Device Keys Ready",
-                _ => "Secure Boot Uninitialized",
-            };
-            let tpm = if v
-                .get("tpm2_sealed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "TPM 2.0 Sealed"
-            } else {
-                "TPM 2.0 Unsealed"
-            };
-            let vault = if v
-                .get("recovery_key_escrowed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "Recovery Vault Escrowed to UXP"
-            } else if v
-                .get("has_recovery_key")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "Recovery Vault Ready"
-            } else {
-                "Local Keyring"
-            };
-            return Some(HardwareTrust {
-                protected: sb == "Secure Boot Enrolled" && tpm == "TPM 2.0 Sealed",
-                summary: format!("{sb} · {tpm} · {vault}"),
-            });
-        }
-    }
-    None
 }

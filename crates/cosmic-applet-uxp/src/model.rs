@@ -115,10 +115,6 @@ impl GuestInvitation {
 pub struct RefreshSnapshot {
     pub control_status: Option<(bool, Vec<CapabilityLease>)>,
     pub peers: Vec<FabricPeerInfo>,
-    pub current_os_generation: Option<u64>,
-    pub pending_os_generation: Option<u64>,
-    pub staged_os_generation: Option<u64>,
-    pub hardware_trust_line: Option<String>,
     pub agent: Option<AgentView>,
 }
 
@@ -370,14 +366,6 @@ pub struct AppletModel {
     /// When the request cards last appeared, left or moved.
     #[serde(skip)]
     requests_changed: Option<Instant>,
-    pub current_os_generation: Option<u64>,
-    pub pending_os_generation: Option<u64>,
-    #[serde(default)]
-    pub staged_os_generation: Option<u64>,
-    #[serde(default)]
-    pub os_update_note: Option<String>,
-    #[serde(default)]
-    pub hardware_trust_line: Option<String>,
     guest_seq: u64,
 }
 
@@ -551,8 +539,7 @@ impl AppletModel {
             Err(e) => Some(e),
         };
         self.refresh_peers(uxp_root);
-        self.refresh_os_generations(uxp_root);
-        self.refresh_hardware_trust();
+        self.prune_expired_guest_shares();
         self.refresh_agent_default();
         match control_err {
             Some(e) => Err(e),
@@ -576,17 +563,11 @@ impl AppletModel {
             ..Self::new()
         };
         tmp.refresh_peers(uxp_root);
-        tmp.refresh_os_generations(uxp_root);
-        tmp.refresh_hardware_trust();
         let agent = fetch_agent_view_default();
 
         RefreshSnapshot {
             control_status,
             peers: tmp.peers,
-            current_os_generation: tmp.current_os_generation,
-            pending_os_generation: tmp.pending_os_generation,
-            staged_os_generation: tmp.staged_os_generation,
-            hardware_trust_line: tmp.hardware_trust_line,
             agent,
         }
     }
@@ -600,12 +581,6 @@ impl AppletModel {
         self.peers = snap.peers;
         for p in &mut self.peers {
             p.is_default_compute = p.name == self.default_compute_peer;
-        }
-        self.current_os_generation = snap.current_os_generation;
-        self.pending_os_generation = snap.pending_os_generation;
-        self.staged_os_generation = snap.staged_os_generation;
-        if snap.hardware_trust_line.is_some() {
-            self.hardware_trust_line = snap.hardware_trust_line;
         }
         match snap.agent {
             Some(view) => self.apply_agent_view(view, unix_now()),
@@ -624,54 +599,6 @@ impl AppletModel {
                 true
             }
         });
-    }
-
-    fn refresh_hardware_trust(&mut self) {
-        for cand in [
-            Path::new("/run/minos/hardware-trust.json"),
-            Path::new("/mnt/state/persist/current/var/lib/uxp/hardware-trust.json"),
-        ] {
-            if let Ok(raw) = fs::read_to_string(cand)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-            {
-                let sb = match v
-                    .get("secure_boot_posture")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("uninitialized")
-                {
-                    "enrolled_custom" => "SB Enrolled",
-                    "staged_for_setup_mode" => "SB Staged",
-                    "generated_local_only" => "SB Local",
-                    _ => "SB Off",
-                };
-                let tpm = if v
-                    .get("tpm2_sealed")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false)
-                {
-                    "TPM2"
-                } else {
-                    "Passphrase"
-                };
-                let vault = if v
-                    .get("recovery_key_escrowed")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false)
-                {
-                    "Vault Escrowed"
-                } else if v
-                    .get("has_recovery_key")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false)
-                {
-                    "Vault Local"
-                } else {
-                    "No Recovery Key"
-                };
-                self.hardware_trust_line = Some(format!("{sb} · {tpm} · {vault}"));
-                return;
-            }
-        }
     }
 
     /// Poll `uxp-agent`'s local Unix socket for pairings, access requests and grants.
@@ -842,42 +769,6 @@ impl AppletModel {
         removed
     }
 
-    /// Trigger background OTA update check & atomic staging (`minos-updater`).
-    pub fn trigger_os_update_pull(&mut self) -> Result<String, String> {
-        use std::process::Command;
-        if let Ok(st) = Command::new("systemctl")
-            .args(["start", "minos-updater.service"])
-            .status()
-            && st.success()
-        {
-            let msg = "OTA update check & staging finished.".to_string();
-            self.os_update_note = Some(msg.clone());
-            return Ok(msg);
-        }
-        match Command::new("minos-updater").arg("pull").output() {
-            Ok(out) if out.status.success() => {
-                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let summary = if txt.is_empty() {
-                    "System is up to date.".into()
-                } else {
-                    txt
-                };
-                self.os_update_note = Some(summary.clone());
-                Ok(summary)
-            }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                self.os_update_note = Some(format!("Update check error: {err}"));
-                Err(err)
-            }
-            Err(e) => {
-                let msg = format!("minos-updater unavailable: {e}");
-                self.os_update_note = Some(msg.clone());
-                Err(msg)
-            }
-        }
-    }
-
     fn refresh_peers(&mut self, uxp_root: &Path) {
         let dev_dir = uxp_root.join("dev");
         let mut peers = Vec::new();
@@ -907,59 +798,6 @@ impl AppletModel {
         self.peers = peers;
     }
 
-    fn refresh_os_generations(&mut self, uxp_root: &Path) {
-        // Prune expired guest shares automatically on refresh
-        self.prune_expired_guest_shares();
-
-        // 1. Live bare-metal / OTA status snapshot (`/run/minos/update-status.json` or `/mnt/state/...`)
-        for status_cand in [
-            Path::new("/run/minos/update-status.json"),
-            Path::new("/mnt/state/cache/uxp/db/update-status.json"),
-        ] {
-            if let Ok(raw) = fs::read_to_string(status_cand)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-            {
-                let cur = v.get("current_generation").and_then(|x| x.as_u64());
-                let staged = v.get("staged_generation").and_then(|x| x.as_u64());
-                let avail = v.get("available_generation").and_then(|x| x.as_u64());
-                if cur.is_some() || staged.is_some() || avail.is_some() {
-                    self.current_os_generation = cur.or_else(read_cmdline_minos_gen);
-                    self.staged_os_generation = staged;
-                    self.pending_os_generation = staged.or(avail);
-                    return;
-                }
-            }
-        }
-
-        // 2. Fallback to `/proc/cmdline` (`minos.gen=<N>`) when booted on bare-metal before first update check
-        if let Some(booted_gen) = read_cmdline_minos_gen() {
-            self.current_os_generation = Some(booted_gen);
-        } else {
-            let cur: PathBuf = uxp_root.join("dev/local/sys/os_generation");
-            self.current_os_generation = fs::read_to_string(cur)
-                .ok()
-                .and_then(|s| s.trim().parse().ok());
-        }
-
-        let latest: PathBuf = uxp_root.join("dev/builder/fs/os/current");
-        let builder_gen = fs::read_to_string(latest)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        self.pending_os_generation = match (self.current_os_generation, builder_gen) {
-            (Some(c), Some(b)) if b > c => Some(b),
-            _ => None,
-        };
-    }
-}
-
-fn read_cmdline_minos_gen() -> Option<u64> {
-    let raw = fs::read_to_string("/proc/cmdline").ok()?;
-    for tok in raw.split_whitespace() {
-        if let Some(val) = tok.strip_prefix("minos.gen=") {
-            return val.parse::<u64>().ok();
-        }
-    }
-    None
 }
 
 fn resolve_guest_share_dir(kind: &GuestShareKind) -> PathBuf {
@@ -1307,7 +1145,6 @@ mod tests {
         fs::create_dir_all(tmp.join("dev/builder/fs/os")).unwrap();
         fs::write(tmp.join("dev/builder/fs/os/current"), "43\n").unwrap();
         fs::create_dir_all(tmp.join("dev/local/sys")).unwrap();
-        fs::write(tmp.join("dev/local/sys/os_generation"), "42\n").unwrap();
         fs::create_dir_all(tmp.join("dev/watch/sys")).unwrap();
         fs::write(tmp.join("dev/watch/sys/battery"), "91%\n").unwrap();
 
@@ -1335,7 +1172,6 @@ mod tests {
 
         assert_eq!(applet.peers.len(), 3);
         assert_eq!(applet.active_leases.len(), 1);
-        assert_eq!(applet.pending_os_generation, Some(43));
         assert_eq!(applet.pill().label, "● 3 · ⚡1");
 
         // Profile-U guest drop-box creation & revocation
@@ -1440,7 +1276,6 @@ mod tests {
         )
         .unwrap();
         fs::create_dir_all(tmp.join("dev/local/sys")).unwrap();
-        fs::write(tmp.join("dev/local/sys/os_generation"), "17\n").unwrap();
 
         let mut applet = AppletModel::new();
         let err = applet.refresh(&FailingControl, &tmp).unwrap_err();
@@ -1448,7 +1283,6 @@ mod tests {
         assert_eq!(applet.peers.len(), 2);
         assert_eq!(applet.peers[1].name, "phone");
         assert_eq!(applet.peers[1].battery.as_deref(), Some("85% ⚡"));
-        assert_eq!(applet.current_os_generation, Some(17));
 
         let _ = fs::remove_dir_all(&tmp);
     }

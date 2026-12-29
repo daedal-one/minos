@@ -593,6 +593,9 @@
         extensions-reboot = import ./nixos/tests/extensions-reboot.nix {
           inherit pkgs self;
         };
+        minos-repositories = import ./nixos/tests/repositories.nix {
+          inherit pkgs self;
+        };
         rootless-podman = import ./nixos/tests/rootless-podman.nix {
           inherit pkgs self;
         };
@@ -602,6 +605,10 @@
         service-sandbox = import ./nixos/tests/service-sandbox.nix {
           inherit pkgs self;
         };
+        updates-desktop = import ./nixos/tests/updates-desktop.nix {
+          inherit pkgs self;
+        };
+        minos-cli = import ./nixos/tests/minos-cli.nix { inherit pkgs; };
         login-scripts = pkgs.runCommand "minos-login-scripts" { } ''
           bash ${./nixos}/tests/login-scripts.sh
           touch $out

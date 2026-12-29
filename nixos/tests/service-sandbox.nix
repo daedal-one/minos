@@ -99,6 +99,7 @@ let
     minos-flatpak-state = 13;
     minos-setupd = 16;
     minos-updater = 35;
+    minos-update-install = 35;
   };
   systemLimits = {
     "uxp-agent@" = 22;

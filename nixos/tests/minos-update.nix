@@ -129,10 +129,12 @@ let
         done
 
         cp -al "$TMPDIR/image/g2" "$TMPDIR/image/bad-signature"
-        head="$TMPDIR/image/bad-signature/channels/${system}/stable.json"
-        jq '.latest_generation = 4 | .release.statement.generation = 4' "$head" > head.json
-        rm "$head"
-        cp head.json "$head"
+        # The head by key too: the updater would take the genuine release from there.
+        for head in "$TMPDIR/image/bad-signature/channels/${system}"/stable*.json; do
+          jq '.latest_generation = 4 | .release.statement.generation = 4' "$head" > head.json
+          rm "$head"
+          cp head.json "$head"
+        done
 
         mkdir -p "$out"
         mksquashfs "$TMPDIR/image" "$out/repo.img" -all-root -comp zstd -processors "$NIX_BUILD_CORES" -no-progress

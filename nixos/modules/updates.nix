@@ -19,10 +19,6 @@ let
     else
       self.packages.${system}.uxp-boot;
 
-  declarativeSourcesFile = pkgs.writeText "minos-declarative-update-sources.conf" (
-    lib.concatStringsSep "\n" cfg.sources + "\n"
-  );
-
   updaterBin = pkgs.writeShellScriptBin "minos-updater" ''
     set -euo pipefail
     export PATH="${
@@ -46,39 +42,16 @@ let
     UXP_ROOT="${cfg.uxpRoot}"
     CHANNEL="${cfg.channel}"
 
-    # Collect trusted ML-DSA-65 OS Release Publisher public keys (separate from UXP Fabric Admin keys)
-    PUBKEY_ARGS=()
-    ${lib.concatMapStringsSep "\n" (
-      p: ''[ -r ${lib.escapeShellArg (toString p)} ] && PUBKEY_ARGS+=(--pubkey ${lib.escapeShellArg (toString p)})''
-    ) cfg.publisherPublicKeys}
-    for cand in \
-      "$STATE_DIR/persist/current/etc/minos/publisher.pub" \
-      "/etc/minos/publisher.pub"; do
-      if [ -r "$cand" ]; then
-        PUBKEY_ARGS+=(--pubkey "$cand")
-      fi
-    done
-
-    if [ "''${#PUBKEY_ARGS[@]}" -eq 0 ]; then
-      echo "minos-updater: no trusted OS publisher.pub found in $STATE_DIR/persist/current/etc/minos/publisher.pub" >&2
-      exit 1
+    # Extra sources for one computer. New setups use `minos repo add`.
+    SOURCE_ARGS=(--repositories ${config.minos.repositoriesFile})
+    if [ -r /etc/minos/update-sources.conf ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        trimmed="$(printf '%s' "$line" | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ -n "$trimmed" ]; then
+          SOURCE_ARGS+=(--source "$trimmed")
+        fi
+      done < /etc/minos/update-sources.conf
     fi
-
-    # Optional extra update origins (empty by default: updates distribute natively over UXP fabric)
-    SOURCE_ARGS=()
-    for src_file in \
-      "${declarativeSourcesFile}" \
-      "$STATE_DIR/persist/current/etc/minos/update-sources.conf" \
-      "/etc/minos/update-sources.conf"; do
-      if [ -r "$src_file" ]; then
-        while IFS= read -r line || [ -n "$line" ]; do
-          trimmed="$(printf '%s' "$line" | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//')"
-          if [ -n "$trimmed" ]; then
-            SOURCE_ARGS+=(--source "$trimmed")
-          fi
-        done < "$src_file"
-      fi
-    done
 
     mkdir -p /run/minos
 
@@ -97,7 +70,6 @@ let
             --state "$STATE_DIR" \
             --uxp-root "$UXP_ROOT" \
             --channel "$CHANNEL" \
-            "''${PUBKEY_ARGS[@]}" \
             "''${SOURCE_ARGS[@]}" \
             "$@"
         fi
@@ -108,7 +80,6 @@ let
           --esp "$ESP_DIR" \
           --uxp-root "$UXP_ROOT" \
           --channel "$CHANNEL" \
-          "''${PUBKEY_ARGS[@]}" \
           "''${SOURCE_ARGS[@]}" \
           "$@"
         ;;
@@ -136,6 +107,82 @@ let
       install -m 0644 "${cfg.stateDir}/persist/current/var/lib/uxp/hardware-trust.json" /run/minos/hardware-trust.json
     fi
   '';
+  updaterService = action: {
+    description = "MinOS system update";
+    after = [
+      "network-online.target"
+      "boot.mount"
+      "mnt-state.mount"
+    ];
+    wants = [ "network-online.target" ];
+    unitConfig.ConditionPathExists = "${cfg.stateDir}/cache/uxp/db/watermark.json";
+    serviceConfig = sandbox.updateState // {
+      Type = "oneshot";
+      ProtectHome = "read-only";
+      PrivateNetwork = false;
+      IPAddressDeny = "";
+      RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
+      ReadWritePaths = [ "-${cfg.stateDir}" "-${cfg.espDir}" "-/run/minos" ];
+      ExecStart = "${updaterBin}/bin/minos-updater ${action}";
+    };
+  };
+
+  updateNotice = pkgs.writeShellApplication {
+    name = "minos-update-notice";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gnused
+      pkgs.inotify-tools
+      pkgs.jq
+      pkgs.libnotify
+    ];
+    text = ''
+      status=/run/minos/update-status.json
+      told="$STATE_DIRECTORY/told"
+      sender="$RUNTIME_DIRECTORY/sender"
+      shown="$RUNTIME_DIRECTORY/id"
+      echo 0 > "$shown"
+      running=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^minos\.gen=//p')
+
+      # Runs in the background until the notification is clicked, dismissed or replaced.
+      announce() {
+        exec 3< <(exec notify-send --app-name=MinOS --icon=software-update-available-symbolic \
+          --print-id --replace-id="$(cat "$shown")" --action=default="Open Settings" "$1" "$2")
+        echo "$!" > "$sender"
+        read -r id <&3
+        echo "$id" > "$shown"
+        echo "$1" > "$told"
+        if read -r _ <&3; then
+          # Services do not have the PATH of the desktop, and Settings starts other programs.
+          /run/current-system/sw/bin/systemd-run --user --collect \
+            --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
+            /run/current-system/sw/bin/cosmic-settings updates
+        fi
+      }
+
+      # The status file is replaced on every check.
+      while read -r _; do
+        [ -r "$status" ] || continue
+        read -r staged available < <(jq -r '"\(.staged_generation // 0) \(.available_generation // 0)"' "$status")
+        if [ "$staged" -gt "''${running:-0}" ]; then
+          title="MinOS version $staged is ready"
+          body="It starts at the next restart."
+        elif ${lib.boolToString (!cfg.autoStage)} && [ "$available" -gt "''${running:-0}" ]; then
+          title="MinOS version $available is available"
+          body="Download it in Settings."
+        else
+          continue
+        fi
+        if [ -r "$told" ] && [ "$(cat "$told")" = "$title" ]; then
+          continue
+        fi
+        if [ -r "$sender" ]; then
+          kill "$(cat "$sender")" 2>/dev/null || true
+        fi
+        announce "$title" "$body" &
+      done < <(echo; exec inotifywait --quiet --monitor --event moved_to --format x /run/minos)
+    '';
+  };
 in
 {
   options.minos.updates = {
@@ -151,9 +198,8 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = ''
-        Optional additional repository paths or URLs. Empty by default because MinOS distributes
-        updates directly through your personal UXP fabric (`uxp-agent` `home/os-repo` and
-        `/uxp/dev/<peer>/fs/os`).
+        `https://` addresses or folders to ask for MinOS updates and extensions, after the user's
+        own devices.
       '';
     };
 
@@ -195,6 +241,37 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    minos.cli.commands = {
+      update = {
+        summary = "Update the system";
+        order = 20;
+        defaultAction = "install";
+        actions = {
+          install = {
+            summary = "Download the newest version; it starts at the next restart";
+            run = "${updaterBin}/bin/minos-updater pull";
+            root = true;
+          };
+          check = {
+            summary = "Look for a newer version without downloading it";
+            run = "${updaterBin}/bin/minos-updater check";
+            root = true;
+          };
+          clean = {
+            summary = "Delete files of versions that are no longer kept";
+            run = "${updaterBin}/bin/minos-updater gc";
+            root = true;
+          };
+        };
+      };
+      disk.summary = lib.mkDefault "Recovery key of the encrypted disk";
+      disk.actions.escrow = {
+        summary = "Save the recovery key to your own UXP devices";
+        run = "${escrowVaultBin}/bin/minos-escrow-vault";
+        root = true;
+      };
+    };
+
     environment.systemPackages = [
       updaterBin
       escrowVaultBin
@@ -206,7 +283,7 @@ in
     ];
 
     # Mirror non-secret hardware trust posture (`0644`) into `/run/minos/hardware-trust.json`
-    # so `minos-launcher` and `cosmic-applet-uxp` can display Secure Boot + TPM2 + Vault Escrow status.
+    # so Settings can display Secure Boot + TPM2 + Vault Escrow status.
     systemd.services.minos-hardware-trust-sync = {
       description = "Publish non-secret MinOS Secure Boot & TPM2 hardware trust status to /run/minos";
       wantedBy = [ "multi-user.target" ];
@@ -246,23 +323,23 @@ in
       };
     };
 
-    systemd.services.minos-updater = {
-      description = "MinOS UXP Fabric OTA Update Check, ML-DSA-65 Verifier & Local Secure Boot Stager";
-      after = [
-        "network-online.target"
-        "boot.mount"
-        "mnt-state.mount"
-      ];
-      wants = [ "network-online.target" ];
-      unitConfig.ConditionPathExists = "${cfg.stateDir}/cache/uxp/db/watermark.json";
-      serviceConfig = sandbox.updateState // {
-        Type = "oneshot";
-        ProtectHome = "read-only";
-        PrivateNetwork = false;
-        IPAddressDeny = "";
-        RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
-        ReadWritePaths = [ "-${cfg.stateDir}" "-${cfg.espDir}" "-/run/minos" ];
-        ExecStart = "${updaterBin}/bin/minos-updater ${if cfg.autoStage then "pull" else "check"}";
+    systemd.services.minos-updater = updaterService (if cfg.autoStage then "pull" else "check");
+    # "Download" in Settings.
+    systemd.services.minos-update-install = updaterService "pull";
+
+    # One notification per version, for whoever is logged in. A click opens Settings.
+    systemd.user.services.minos-update-notice = {
+      description = "Tell the user about new versions of MinOS";
+      wantedBy = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      unitConfig.ConditionUser = "!@system";
+      serviceConfig = {
+        StateDirectory = "minos-update-notice";
+        RuntimeDirectory = "minos-update-notice";
+        ExecStart = lib.getExe updateNotice;
+        Restart = "on-failure";
+        RestartSec = 5;
       };
     };
 
@@ -277,12 +354,13 @@ in
       };
     };
 
-    # Allow active local wheel desktop users (`cosmic-applet-uxp` and `minos-launcher`) to trigger
-    # `minos-updater.service` and `minos-vault-escrow.service` without a modal root password prompt.
+    # Allow active local wheel desktop users (Settings, `uxp-approve`, `minos-launcher`) to start
+    # `minos-updater.service`, `minos-update-install.service` and `minos-vault-escrow.service` without a modal root password prompt.
     security.polkit.extraConfig = lib.mkIf config.security.polkit.enable ''
       polkit.addRule(function(action, subject) {
         if (action.id == "org.freedesktop.systemd1.manage-units" &&
             (action.lookup("unit") == "minos-updater.service" ||
+             action.lookup("unit") == "minos-update-install.service" ||
              action.lookup("unit") == "minos-vault-escrow.service") &&
             subject.isInGroup("wheel") &&
             subject.active) {

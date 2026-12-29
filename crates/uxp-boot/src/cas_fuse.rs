@@ -1008,8 +1008,11 @@ pub fn fetch_upstream_object_with_options_and_progress(
                 proto,
                 "--connect-timeout",
                 "10",
-                "--max-time",
-                "120",
+                // Give up on a stalled download, not on a large file over a slow line.
+                "--speed-limit",
+                "1000",
+                "--speed-time",
+                "30",
                 "--max-filesize",
                 "536870912",
                 "--retry",

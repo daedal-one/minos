@@ -15,9 +15,11 @@
     ./app-store.nix
     ./base-tools.nix
     ./browser.nix
+    ./cli.nix
     ./containers.nix
     ./dev-tools.nix
     ./fingerprint.nix
+    ./repositories.nix
     ./selinux
   ];
 }
