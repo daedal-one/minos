@@ -17,7 +17,10 @@ pkgs.testers.nixosTest {
       minos.appStore.enable = heavy;
       minos.browser.enable = heavy;
 
-      environment.systemPackages = [ pkgs.jq ];
+      # As in the desktop VM profile; the modules do not install it.
+      environment.systemPackages = [
+        self.packages.${pkgs.stdenv.hostPlatform.system}.uxp-mcp-bridge
+      ];
       users.users.alice = {
         isNormalUser = true;
         extraGroups = [ "wheel" "video" "audio" ];
@@ -34,6 +37,17 @@ pkgs.testers.nixosTest {
     machine.succeed("command -v uxp-mcp-bridge")
     machine.succeed("command -v minos-launcher")
     machine.succeed("command -v cosmic-applet-uxp")
+
+    # Everyday command-line tools and man pages (minos.baseTools)
+    for tool in "file jq rsync tree unzip vim zip git htop lsof killall strace dig lspci lsusb".split():
+        machine.succeed(f"command -v {tool}")
+    machine.succeed("man -w rsync git git-commit")
+
+    # mise reads the MinOS defaults, and ordinary Linux programs find a loader (minos.devTools)
+    machine.succeed("su -l alice -c 'mise settings get all_compile' | grep -qx false")
+    machine.succeed("su -l alice -c 'mise settings get paranoid' | grep -q config")
+    machine.succeed("su -l alice -c 'echo $PATH' | grep -q ':/home/alice/.local/share/mise/shims'")
+    machine.succeed("test -e /lib/ld-linux-aarch64.so.1 || test -e /lib64/ld-linux-x86-64.so.2")
 
     # Verify COSMIC panel applet desktop entry is registered for zero-patch discovery
     machine.succeed("test -f /run/current-system/sw/share/applications/com.minos.CosmicAppletUxp.desktop")

@@ -151,6 +151,10 @@ let
     mustnot write .pam_environment
     mustnot write .local/share/applications/probe.desktop
     mustnot write .local/state/nix/probe
+    mustnot write .config/mise/config.toml
+    mustnot write .local/share/mise/shims/probe
+    mustnot write .local/state/mise/trusted-configs/probe
+    mustnot write .cache/mise/probe
     mustnot ls .var/app
     mustnot ls .local/share/flatpak
     mustnot ls "$XDG_RUNTIME_DIR/minos-mcp"

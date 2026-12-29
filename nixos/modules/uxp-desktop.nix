@@ -54,6 +54,11 @@ let
     "%h/.local/share/dbus-1"
     "%h/.local/share/systemd"
     "%h/.local/state/nix"
+    # Tools the user runs, and the record of which project configs they trust.
+    "%h/.config/mise"
+    "%h/.local/share/mise"
+    "%h/.local/state/mise"
+    "%h/.cache/mise"
   ];
   # A path that does not exist cannot be protected by systemd's `-` prefix, so pre-create
   # every hidden and read-only target a command could otherwise create after unit start.
@@ -64,7 +69,8 @@ let
       .config/autostart .config/systemd .config/environment.d .config/fish .config/cosmic \
       .config/mozilla .config/chromium .config/minos .local/bin .local/share/applications \
       .local/share/dbus-1 .local/share/systemd .local/share/flatpak \
-      .local/share/minos-apps/org.mozilla.firefox .local/state/nix
+      .local/share/minos-apps/org.mozilla.firefox .local/state/nix \
+      .config/mise .local/share/mise .local/state/mise .cache/mise
     mkdir -p -m 0700 .ssh .gnupg .local/share/keyrings
     if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
       mkdir -p -m 0700 \

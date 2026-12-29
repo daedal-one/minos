@@ -19,6 +19,8 @@ Bare-metal images (and the HVF VM) ship:
 - **ArtCraft apps:** PhotoCraft, VectorCraft, WordCraft and PdfCraft, built from the `daedal-one/*` `cosmic-minos` forks pinned in `flake.lock` (`minos.craftApps`; compiled at image build time).
 - AgentShell starts the same per-user services as COSMIC (`/uxp` mount, portals, `minosd`), but no XDG autostart entries. Its `mpv` cannot play web URLs (no yt-dlp).
 - **COSMIC Store** with Flatpak and Flathub (`minos.appStore`). Users in `wheel` install without a password prompt on their local session; others need an administrator. On bare metal, installed apps persist on the state partition and are not reverted by an OS rollback; in the VMs they are lost at shutdown.
+- **Everyday command-line tools** (`minos.baseTools`): `git`, `jq`, `rsync`, `vim`, `file`, `tree`, `zip`/`unzip`, `htop`, `lsof`, `strace`, `killall`, `dig`, `lspci`, `lsusb`, and man pages. `git` is the minimal build, without `git send-email`, `gitk` and `git svn`.
+- **More tools with mise** (`minos.devTools`): `mise use -g ripgrep node@24` installs tools and runtimes into your home, with no root and no reboot; a project's `mise.toml` selects its own versions. `nix-ld` lets ordinary Linux programs run.
 - **Firefox** with enterprise policies (`minos.browser`), default handler for web links. See [Browser policies](docs/system-architecture.md#8-browser-policies-and-applications).
 
 MinOS has no Secret Service keyring (`minos.cosmic.pureRust`): Firefox is unaffected, but Flatpak apps that expect one store logins unprotected inside the encrypted home, or ask to sign in again.
