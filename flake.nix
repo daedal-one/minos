@@ -590,6 +590,9 @@
         approval-screen = import ./nixos/tests/approval-screen {
           inherit pkgs self;
         };
+        extensions-reboot = import ./nixos/tests/extensions-reboot.nix {
+          inherit pkgs self;
+        };
         rootless-podman = import ./nixos/tests/rootless-podman.nix {
           inherit pkgs self;
         };
