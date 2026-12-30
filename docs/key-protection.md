@@ -67,6 +67,7 @@ the flake check `key-service`:
 - The user's programs cannot read the service's files or memory, stop it, open the TPM, send
   requests to the approval screen, or get a signature. Root is refused a signature as well.
 - Setting a PIN, and approving a change after a wrong and then the right PIN, work on the screen.
+  Since 2026-12-30 the test uses the dialog of section 4.2, where the PIN is asked for now.
 - After ten wrong PINs the right one does not work either, and the TPM refuses to let root reset the
   count. The device key, and unlocking at login, go on working.
 - Logging out locks the keys. With a different PCR 7 the TPM releases nothing.

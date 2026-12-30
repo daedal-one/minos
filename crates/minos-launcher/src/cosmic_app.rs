@@ -35,7 +35,7 @@ use crate::intent::{
 use crate::llm::{AgentConfig, LlmClient, ProviderKind, ToolCall};
 use crate::pop_ipc::{IconSource, PopActionOutcome, PopLauncherBridge, SearchResult};
 use crate::uxp_identity::{
-    AgentStatusSummary, EnrolInvite, FabricMembership, JoinCode, MirroredFabricProfile,
+    AgentStatusSummary, FabricMembership, JoinCode, MirroredFabricProfile,
     PairingAgentSnapshot, PairingCandidate, PairingStatus, PendingEnrolItem, PendingQuickStartItem,
     UxpIdentity, agent_status_via_socket, clear_ble_nudge_via_socket, decide_enrol_via_socket,
     default_agent_socket, detect_local_user_profile, join_via_agent_socket,
@@ -404,7 +404,7 @@ impl cosmic::Application for MinosApp {
 
         let is_configured = match &cfg {
             Some(c) if !c.ai_enabled => true,
-            Some(_) => uxp_identity.is_some(),
+            Some(_) => !needs_uxp_identity(uxp_identity.as_ref()),
             None => false,
         };
 
@@ -760,40 +760,35 @@ impl cosmic::Application for MinosApp {
                     self.uxp_status = "Give this device a name first.".into();
                     return Task::none();
                 }
-                let path = UxpIdentity::default_path();
-                let created = match self.uxp_mode {
-                    UxpSetupMode::Standalone => {
-                        if let Ok(mut summary) = agent_status_via_socket(&default_agent_socket()) {
-                            if summary.device_name.trim().is_empty() {
-                                summary.device_name = name.to_string();
-                            }
-                            let fabric_id = summary.fabric_id.clone();
-                            UxpIdentity::from_agent_summary(
-                                &summary,
-                                FabricMembership::Standalone {
-                                    fabric_id,
-                                    root_public_key: String::new(),
-                                },
-                            )
-                        } else {
-                            UxpIdentity::create_standalone(name, &path)
-                        }
+                if self.uxp_mode == UxpSetupMode::Join {
+                    let invite_uri = self.uxp_invite.trim().to_string();
+                    if !invite_uri.starts_with("uxp-enrol:") {
+                        self.uxp_status = "✗ An invitation starts with 'uxp-enrol:'.".into();
+                        return Task::none();
                     }
-                    UxpSetupMode::Join => EnrolInvite::parse(&self.uxp_invite)
-                        .and_then(|inv| UxpIdentity::create_joining(name, &inv)),
-                };
-                match created.and_then(|id| id.save_to(&path).map(|()| id)) {
-                    Ok(id) => {
-                        if self.uxp_mode == UxpSetupMode::Join {
-                            self.uxp_identity = Some(id);
-                            self.uxp_joining = true;
-                            self.uxp_join_code = None;
-                            self.uxp_status = "Connecting to fabric admin…".into();
-                            let invite_uri = self.uxp_invite.trim().to_string();
-                            return spawn_join_rpc_task(move || {
-                                join_via_agent_socket(&default_agent_socket(), &invite_uri)
-                            });
+                    self.uxp_joining = true;
+                    self.uxp_join_code = None;
+                    self.uxp_status = "Connecting to fabric admin…".into();
+                    return spawn_join_rpc_task(move || {
+                        join_via_agent_socket(&default_agent_socket(), &invite_uri)
+                    });
+                }
+                let created = agent_status_via_socket(&default_agent_socket())
+                    .map_err(|e| format!("UXP is not running yet ({e}). Try again in a moment."))
+                    .and_then(|mut summary| {
+                        if summary.device_name.trim().is_empty() {
+                            summary.device_name = name.to_string();
                         }
+                        let fabric_id = summary.fabric_id.clone();
+                        let fabric = FabricMembership::Standalone { fabric_id };
+                        let id = UxpIdentity::from_agent_summary(&summary, fabric)
+                            .map_err(|e| e.to_string())?;
+                        id.save_to(&UxpIdentity::default_path())
+                            .map_err(|e| e.to_string())?;
+                        Ok(id)
+                    });
+                match created {
+                    Ok(id) => {
                         self.uxp_status = identity_summary(&id);
                         self.uxp_identity = Some(id);
                     }
@@ -944,7 +939,6 @@ impl cosmic::Application for MinosApp {
                             device_name: snap.device_name.clone(),
                             device_id: snap.device_id.clone(),
                             fabric_id: snap.fabric_id.clone(),
-                            algorithm: "ml-dsa-65".into(),
                         };
                         let stop_task = stop_pairing_task();
                         let finish_task = self.update(Message::UxpJoinFinished(Ok((
@@ -1035,22 +1029,12 @@ impl cosmic::Application for MinosApp {
                                 &peer,
                                 &peer_id,
                             )
-                        } else if let Some(existing) = self
-                            .uxp_identity
-                            .as_ref()
-                            .filter(|id| !id.device_id.trim().is_empty())
-                        {
-                            UxpIdentity::create_enrolled_with_device_id(
-                                &name,
-                                &existing.device_id,
-                                &fabric_id,
-                                &peer,
-                                &peer_id,
-                            )
+                            .ok()
                         } else {
-                            UxpIdentity::create_enrolled(&name, &fabric_id, &peer, &peer_id)
+                            // The agent stopped right after joining. Setup asks again later.
+                            None
                         };
-                        if let Ok(id) = created {
+                        if let Some(id) = created {
                             let _ = id.save_to(&UxpIdentity::default_path());
                             self.uxp_identity = Some(id);
                         }
@@ -1075,11 +1059,11 @@ impl cosmic::Application for MinosApp {
                         return trigger_hardware_vault_escrow_task();
                     }
                     Err(err) => {
-                        if is_socket_unavailable(&err) && self.uxp_identity.is_some() {
-                            self.uxp_status = "✓ Identity saved locally (UXP service not reachable yet — you can retry or finish pairing from the UXP applet).".into();
+                        self.uxp_status = if is_socket_unavailable(&err) {
+                            "✗ UXP is not running yet. Try again in a moment.".into()
                         } else {
-                            self.uxp_status = format!("✗ Could not join fabric: {err}");
-                        }
+                            format!("✗ Could not join fabric: {err}")
+                        };
                     }
                 }
             }
@@ -1459,7 +1443,7 @@ impl cosmic::Application for MinosApp {
             }
             Message::TestConnectionResult(msg) => self.test_status = msg,
             Message::SaveSettings => {
-                if self.ai_enabled && self.uxp_identity.is_none() {
+                if self.ai_enabled && needs_uxp_identity(self.uxp_identity.as_ref()) {
                     self.page = SettingsPage::Uxp;
                     self.uxp_status =
                         "Set up this device's fabric identity first (start a new fabric or join an existing one).".into();
@@ -3756,7 +3740,7 @@ impl MinosApp {
         match self.uxp_mode {
             UxpSetupMode::Standalone => {
                 content = content.push(text::caption(
-                    "This device becomes the first admin. The fabric root key is written to uxp-fabric-root.json — move it offline afterwards.",
+                    "This device becomes the first admin of a new fabric.",
                 ));
                 let create_label = if self.uxp_identity.is_some() {
                     "Re-create identity"
@@ -3884,6 +3868,11 @@ impl MinosApp {
             )
             .into()
     }
+}
+
+/// Whether setup still has to record this device's identity. Without an agent there is none.
+fn needs_uxp_identity(identity: Option<&UxpIdentity>) -> bool {
+    identity.is_none() && default_agent_socket().exists()
 }
 
 fn is_socket_unavailable(err: &str) -> bool {
@@ -4157,18 +4146,6 @@ fn identity_summary(id: &UxpIdentity) -> String {
             id.device_name,
             id.short_device_id(),
             fabric_id.chars().take(12).collect::<String>()
-        ),
-        FabricMembership::PendingEnrol {
-            admin_device_id,
-            endpoints,
-            ..
-        } => format!(
-            "✓ {} is {} · waiting to enrol with {} at {}:{}",
-            id.device_name,
-            id.short_device_id(),
-            admin_device_id.chars().take(12).collect::<String>(),
-            endpoints.first().map(|e| e.addr.as_str()).unwrap_or("?"),
-            endpoints.first().map(|e| e.port).unwrap_or(0)
         ),
         FabricMembership::Enrolled { peer_name, .. } => format!(
             "✓ {} is {} · connected to {}",

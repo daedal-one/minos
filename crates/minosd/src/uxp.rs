@@ -276,8 +276,21 @@ pub fn parse_uxp_agent_status(raw: &Value, now_secs: u64) -> Value {
         })
         .unwrap_or_default();
 
+    // Names of the devices of a fabric that this version could not take over.
+    let pair_again: Vec<String> = raw
+        .get("pair_again")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| display_text(name, 40))
+        .collect();
+    let needs_update = raw.get("needs_update").and_then(Value::as_bool) == Some(true);
+
     json!({
         "connected": true,
+        "needs_update": needs_update,
+        "pair_again": pair_again,
         "device_id": device_id,
         "device_name": device_name,
         "fabric_id": fabric_id,
@@ -303,6 +316,8 @@ pub fn uxp_status_snapshot(store: &MinosStateStore) -> Value {
         Err(err) => json!({
             "connected": false,
             "error": err,
+            "needs_update": false,
+            "pair_again": [],
             "device_id": "",
             "device_name": "MinOS",
             "fabric_id": "",
@@ -638,6 +653,8 @@ mod tests {
                 "active": true,
                 "candidates": [{ "device_id": "d-phone", "device_name": "Phone", "medium": "ble" }]
             },
+            "needs_update": true,
+            "pair_again": ["Mac\u{202e}Book"],
             "pending_consents": [
                 {
                     "id": "req-live",
@@ -670,6 +687,7 @@ mod tests {
         assert_eq!(snap["connected"], true);
         assert_eq!(snap["device_name"], "minos");
         assert_eq!(snap["auto_clip"], true);
+        assert_eq!((&snap["needs_update"], &snap["pair_again"]), (&json!(true), &json!(["MacBook"])));
         assert_eq!(snap["pairing_active"], true);
         assert_eq!(snap["pairing_candidates"][0]["device_id"], "d-phone");
         let pending = snap["pending_consents"].as_array().unwrap();

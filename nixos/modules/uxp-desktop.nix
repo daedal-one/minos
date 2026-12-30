@@ -154,7 +154,7 @@ in
 
     clipboard = {
       enable = lib.mkEnableOption ''
-        the UXP clipboard bridge (`ipc/clip/current`): syncs the COSMIC Wayland clipboard with a
+        the UXP clipboard bridge (`ipc/clip`): syncs the COSMIC Wayland clipboard with a
         host peer (`uxp-clipd host` on macOS) and mirrors values under /uxp/dev/<peer>/ipc/clip
       '';
       hostAddress = lib.mkOption {
@@ -268,7 +268,7 @@ in
       };
 
       systemd.user.services.uxp-clipd = {
-        description = "UXP clipboard bridge (ipc/clip/current) to the host peer";
+        description = "UXP clipboard bridge (ipc/clip) to the host peer";
         wantedBy = [ "graphical-session.target" ];
         partOf = [ "graphical-session.target" ];
         after = [ "graphical-session.target" ];
@@ -297,7 +297,10 @@ in
           to = 7465;
         }
       ];
-      programs.fuse.userAllowOther = true;
+      programs.fuse = {
+        enable = true;
+        userAllowOther = true;
+      };
 
       users.groups.${agentSystemUser} = {
         gid = agentSystemUid;
@@ -508,6 +511,9 @@ in
           Environment = [
             "UXP_PAIRING_PEERS_FILE=/run/minos/uxp-pairing-peers"
           ];
+          # After a fallback to an earlier generation the state may be of a format that this agent
+          # does not know. It then gets back the copy from before. "-": the agent reports the rest.
+          ExecStartPre = "-${cfg.fabric.agentPackage}/bin/uxp-agent --config-dir /var/lib/uxp-agent/%i restore-state";
           ExecStart =
             "${cfg.fabric.agentPackage}/bin/uxp-agent run"
             + " --listen 0.0.0.0:${toString cfg.fabric.listenPort}"

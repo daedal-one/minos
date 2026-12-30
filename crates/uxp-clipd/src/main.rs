@@ -17,7 +17,7 @@ usage:
       reaches it at 10.0.2.2). Creates ~/.config/minos/uxp-clip-token (0600) if missing.
   uxp-clipd guest [--connect 10.0.2.2:7390] [--token-file PATH] [--uxp-root /uxp]
       Run inside MinOS. Bridges the Wayland clipboard <-> host and mirrors values to
-      /uxp/dev/<peer>/ipc/clip/current. Token defaults to the QEMU fw_cfg blob.
+      /uxp/dev/<peer>/ipc/clip/current.txt. Token defaults to the QEMU fw_cfg blob.
   uxp-clipd token [--token-file PATH]
       Print the host token path (creating the token if needed).
   uxp-clipd emit

@@ -55,8 +55,8 @@ pkgs.testers.nixosTest {
     # Smoke-test uxp-mcp-bridge MCP JSON-RPC initialize + tools/list + fabric monitoring over /tmp/uxp
     machine.succeed("""
       mkdir -p /tmp/uxp/dev/builder/ipc/proc /tmp/uxp/dev/watch/sys
-      echo "88%" > /tmp/uxp/dev/watch/sys/battery
-      echo "running (90%)" > /tmp/uxp/dev/builder/ipc/proc/nix-build-1
+      echo '{"level":88}' > /tmp/uxp/dev/watch/sys/battery.json
+      echo '{"id":"nix-build-1"}' > /tmp/uxp/dev/builder/ipc/proc/nix-build-1.json
 
       printf '%s\n%s\n' \
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \

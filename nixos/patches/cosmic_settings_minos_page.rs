@@ -168,6 +168,10 @@ pub struct GrantedConsentRow {
 #[derive(Debug, Clone, Default)]
 pub struct UxpSnapshot {
     pub connected: bool,
+    /// The version of UXP here is too old for the fabric.
+    pub needs_update: bool,
+    /// Names of the devices of a fabric that this version could not take over.
+    pub pair_again: Vec<String>,
     pub device_name: String,
     pub device_id: String,
     pub fabric_id: String,
@@ -599,6 +603,23 @@ fn uxp_fabric_section() -> Section<crate::pages::Message> {
                     .description(status_desc)
                     .control(pair_btn),
             );
+            if page.uxp.needs_update {
+                sec = sec.add(
+                    settings::item::builder("Update MinOS")
+                        .description("Your devices need a newer version of UXP")
+                        .control(text::body("")),
+                );
+            }
+            if !page.uxp.pair_again.is_empty() {
+                sec = sec.add(
+                    settings::item::builder("Pair your devices again")
+                        .description(format!(
+                            "{}. This version of UXP uses a new format.",
+                            page.uxp.pair_again.join(", ")
+                        ))
+                        .control(text::body("")),
+                );
+            }
 
             sec = sec
                 .add(
@@ -1173,6 +1194,15 @@ fn query_uxp_snapshot() -> UxpSnapshot {
 
     UxpSnapshot {
         connected: true,
+        needs_update: v.get("needs_update").and_then(Value::as_bool).unwrap_or(false),
+        pair_again: v
+            .get("pair_again")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect(),
         device_name: str_field(&v, "device_name"),
         device_id: str_field(&v, "device_id"),
         fabric_id: str_field(&v, "fabric_id"),

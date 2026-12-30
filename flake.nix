@@ -609,6 +609,9 @@
         key-service = import ./nixos/tests/key-service.nix {
           inherit pkgs self;
         };
+        first-boot-pairing = import ./nixos/tests/first-boot-pairing.nix {
+          inherit pkgs self;
+        };
         service-sandbox = import ./nixos/tests/service-sandbox.nix {
           inherit pkgs self;
         };

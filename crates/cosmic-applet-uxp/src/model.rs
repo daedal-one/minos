@@ -216,6 +216,7 @@ pub struct AgentView {
     pub pairing: Option<PairingStatus>,
     pub active_join: Option<JoinCode>,
     pub ble_nudge: Option<BleNudgeItem>,
+    pub notices: Vec<String>,
 }
 
 impl AgentView {
@@ -248,8 +249,31 @@ impl AgentView {
             ble_nudge: result
                 .get("ble_nudge")
                 .and_then(|n| BleNudgeItem::deserialize(n).ok()),
+            notices: status_notices(result),
         }
     }
+}
+
+/// What the user has to do because of a change of the UXP formats.
+fn status_notices(result: &serde_json::Value) -> Vec<String> {
+    let mut notices = Vec::new();
+    if result.get("needs_update").and_then(|v| v.as_bool()) == Some(true) {
+        notices.push("Update MinOS: your devices need a newer version of UXP.".to_string());
+    }
+    let names = result.get("pair_again").and_then(|v| v.as_array());
+    let names: Vec<String> = names
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .map(|name| display_text(name, 40))
+        .collect();
+    if !names.is_empty() {
+        notices.push(format!(
+            "Pair your devices again: {}. This version of UXP uses a new format.",
+            names.join(", ")
+        ));
+    }
+    notices
 }
 
 /// Aliases are chosen by the other device, so the id is shown beside them.
@@ -357,6 +381,8 @@ pub struct AppletModel {
     pub active_join: Option<JoinCode>,
     #[serde(skip)]
     pub ble_nudge: Option<BleNudgeItem>,
+    #[serde(skip)]
+    pub notices: Vec<String>,
     /// `(enrol id, service)` the user unchecked before approving that pairing.
     #[serde(skip)]
     enrol_unchecked: HashSet<(String, String)>,
@@ -446,6 +472,7 @@ impl AppletModel {
         }
         self.active_join = view.active_join;
         self.ble_nudge = view.ble_nudge;
+        self.notices = view.notices;
         self.enrol_unchecked
             .retain(|(id, _)| self.pending_enrols.iter().any(|e| &e.id == id));
         self.prune_expired_consents(now);
@@ -778,7 +805,7 @@ impl AppletModel {
                     && let Some(name) = entry.file_name().to_str()
                 {
                     let sys = entry.path().join("sys");
-                    let battery = fs::read_to_string(sys.join("battery"))
+                    let battery = fs::read_to_string(sys.join("battery.json"))
                         .ok()
                         .map(|s| format_battery_summary(&s))
                         .filter(|s| !s.is_empty());
@@ -994,7 +1021,7 @@ fn fetch_agent_view_default() -> Option<AgentView> {
     None
 }
 
-/// Format a peer's `sys/battery` file contents (JSON or plain text) into a compact status label.
+/// Format a peer's `sys/battery.json` contents (JSON or plain text) into a compact status label.
 pub fn format_battery_summary(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1146,7 +1173,7 @@ mod tests {
         fs::write(tmp.join("dev/builder/fs/os/current"), "43\n").unwrap();
         fs::create_dir_all(tmp.join("dev/local/sys")).unwrap();
         fs::create_dir_all(tmp.join("dev/watch/sys")).unwrap();
-        fs::write(tmp.join("dev/watch/sys/battery"), "91%\n").unwrap();
+        fs::write(tmp.join("dev/watch/sys/battery.json"), r#"{"level":91,"charging":false}"#).unwrap();
 
         let policy = Arc::new(PolicyEngine::new());
         let client = InProcessControl::new(Arc::clone(&policy));
@@ -1271,8 +1298,8 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("dev/phone/sys")).unwrap();
         fs::write(
-            tmp.join("dev/phone/sys/battery"),
-            r#"{"percent":85,"charging":true}"#,
+            tmp.join("dev/phone/sys/battery.json"),
+            r#"{"level":85,"charging":true}"#,
         )
         .unwrap();
         fs::create_dir_all(tmp.join("dev/local/sys")).unwrap();
@@ -1367,6 +1394,15 @@ mod tests {
         assert!(!applet.requests_settled(Instant::now()));
         applet.prune_expired_consents(1000);
         assert!(applet.pending_consents.is_empty() && applet.consents.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_formats_is_explained() {
+        assert!(AgentView::parse(&status()).notices.is_empty());
+        let raw = serde_json::json!({ "needs_update": true, "pair_again": ["Mac\u{202e}", "phone"] });
+        let notices = AgentView::parse(&raw).notices;
+        assert!(notices[0].starts_with("Update MinOS"));
+        assert!(notices[1].starts_with("Pair your devices again: Mac, phone."));
     }
 
     #[test]

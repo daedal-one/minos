@@ -12601,14 +12601,16 @@ ${cmdOut}minos$ `;
         consents: [],
         peers: [],
         active_leases: [],
-        hardware_trust: null
+        hardware_trust: null,
+        needs_update: false,
+        pair_again: []
       }
     };
     function updateDevicesPip() {
       const pip = document.getElementById("devices-pip");
       if (!pip) return;
       const d = uxpState.data;
-      const attention = (d.pending_consents?.length || 0) + (d.pending_enrols?.length || 0) + (d.active_join?.needs_confirmation ? 1 : 0);
+      const attention = (d.pending_consents?.length || 0) + (d.pending_enrols?.length || 0) + (d.active_join?.needs_confirmation ? 1 : 0) + (d.needs_update ? 1 : 0) + (d.pair_again?.length ? 1 : 0);
       const activeBubbles = (state.snapshot?.bubbles || []).filter(
         (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
       );
@@ -12650,7 +12652,9 @@ ${cmdOut}minos$ `;
           active_join: null,
           pending_enrols: [],
           pending_consents: [],
-          hardware_trust: null
+          hardware_trust: null,
+          needs_update: false,
+          pair_again: []
         };
       } finally {
         uxpState.refreshing = false;
@@ -12694,6 +12698,13 @@ ${cmdOut}minos$ `;
       updateDevicesPip();
       const onlinePeers = (d.peers || []).filter((p) => p.online).length;
       const statusRight = uxpState.daemonOffline ? "minosd offline" : d.connected ? onlinePeers > 0 ? `${onlinePeers} online` : "UXP attivo" : "Agente offline";
+      const pairAgain = (d.pair_again || []).join(", ");
+      const noticeHtml = [
+        d.needs_update ? "Aggiorna MinOS: i tuoi dispositivi richiedono una versione pi\xF9 recente di UXP." : "",
+        pairAgain ? `Associa di nuovo i tuoi dispositivi: ${pairAgain}. Questa versione di UXP usa un nuovo formato.` : ""
+      ].filter(Boolean).map(
+        (text) => `<div style="font-size:12px;padding:9px 10px;border-radius:12px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.38);">${escapeHtml(text)}</div>`
+      ).join("");
       const pendingConsentsHtml = (d.pending_consents || []).map(
         (c) => `
         <div style="padding:9px 10px;border-radius:12px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.38);display:flex;flex-direction:column;gap:6px;">
@@ -12796,6 +12807,7 @@ ${cmdOut}minos$ `;
       </div>
 
       ${uxpState.busyNote ? `<div style="font-size:11.5px;padding:7px 9px;border-radius:10px;background:rgba(99,208,223,0.14);color:var(--text-primary);">${escapeHtml3(uxpState.busyNote)}</div>` : ""}
+      ${noticeHtml}
       ${pendingConsentsHtml}
       ${activeJoinHtml}
       ${pendingEnrolsHtml}

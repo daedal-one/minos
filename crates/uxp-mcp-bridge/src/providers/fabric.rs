@@ -23,8 +23,9 @@ impl FabricProvider {
         }
     }
 
-    fn read_optional(&self, path: PathBuf) -> Option<String> {
-        fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    /// The mount gives each value as CBOR, and as JSON under a name with `.json`.
+    fn read_json(&self, path: PathBuf) -> Option<Value> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
     }
 }
 
@@ -180,9 +181,10 @@ impl ToolProvider for FabricProvider {
                         target
                     )));
                 }
-                let battery = self.read_optional(sys_dir.join("battery"));
-                let info = self.read_optional(sys_dir.join("info"));
-                let activity = self.read_optional(sys_dir.join("activity"));
+                let read = |name: &str| self.read_json(sys_dir.join(name));
+                let battery = read("battery.json");
+                let info = read("info.json");
+                let activity = read("status.json").map(|status| status["activity"].clone());
                 let os_update = fs::read_to_string("/run/minos/update-status.json")
                     .ok()
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -202,32 +204,17 @@ impl ToolProvider for FabricProvider {
                         let entry = entry?;
                         let name = entry.file_name().to_string_lossy().to_string();
                         let path = entry.path();
-                        // Support both UXP 11-services directory layout (`ipc/proc/<id>/{status,stdio}`)
-                        // and flat-file mock entries (`ipc/proc/<id>`).
                         if path.is_dir() {
-                            let status = fs::read_to_string(path.join("status"))
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                            let stdio = fs::read_to_string(path.join("stdio"))
-                                .ok()
-                                .map(|s| s.trim().to_string());
+                            // A running task.
+                            let stdio = fs::read(path.join("stdio")).ok();
                             jobs.push(json!({
                                 "id": name,
-                                "status": status,
-                                "output": stdio,
+                                "status": self.read_json(path.join("status.json")),
+                                "output": stdio.map(|s| String::from_utf8_lossy(&s).trim().to_string()),
                             }));
-                        } else {
-                            let raw = fs::read_to_string(&path).ok();
-                            let parsed = raw
-                                .as_deref()
-                                .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                            match parsed {
-                                Some(obj) => jobs.push(obj),
-                                None => jobs.push(json!({
-                                    "id": name,
-                                    "state": raw.map(|s| s.trim().to_string())
-                                })),
-                            }
+                        } else if let Some(id) = name.strip_suffix(".json") {
+                            // The record of a command that was run.
+                            jobs.push(self.read_json(path).unwrap_or_else(|| json!({ "id": id })));
                         }
                     }
                 }
@@ -377,13 +364,46 @@ mod tests {
     }
 
     #[test]
+    fn values_and_jobs_are_read_in_their_json_form() {
+        let tmp = std::env::temp_dir().join(format!("minos-fabric-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let peer = tmp.join("dev/mac");
+        fs::create_dir_all(peer.join("sys")).unwrap();
+        fs::create_dir_all(peer.join("ipc/proc/task-1")).unwrap();
+        for (name, data) in [
+            ("sys/battery", &b"\xa2\x01\x18\x50\x02\xf4"[..]),
+            ("sys/battery.json", br#"{"level":80,"charging":false}"#),
+            ("sys/info.json", br#"{"alias":"mac"}"#),
+            ("sys/status.json", br#"{"online":true,"activity":{"title":"Notes"}}"#),
+            ("ipc/proc/job-1", b"\xa1\x01\x61j"),
+            ("ipc/proc/job-1.json", br#"{"id":"job-1","state":"done"}"#),
+            ("ipc/proc/task-1/status", b"\xa1\x01\x61t"),
+            ("ipc/proc/task-1/status.json", br#"{"running":true}"#),
+            ("ipc/proc/task-1/stdio", b"building\n"),
+        ] {
+            fs::write(peer.join(name), data).unwrap();
+        }
+
+        let provider = FabricProvider::new(&tmp);
+        let status = provider.call("fabric.device.status", "mac", &json!({})).unwrap();
+        assert_eq!(status["battery"]["level"], 80);
+        assert_eq!(status["info"]["alias"], "mac");
+        assert_eq!(status["activity"]["title"], "Notes");
+        let mut jobs = provider.call("fabric.proc.list", "mac", &json!({})).unwrap()["jobs"].take();
+        jobs.as_array_mut().unwrap().sort_by_key(|job| job["id"].to_string());
+        let task = json!({ "id": "task-1", "status": { "running": true }, "output": "building" });
+        assert_eq!(jobs, json!([{ "id": "job-1", "state": "done" }, task]));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn fabric_provider_uses_authorized_peer_and_ignores_args_peer() {
         let tmp = std::env::temp_dir().join(format!("minos-fabric-peer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("dev/local/ipc/proc")).unwrap();
-        fs::write(tmp.join("dev/local/ipc/proc/local-job"), "ok\n").unwrap();
+        fs::write(tmp.join("dev/local/ipc/proc/local-job.json"), r#"{"id":"local-job"}"#).unwrap();
         fs::create_dir_all(tmp.join("dev/builder/ipc/proc")).unwrap();
-        fs::write(tmp.join("dev/builder/ipc/proc/secret-job"), "secret\n").unwrap();
+        fs::write(tmp.join("dev/builder/ipc/proc/secret-job.json"), r#"{"id":"secret-job"}"#).unwrap();
 
         let provider = FabricProvider::new(&tmp);
         let res = provider

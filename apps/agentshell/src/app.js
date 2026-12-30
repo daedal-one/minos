@@ -2255,6 +2255,8 @@ export async function bootAgentShell() {
       peers: [],
       active_leases: [],
       hardware_trust: null,
+      needs_update: false,
+      pair_again: [],
     },
   };
 
@@ -2265,7 +2267,9 @@ export async function bootAgentShell() {
     const attention =
       (d.pending_consents?.length || 0) +
       (d.pending_enrols?.length || 0) +
-      (d.active_join?.needs_confirmation ? 1 : 0);
+      (d.active_join?.needs_confirmation ? 1 : 0) +
+      (d.needs_update ? 1 : 0) +
+      (d.pair_again?.length ? 1 : 0);
     const activeBubbles = (state.snapshot?.bubbles || []).filter(
       (b) => !b.archived && Array.isArray(b.lease_ids) && b.lease_ids.length > 0
     );
@@ -2310,6 +2314,8 @@ export async function bootAgentShell() {
         pending_enrols: [],
         pending_consents: [],
         hardware_trust: null,
+        needs_update: false,
+        pair_again: [],
       };
     } finally {
       uxpState.refreshing = false;
@@ -2367,6 +2373,20 @@ export async function bootAgentShell() {
         ? `${onlinePeers} online`
         : 'UXP attivo'
       : 'Agente offline';
+
+    const pairAgain = (d.pair_again || []).join(', ');
+    const noticeHtml = [
+      d.needs_update ? 'Aggiorna MinOS: i tuoi dispositivi richiedono una versione più recente di UXP.' : '',
+      pairAgain
+        ? `Associa di nuovo i tuoi dispositivi: ${pairAgain}. Questa versione di UXP usa un nuovo formato.`
+        : '',
+    ]
+      .filter(Boolean)
+      .map(
+        (text) =>
+          `<div style="font-size:12px;padding:9px 10px;border-radius:12px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.38);">${escapeHtml(text)}</div>`
+      )
+      .join('');
 
     const pendingConsentsHtml = (d.pending_consents || [])
       .map(
@@ -2523,6 +2543,7 @@ export async function bootAgentShell() {
           ? `<div style="font-size:11.5px;padding:7px 9px;border-radius:10px;background:rgba(99,208,223,0.14);color:var(--text-primary);">${escapeHtml(uxpState.busyNote)}</div>`
           : ''
       }
+      ${noticeHtml}
       ${pendingConsentsHtml}
       ${activeJoinHtml}
       ${pendingEnrolsHtml}
