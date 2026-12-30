@@ -58,12 +58,18 @@ pub fn enter(target: u32) -> io::Result<()> {
     Err(io::Error::other("could not reach the approval terminal"))
 }
 
-/// Unlocks switching and returns to where the user was.
+/// Unlocks switching and returns to where the user was. Waits until that is on the screen, because
+/// the computer may go to sleep next.
 pub fn leave() -> io::Result<()> {
     console(VT_UNLOCKSWITCH, 0)?;
-    let previous = fs::read_to_string(PREVIOUS)
+    let previous: u32 = fs::read_to_string(PREVIOUS)
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(1);
-    console(VT_ACTIVATE, previous)
+    console(VT_ACTIVATE, previous.into())?;
+    let end = Instant::now() + Duration::from_secs(2);
+    while active()? != previous && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }

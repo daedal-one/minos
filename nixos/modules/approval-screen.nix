@@ -154,6 +154,11 @@ in
         XCURSOR_PATH = "/run/current-system/sw/share/icons";
         XCURSOR_THEME = "Pop";
       };
+      # Close before the computer sleeps. Until then this screen holds the display and nothing else
+      # can take over, so if it does not come back, neither does the computer. It also keeps the
+      # details from being the first thing that whoever opens the lid sees.
+      conflicts = [ "sleep.target" ];
+      before = [ "sleep.target" ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = sandbox.restrict // {
         User = "uxp-approve";
