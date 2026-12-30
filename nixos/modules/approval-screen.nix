@@ -113,7 +113,6 @@ in
         pkgs.iproute2
         pkgs.coreutils
         pkgs.util-linux
-        pkgs.getent
         "/run/current-system/sw"
       ];
       serviceConfig = {
