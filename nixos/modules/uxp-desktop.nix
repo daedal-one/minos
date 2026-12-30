@@ -547,7 +547,6 @@ in
         path = [
           pkgs.wl-clipboard
           pkgs.libnotify
-          pkgs.pipewire # pw-cat, for shared audio
           pkgs.wireplumber # wpctl
           pkgs.playerctl
           openLink
