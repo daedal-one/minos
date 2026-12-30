@@ -370,7 +370,7 @@ fn detect_seat0_session() -> SeatSessionInfo {
         })
 }
 
-/// People's accounts in `getent passwd` output: not system users, and able to log in.
+/// People's accounts in the format of `/etc/passwd`: not system users, and able to log in.
 fn login_accounts(passwd: &str) -> Vec<String> {
     let mut found: Vec<(u32, String)> = passwd
         .lines()
@@ -410,7 +410,9 @@ fn choose_confirm_as(
 fn confirm_as(seat: &SeatSessionInfo) -> ConfirmAs {
     let marker = fs::read_to_string(SETUP_COMPLETE).ok();
     let set_up_by = marker.as_deref().and_then(|m| m.lines().next()).map(str::trim);
-    let accounts = run_cmd_trimmed("getent", &["passwd"]).map(|out| login_accounts(&out));
+    // Not `getent passwd`: it leaves out the accounts of systemd-homed.
+    let accounts = run_cmd_trimmed("userdbctl", &["user", "--output=classic", "--no-pager"])
+        .map(|out| login_accounts(&out));
     choose_confirm_as(seat, set_up_by, accounts.as_deref())
 }
 

@@ -600,6 +600,9 @@
         minos-repositories = import ./nixos/tests/repositories.nix {
           inherit pkgs self;
         };
+        approval-screen-homed = import ./nixos/tests/approval-screen-homed.nix {
+          inherit pkgs self;
+        };
         rootless-podman = import ./nixos/tests/rootless-podman.nix {
           inherit pkgs self;
         };
