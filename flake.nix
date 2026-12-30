@@ -603,6 +603,9 @@
         approval-screen-homed = import ./nixos/tests/approval-screen-homed.nix {
           inherit pkgs self;
         };
+        approval-screen-sleep = import ./nixos/tests/approval-screen-sleep.nix {
+          inherit pkgs self;
+        };
         rootless-podman = import ./nixos/tests/rootless-podman.nix {
           inherit pkgs self;
         };
