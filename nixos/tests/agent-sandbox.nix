@@ -134,6 +134,7 @@ pkgs.testers.nixosTest {
   nodes.machine = {
     imports = [
       (import ../modules/minosd.nix { inherit self; })
+      ../modules/cli.nix
       (address publicSelf)
       trial.module
       trial.store
