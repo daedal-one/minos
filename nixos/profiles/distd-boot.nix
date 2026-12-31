@@ -79,8 +79,8 @@ in
 
       # Exercise live MCP JSON-RPC over a simulated /uxp fabric tree
       ${pkgs.coreutils}/bin/mkdir -p /tmp/uxp/dev/builder/ipc/proc /tmp/uxp/dev/watch/sys
-      echo "92%" > /tmp/uxp/dev/watch/sys/battery
-      echo "running (80%)" > /tmp/uxp/dev/builder/ipc/proc/minos-build
+      echo '{"level":92}' > /tmp/uxp/dev/watch/sys/battery.json
+      echo '{"id":"minos-build"}' > /tmp/uxp/dev/builder/ipc/proc/minos-build.json
 
       printf '%s\n%s\n%s\n' \
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \

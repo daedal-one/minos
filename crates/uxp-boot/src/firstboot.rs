@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 pub const MAX_FIRSTBOOT_REQUEST_BYTES: usize = 8192;
-const MAX_FIRSTBOOT_SEED_FILE_BYTES: u64 = 256 * 1024;
+const MAX_FIRSTBOOT_SEED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn default_adopt_uxp_pairing() -> bool {
     true
@@ -735,9 +735,13 @@ mod tests {
         );
 
         // 2. Paired uxp-agent state (`peers` non-empty) IS staged with 0600 permissions and shredded from setup_home.
-        let paired_json = r#"{"device_id":"d-test2","fabric_id":"f-real","peers":{"d-mac":{"alias":"mac"}}}"#;
+        // The signed log of a few devices takes about a megabyte.
+        let log = "A".repeat(1024 * 1024);
+        let paired_json = format!(
+            r#"{{"device_id":"d-test2","fabric_id":"f-real","peers":{{"d-mac":{{"alias":"mac"}}}},"membership_log_entries":["{log}"]}}"#
+        );
         let id_json = r#"{"device_name":"minos","device_id":"d-test2"}"#;
-        fs::write(setup_home.join("uxp/agent-state.json"), paired_json).unwrap();
+        fs::write(setup_home.join("uxp/agent-state.json"), &paired_json).unwrap();
         fs::write(
             setup_home.join(".config/minos/uxp-identity.json"),
             id_json,

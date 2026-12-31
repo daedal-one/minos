@@ -510,9 +510,9 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("minos-uxp-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("dev/watch/sys")).unwrap();
-        fs::write(tmp.join("dev/watch/sys/battery"), "87%\n").unwrap();
+        fs::write(tmp.join("dev/watch/sys/battery.json"), r#"{"level":87}"#).unwrap();
         fs::create_dir_all(tmp.join("dev/builder/ipc/proc")).unwrap();
-        fs::write(tmp.join("dev/builder/ipc/proc/nix-build-42"), "running (74%)\n").unwrap();
+        fs::write(tmp.join("dev/builder/ipc/proc/nix-build-42.json"), r#"{"id":"nix-build-42","state":"running (74%)"}"#).unwrap();
 
         let (server, _policy) = test_server(&tmp);
 
@@ -636,7 +636,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("dev/local/ipc/proc")).unwrap();
         fs::create_dir_all(tmp.join("dev/builder/ipc/proc")).unwrap();
-        fs::write(tmp.join("dev/builder/ipc/proc/secret-job"), "secret\n").unwrap();
+        fs::write(tmp.join("dev/builder/ipc/proc/secret-job.json"), r#"{"id":"secret-job"}"#).unwrap();
 
         let (server, policy) = test_server(&tmp);
         policy.grant_lease(CapabilityLease {

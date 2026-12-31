@@ -12,7 +12,7 @@
 //! The host listens on loopback only (QEMU user networking maps the guest's
 //! `10.0.2.2` to the host's `127.0.0.1`); every connection must present the shared
 //! session token first. Clipboard values are mirrored into the local UXP tree as
-//! `/uxp/dev/<peer>/ipc/clip/current` so other UXP tools see them under the spec RID.
+//! `/uxp/dev/<peer>/ipc/clip/current.txt` so other UXP tools see them under the spec RID.
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read, Write};
@@ -174,13 +174,13 @@ pub fn sanitize_peer(name: &str) -> String {
     }
 }
 
-/// Mirror a clipboard value into `<uxp_root>/dev/<peer>/ipc/clip/current`.
+/// Mirror a clipboard value into `<uxp_root>/dev/<peer>/ipc/clip/current.txt`.
 pub fn mirror_to_uxp(uxp_root: &Path, peer: &str, text: &str) {
     let dir = uxp_root.join("dev").join(peer).join("ipc/clip");
     if std::fs::create_dir_all(&dir).is_ok() {
         let tmp = dir.join(".current.tmp");
         if write_private(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join("current"));
+            let _ = std::fs::rename(&tmp, dir.join("current.txt"));
         }
     }
 }

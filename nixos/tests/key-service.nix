@@ -1,4 +1,4 @@
-# The key service of docs/key-protection.md, section 3, with a TPM and the real approval screen:
+# The key service of docs/key-protection.md, section 3, with a TPM and the real dialog for the PIN:
 # can a program of the user, a copied disk or another system get at the keys?
 #
 # This machine boots without Secure Boot, so that has to be refused first. After that the test
@@ -58,6 +58,24 @@ pkgs.testers.nixosTest {
       };
       services.getty.autologinUser = "alice";
       environment.systemPackages = [ python pkgs.tpm2-tools pkgs.kbd ];
+
+      # The dialog that uxp-consent-agent opens in a desktop session, without the desktop.
+      systemd.services.pin-dialog = {
+        environment = {
+          XDG_SESSION_TYPE = "wayland";
+          WLR_RENDERER = "pixman";
+        };
+        serviceConfig = {
+          User = "alice";
+          PAMName = "login";
+          TTYPath = "/dev/tty8";
+          StandardInput = "tty-force";
+          StandardOutput = "journal";
+          StandardError = "journal";
+          ExecStartPre = "+${pkgs.kbd}/bin/chvt 8";
+          ExecStart = "${pkgs.cage}/bin/cage -- ${self.packages.${pkgs.stdenv.hostPlatform.system}.uxp-approve}/bin/uxp-consent-dialog";
+        };
+      };
     };
 
   testScript = ''
@@ -109,11 +127,10 @@ pkgs.testers.nixosTest {
     shots = 0
 
 
-    def type_on_screen(*entries):
+    def type_in_dialog(*entries):
         global shots
-        machine.send_key("ctrl-alt-shift-esc")
-        machine.wait_until_succeeds("[ $(fgconsole) = 12 ]", timeout=20)
-        time.sleep(4)
+        machine.succeed("systemctl start pin-dialog")
+        time.sleep(6)
         for entry in entries:
             machine.send_chars(entry + "\n", delay=0.05)
             time.sleep(4)
@@ -121,9 +138,8 @@ pkgs.testers.nixosTest {
             machine.screenshot(f"{shots:02}")
 
 
-    def close_screen():
-        machine.send_key("esc")
-        machine.wait_until_succeeds("[ $(fgconsole) != 12 ]", timeout=20)
+    def close_dialog():
+        machine.succeed("systemctl stop pin-dialog", "chvt 1")
 
 
     def answer(name):
@@ -175,25 +191,22 @@ pkgs.testers.nixosTest {
 
     # The PIN.
     start_approval("set", "alice", {"operation": "set-pin"})
-    # First the phrase that shows the screen is real, then an easy PIN, then a good one twice.
-    type_on_screen("blue goat 7")
-    type_on_screen("123456", "123456", "482915", "482915")
-    check("the user sets a PIN on the approval screen", answer("set") == {"ok": True}, answer("set"))
+    # First an easy PIN, then a good one twice.
+    type_in_dialog("123456", "123456", "482915", "482915")
+    check("the user sets a PIN in the dialog", answer("set") == {"ok": True}, answer("set"))
     check("that makes an admin key", bool(status()["admin_key"]) and status()["admin_key"] != status()["device_key"])
-    close_screen()
+    close_dialog()
 
-    # A change to the fabric: withdraw a permission. CBOR written out by hand.
-    def text(s):
-        return bytes([0x60 + len(s)]) + s.encode()
-    entry = (b"\xa5" + text("op") + b"\xa1" + text("TokenRevoke") + b"\xa2" + text("tids") + b"\x81\x90" + bytes(16)
-             + text("prune_after") + b"\x01" + text("fab") + text("f-test") + text("prev") + b"\x80"
-             + text("time") + b"\x01" + text("height") + b"\x01")
+    # A change to the fabric: withdraw a permission. CBOR written out by hand, as `log-body` in the
+    # specification: fabric, prev, height, time and the operation, number 7 with `refs` and `prune_after`.
+    entry = (b"\xa5\x01\x50" + bytes(16) + b"\x02\x80\x03\x01\x04\x01"
+             + b"\x05\x82\x07\xa2\x01\x81\x50" + bytes(16) + b"\x02\x01")
     sign = {"operation": "log-sign", "uid": 1000, "entry": b64(entry), "log": []}
     check("the user's programs cannot ask for a change", call("alice", sign)[0].get("error") == "denied")
     start_approval("change", "agent", sign)
-    type_on_screen("111112", "482915")
+    type_in_dialog("111112", "482915")
     check("a change is signed after a wrong and the right PIN", "entry" in answer("change"), answer("change"))
-    close_screen()
+    close_dialog()
 
     # Logging out and in.
     machine.succeed("systemctl stop user@1000")
@@ -211,7 +224,7 @@ pkgs.testers.nixosTest {
     check("only the service can read its files", mode == ["700uxp-key", "600uxp-key"], mode)
 
     # Guessing. The TPM counts, so a program that copies the files and asks it directly gets no
-    # further than the approval screen does.
+    # further than the dialog does.
     limits = machine.succeed("tpm2_getcap properties-variable | grep -E 'lockoutAuthSet|MAX_AUTH_FAIL|LOCKOUT_INTERVAL|LOCKOUT_COUNTER'")
     print(limits)
     check("the TPM limits wrong PINs", "MAX_AUTH_FAIL: 0xA" in limits and "LOCKOUT_INTERVAL: 0x1C20" in limits, limits)
@@ -219,13 +232,13 @@ pkgs.testers.nixosTest {
     code, out = machine.execute("TPM2TOOLS_TCTI=device:/dev/tpmrm0 tpm2_dictionarylockout --clear-lockout 2>&1")
     check("not even root can reset the count", code != 0 and "0x0000098e" in out, out)
     start_approval("guess", "agent", sign)
-    type_on_screen(*(f"30000{n}" for n in range(9)), "300010")
+    type_in_dialog(*(f"30000{n}" for n in range(9)), "300010")
     check("after ten wrong PINs the request ends", answer("guess").get("error") == "user-refused", answer("guess"))
-    close_screen()
+    close_dialog()
     start_approval("late", "agent", sign)
-    type_on_screen("482915")
+    type_in_dialog("482915")
     check("then not even the right PIN works", answer("late").get("error") == "user-refused", answer("late"))
-    close_screen()
+    close_dialog()
     check("the device key still works", "signature" in call("agent", TLS)[0])
     machine.succeed("systemctl stop user@1000; systemctl start user@1000")
     check("and can still be unlocked", wait_unlocked(True))

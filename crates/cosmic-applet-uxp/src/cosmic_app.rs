@@ -323,6 +323,13 @@ fn render_urgent_alerts<'a>(state: &'a UxpApplet, now: u64) -> Option<Element<'a
         ));
     }
 
+    for notice in &state.model.notices {
+        has_any = true;
+        alerts = alerts.push(card_box(
+            text::body(notice.clone()).wrapping(Wrapping::WordOrGlyph),
+        ));
+    }
+
     let waiting: Vec<_> = state
         .model
         .pending_consents

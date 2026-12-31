@@ -1,32 +1,15 @@
-//! Pure post-quantum UXP device identity for MinOS onboarding (ADR-0011).
+//! What MinOS onboarding knows of this device's UXP identity, and the control socket of `uxp-agent`.
 //!
-//! Follows the UXP spec (`uxp-spec/spec/00-introduction.md`, `02-naming.md`,
-//! `03-identity.md`, `adr/0011-post-quantum-cryptography.md`):
-//!
-//! * device & root keys: FIPS 204 **ML-DSA-65** (`PK_LEN = 1952`, `SIG_LEN = 3309`,
-//!   32-byte deterministic seed)
-//! * `key_hash(k) = BLAKE3(k)` (32 bytes); `KID(k) = trunc_16(key_hash(k))` (16 bytes)
-//! * `DeviceID = "d-" ‖ b32(KID(device key))`, `FabricID = "f-" ‖ b32(KID(root key))`
-//! * `pop = Sign(device key, "uxp-enrol" ‖ fabric-id ‖ pubkey)` for `op-device-add`
-//! * joining uses an `uxp-enrol:` invitation (base64url, unpadded, CBOR `enrol-invite`)
-//!   pinning the 32-byte `admin_key_hash = H(admin pubkey)` so QR codes stay compact.
-//!
-//! The 32-byte device seed is stored in `~/.config/minos/uxp-identity.json` with mode `0600`.
-//! A standalone fabric's root key goes to a *separate* `uxp-fabric-root.json` (`0600`)
-//! so the user can move it offline, as the spec requires.
+//! The agent (with `uxp-keyd`, where that runs) makes and holds every key, reads invitations and
+//! proves who joins. MinOS keeps no key and has no copy of those formats: it stores the names in
+//! `~/.config/minos/uxp-identity.json` and passes invitations on as they are.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-pub const PUBKEY_LEN: usize = ml_dsa_65::PK_LEN;
-pub const SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
-pub const SEED_LEN: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
@@ -36,103 +19,6 @@ pub enum IdentityError {
     Format(String),
     #[error("invalid enrolment invitation: {0}")]
     Invite(String),
-    #[error("randomness unavailable: {0}")]
-    Rng(String),
-    #[error("device signing failed: {0}")]
-    Sign(String),
-}
-
-pub type Kid = [u8; 16];
-pub type KeyHash = [u8; 32];
-pub type Seed = [u8; SEED_LEN];
-
-pub fn key_hash(pubkey: &[u8; PUBKEY_LEN]) -> KeyHash {
-    *blake3::hash(pubkey).as_bytes()
-}
-
-pub fn kid(pubkey: &[u8; PUBKEY_LEN]) -> Kid {
-    let h = key_hash(pubkey);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&h[..16]);
-    out
-}
-
-pub fn kid_from_key_hash(kh: &KeyHash) -> Kid {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&kh[..16]);
-    out
-}
-
-/// RFC 4648 §6 base32, lowercase, no padding.
-pub fn b32(data: &[u8]) -> String {
-    const ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
-    let (mut buf, mut bits) = (0u32, 0u32);
-    for &b in data {
-        buf = (buf << 8) | u32::from(b);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(ALPHA[((buf >> bits) & 31) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        out.push(ALPHA[((buf << (5 - bits)) & 31) as usize] as char);
-    }
-    out
-}
-
-pub fn device_id(pubkey: &[u8; PUBKEY_LEN]) -> String {
-    format!("d-{}", b32(&kid(pubkey)))
-}
-
-pub fn device_id_from_key_hash(kh: &KeyHash) -> String {
-    format!("d-{}", b32(&kid_from_key_hash(kh)))
-}
-
-pub fn fabric_id_string(fabric_kid: &Kid) -> String {
-    format!("f-{}", b32(fabric_kid))
-}
-
-/// Decode a 26-character lowercase/uppercase RFC 4648 base32 string into a 16-byte `Kid`.
-pub fn decode_b32_16(s: &str) -> Option<Kid> {
-    if s.len() != 26 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    let mut idx = 0usize;
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for b in s.bytes() {
-        let val = match b {
-            b'a'..=b'z' => u32::from(b - b'a'),
-            b'A'..=b'Z' => u32::from(b - b'A'),
-            b'2'..=b'7' => u32::from(b - b'2') + 26,
-            _ => return None,
-        };
-        buf = (buf << 5) | val;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            if idx >= 16 {
-                return None;
-            }
-            out[idx] = ((buf >> bits) & 0xff) as u8;
-            idx += 1;
-        }
-    }
-    if idx != 16 || bits != 2 || (buf & 0b11) != 0 {
-        return None;
-    }
-    Some(out)
-}
-
-/// Decode a canonical `f-<26 base32 chars>` FabricID into its 16-byte `Kid`.
-pub fn kid_from_fabric_id(fabric_id: &str) -> Option<Kid> {
-    fabric_id
-        .strip_prefix("f-")
-        .or_else(|| fabric_id.strip_prefix("F-"))
-        .and_then(decode_b32_16)
 }
 
 fn now_unix() -> u64 {
@@ -140,34 +26,6 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn random_seed() -> Result<Seed, IdentityError> {
-    let mut seed = [0u8; SEED_LEN];
-    getrandom::fill(&mut seed).map_err(|e| IdentityError::Rng(e.to_string()))?;
-    Ok(seed)
-}
-
-fn pubkey_from_seed(seed: &Seed) -> [u8; PUBKEY_LEN] {
-    let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(seed);
-    pk.into_bytes()
-}
-
-fn sign_with_seed(seed: &Seed, msg: &[u8]) -> Result<[u8; SIGNATURE_LEN], IdentityError> {
-    let (_pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
-    let mut rnd = [0u8; 32];
-    getrandom::fill(&mut rnd).map_err(|e| IdentityError::Rng(e.to_string()))?;
-    sk.try_sign_with_seed(&rnd, msg, &[])
-        .map_err(|e| IdentityError::Sign(e.to_string()))
-}
-
-fn enrol_pop(seed: &Seed, fabric_kid: &Kid) -> Result<[u8; SIGNATURE_LEN], IdentityError> {
-    let pubkey = pubkey_from_seed(seed);
-    let mut msg = Vec::with_capacity(9 + 16 + PUBKEY_LEN);
-    msg.extend_from_slice(b"uxp-enrol");
-    msg.extend_from_slice(fabric_kid);
-    msg.extend_from_slice(&pubkey);
-    sign_with_seed(seed, &msg)
 }
 
 fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
@@ -204,125 +62,11 @@ pub struct QuicEndpoint {
     pub priority: u32,
 }
 
-/// Decoded `uxp-enrol:` invitation (ADR-0011: pins 32-byte `admin_key_hash = H(admin pubkey)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnrolInvite {
-    pub fabric_kid: Kid,
-    pub admin_key_hash: KeyHash,
-    pub endpoints: Vec<QuicEndpoint>,
-    pub secret: [u8; 16],
-    pub expires_at: u64,
-}
-
-impl EnrolInvite {
-    pub fn parse(uri: &str) -> Result<Self, IdentityError> {
-        use ciborium::Value;
-        let bad = |m: &str| IdentityError::Invite(m.into());
-        let body = uri
-            .trim()
-            .strip_prefix("uxp-enrol:")
-            .ok_or_else(|| bad("must start with 'uxp-enrol:'"))?;
-        let raw = B64
-            .decode(body.trim_end_matches('='))
-            .map_err(|e| IdentityError::Invite(format!("base64url: {e}")))?;
-        let v: Value = ciborium::from_reader(raw.as_slice())
-            .map_err(|e| IdentityError::Invite(format!("cbor: {e}")))?;
-        let Value::Map(entries) = v else {
-            return Err(bad("not a CBOR map"));
-        };
-        let get = |k: i64| {
-            entries.iter().find_map(|(key, val)| match key {
-                Value::Integer(i) if i128::from(*i) == i128::from(k) => Some(val),
-                _ => None,
-            })
-        };
-        let bytes = |k: i64, len: usize, what: &str| -> Result<Vec<u8>, IdentityError> {
-            match get(k) {
-                Some(Value::Bytes(b)) if b.len() == len => Ok(b.clone()),
-                _ => Err(IdentityError::Invite(format!("missing/invalid {what}"))),
-            }
-        };
-        let uint = |val: Option<&Value>| match val {
-            Some(Value::Integer(i)) => u64::try_from(i128::from(*i)).ok(),
-            _ => None,
-        };
-
-        if uint(get(1)) != Some(1) {
-            return Err(bad("unsupported invitation version"));
-        }
-        let fabric_kid: Kid = bytes(2, 16, "fabric-id")?.try_into().expect("len checked");
-        let admin_key_hash: KeyHash = bytes(3, 32, "admin key-hash")?.try_into().expect("len checked");
-        let secret: [u8; 16] = bytes(5, 16, "one-time secret")?.try_into().expect("len checked");
-        let expires_at = uint(get(6)).ok_or_else(|| bad("missing expiry"))?;
-
-        let mut endpoints = Vec::new();
-        if let Some(Value::Array(eps)) = get(4) {
-            for ep in eps {
-                let Value::Map(m) = ep else { continue };
-                let field = |k: i64| {
-                    m.iter().find_map(|(key, val)| match key {
-                        Value::Integer(i) if i128::from(*i) == i128::from(k) => Some(val),
-                        _ => None,
-                    })
-                };
-                let alpn = match field(1) {
-                    Some(Value::Array(a)) => a
-                        .iter()
-                        .filter_map(|x| x.as_text().map(str::to_string))
-                        .collect(),
-                    _ => vec![],
-                };
-                let addr = field(2).and_then(|x| x.as_text()).map(str::to_string);
-                let port = uint(field(3)).and_then(|p| u16::try_from(p).ok());
-                let priority = uint(field(4))
-                    .and_then(|p| u32::try_from(p).ok())
-                    .unwrap_or(0);
-                if let (Some(addr), Some(port)) = (addr, port) {
-                    endpoints.push(QuicEndpoint {
-                        alpn,
-                        addr,
-                        port,
-                        priority,
-                    });
-                }
-            }
-        }
-        if endpoints.is_empty() {
-            return Err(bad("invitation lists no reachable endpoint"));
-        }
-        Ok(Self {
-            fabric_kid,
-            admin_key_hash,
-            endpoints,
-            secret,
-            expires_at,
-        })
-    }
-
-    pub fn is_expired(&self, now: u64) -> bool {
-        now >= self.expires_at
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum FabricMembership {
-    /// This device created its own fabric and is its first admin device.
-    Standalone {
-        fabric_id: String,
-        root_public_key: String,
-    },
-    /// Waiting for the UXP daemon to complete ENROL against the pinned admin device.
-    PendingEnrol {
-        fabric_id: String,
-        /// 32-byte BLAKE3 `key-hash` pin of the admin's ML-DSA-65 public key (base64url).
-        admin_key_hash: String,
-        admin_device_id: String,
-        endpoints: Vec<QuicEndpoint>,
-        /// One-time invitation secret (base64url); single use, consumed by ENROL.
-        invite_secret: String,
-        invite_expires_at: u64,
-    },
+    /// This device is the only one of its fabric.
+    Standalone { fabric_id: String },
     /// Joined an existing fabric via the UXP daemon (`uxp-agent`).
     Enrolled {
         fabric_id: String,
@@ -334,9 +78,7 @@ pub enum FabricMembership {
 impl FabricMembership {
     pub fn fabric_id(&self) -> &str {
         match self {
-            Self::Standalone { fabric_id, .. }
-            | Self::PendingEnrol { fabric_id, .. }
-            | Self::Enrolled { fabric_id, .. } => fabric_id,
+            Self::Standalone { fabric_id } | Self::Enrolled { fabric_id, .. } => fabric_id,
         }
     }
 }
@@ -420,25 +162,16 @@ pub struct AgentStatusSummary {
     pub device_name: String,
     pub device_id: String,
     pub fabric_id: String,
-    #[serde(default)]
-    pub algorithm: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UxpIdentity {
     pub version: u32,
-    pub algorithm: String,
     pub device_name: String,
     pub device_id: String,
-    /// Raw 1,952-byte ML-DSA-65 public key (base64url), empty when `agent_managed == true`.
-    pub public_key: String,
-    /// 32-byte ML-DSA-65 deterministic seed (base64url). Never leaves this device.
-    secret_key: String,
-    /// 3,309-byte ML-DSA-65 `pop` signature for `op-device-add` in this fabric (base64url).
-    pub enrol_pop: String,
-    pub role: String,
     pub fabric: FabricMembership,
     pub created_at: u64,
+    /// False or absent in files of earlier versions that hold a key of their own.
     #[serde(default)]
     pub agent_managed: bool,
 }
@@ -447,10 +180,6 @@ impl UxpIdentity {
     pub fn default_path() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         PathBuf::from(home).join(".config/minos/uxp-identity.json")
-    }
-
-    pub fn root_key_path_for(identity_path: &Path) -> PathBuf {
-        identity_path.with_file_name("uxp-fabric-root.json")
     }
 
     pub fn default_device_name() -> String {
@@ -462,84 +191,7 @@ impl UxpIdentity {
             .unwrap_or_else(|| "minos".into())
     }
 
-    /// Create a new ML-DSA-65 device key and a standalone fabric (genesis root key written separately).
-    pub fn create_standalone(device_name: &str, identity_path: &Path) -> Result<Self, IdentityError> {
-        let device_seed = random_seed()?;
-        let root_seed = random_seed()?;
-        let root_pub = pubkey_from_seed(&root_seed);
-        let fabric_kid = kid(&root_pub);
-
-        let root_file = serde_json::json!({
-            "warning": "UXP fabric ROOT key (ML-DSA-65). Move this file offline (or into hardware) once enrolment is done.",
-            "algorithm": "ml-dsa-65",
-            "fabric_id": fabric_id_string(&fabric_kid),
-            "public_key": B64.encode(root_pub),
-            "secret_key": B64.encode(root_seed),
-            "created_at": now_unix(),
-        });
-        write_private(
-            &Self::root_key_path_for(identity_path),
-            &serde_json::to_string_pretty(&root_file).map_err(|e| IdentityError::Format(e.to_string()))?,
-        )?;
-
-        Self::assemble(
-            device_name,
-            device_seed,
-            &fabric_kid,
-            FabricMembership::Standalone {
-                fabric_id: fabric_id_string(&fabric_kid),
-                root_public_key: B64.encode(root_pub),
-            },
-        )
-    }
-
-    /// Create a new ML-DSA-65 device key bound to an invitation; ENROL is completed by the UXP daemon.
-    pub fn create_joining(device_name: &str, invite: &EnrolInvite) -> Result<Self, IdentityError> {
-        if invite.is_expired(now_unix()) {
-            return Err(IdentityError::Invite("invitation has expired; ask for a new one".into()));
-        }
-        let device_seed = random_seed()?;
-        Self::assemble(
-            device_name,
-            device_seed,
-            &invite.fabric_kid,
-            FabricMembership::PendingEnrol {
-                fabric_id: fabric_id_string(&invite.fabric_kid),
-                admin_key_hash: B64.encode(invite.admin_key_hash),
-                admin_device_id: device_id_from_key_hash(&invite.admin_key_hash),
-                endpoints: invite.endpoints.clone(),
-                invite_secret: B64.encode(invite.secret),
-                invite_expires_at: invite.expires_at,
-            },
-        )
-    }
-
-    /// Record a completed fabric enrolment returned by the running `uxp-agent`.
-    pub fn create_enrolled(
-        device_name: &str,
-        fabric_id: &str,
-        peer_name: &str,
-        peer_device_id: &str,
-    ) -> Result<Self, IdentityError> {
-        let device_seed = random_seed()?;
-        let fabric_kid = kid_from_fabric_id(fabric_id).unwrap_or_else(|| {
-            let mut k = [0u8; 16];
-            k.copy_from_slice(&blake3::hash(fabric_id.as_bytes()).as_bytes()[..16]);
-            k
-        });
-        Self::assemble(
-            device_name,
-            device_seed,
-            &fabric_kid,
-            FabricMembership::Enrolled {
-                fabric_id: fabric_id.to_string(),
-                peer_name: peer_name.to_string(),
-                peer_device_id: peer_device_id.to_string(),
-            },
-        )
-    }
-
-    /// Record the running `uxp-agent`'s real identity without inventing a throwaway keypair.
+    /// Record the identity that the running `uxp-agent` has.
     pub fn from_agent_summary(
         summary: &AgentStatusSummary,
         fabric: FabricMembership,
@@ -557,20 +209,10 @@ impl UxpIdentity {
         } else {
             dev_name.to_string()
         };
-        let algorithm = if summary.algorithm.trim().is_empty() {
-            "ml-dsa-65".to_string()
-        } else {
-            summary.algorithm.trim().to_string()
-        };
         Ok(Self {
-            version: 2,
-            algorithm,
+            version: 3,
             device_name,
             device_id: dev_id.to_string(),
-            public_key: String::new(),
-            secret_key: String::new(),
-            enrol_pop: String::new(),
-            role: "full".into(),
             fabric,
             created_at: now_unix(),
             agent_managed: true,
@@ -589,7 +231,6 @@ impl UxpIdentity {
             device_name: device_name.to_string(),
             device_id: device_id.to_string(),
             fabric_id: fabric_id.to_string(),
-            algorithm: "ml-dsa-65".into(),
         };
         Self::from_agent_summary(
             &summary,
@@ -601,64 +242,18 @@ impl UxpIdentity {
         )
     }
 
-    fn assemble(
-        device_name: &str,
-        device_seed: Seed,
-        fabric_kid: &Kid,
-        fabric: FabricMembership,
-    ) -> Result<Self, IdentityError> {
-        let pubkey = pubkey_from_seed(&device_seed);
-        let pop = enrol_pop(&device_seed, fabric_kid)?;
-        Ok(Self {
-            version: 2,
-            algorithm: "ml-dsa-65".into(),
-            device_name: device_name.trim().to_string(),
-            device_id: device_id(&pubkey),
-            public_key: B64.encode(pubkey),
-            secret_key: B64.encode(device_seed),
-            enrol_pop: B64.encode(pop),
-            role: "full".into(),
-            fabric,
-            created_at: now_unix(),
-            agent_managed: false,
-        })
-    }
-
-    pub fn seed(&self) -> Result<Seed, IdentityError> {
-        let seed: Seed = B64
-            .decode(&self.secret_key)
-            .map_err(|e| IdentityError::Format(e.to_string()))?
-            .try_into()
-            .map_err(|_| IdentityError::Format("secret seed must be 32 bytes".into()))?;
-        Ok(seed)
-    }
-
-    pub fn public_key_bytes(&self) -> Result<[u8; PUBKEY_LEN], IdentityError> {
-        Ok(pubkey_from_seed(&self.seed()?))
-    }
-
     pub fn load_from(path: &Path) -> Result<Option<Self>, IdentityError> {
         if !path.exists() {
             return Ok(None);
         }
         let id: Self = serde_json::from_str(&fs::read_to_string(path)?)
             .map_err(|e| IdentityError::Format(e.to_string()))?;
-        if id.algorithm != "ml-dsa-65" {
-            return Err(IdentityError::Format(format!(
-                "unsupported key algorithm '{}' (expected ml-dsa-65)",
-                id.algorithm
-            )));
-        }
         if !id.agent_managed {
-            // Self-check: the stored seed must match the advertised DeviceID.
-            let pk = id.public_key_bytes()?;
-            if device_id(&pk) != id.device_id {
-                return Err(IdentityError::Format("device_id does not match key".into()));
-            }
-        } else if id.device_id.trim().is_empty() {
-            return Err(IdentityError::Format(
-                "agent-managed identity missing device_id".into(),
-            ));
+            // The agent never knew the key in such a file.
+            return Ok(None);
+        }
+        if id.device_id.trim().is_empty() {
+            return Err(IdentityError::Format("identity without a device_id".into()));
         }
         Ok(Some(id))
     }
@@ -673,13 +268,6 @@ impl UxpIdentity {
     pub fn short_device_id(&self) -> String {
         self.device_id.chars().take(12).collect()
     }
-}
-
-/// Verify an ML-DSA-65 signature against a raw 1,952-byte public key.
-pub fn verify_ml_dsa_65(pubkey: &[u8; PUBKEY_LEN], msg: &[u8], sig: &[u8; SIGNATURE_LEN]) -> bool {
-    ml_dsa_65::PublicKey::try_from_bytes(*pubkey)
-        .map(|vk| vk.verify(msg, sig, &[]))
-        .unwrap_or(false)
 }
 
 /// Default path of the local `uxp-agent` Unix control socket on Linux/MinOS.
@@ -1586,23 +1174,6 @@ pub fn detect_local_user_profile() -> (Option<String>, Option<String>) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn b32_matches_rfc4648_vectors() {
-        assert_eq!(b32(b""), "");
-        assert_eq!(b32(b"f"), "my");
-        assert_eq!(b32(b"fo"), "mzxq");
-        assert_eq!(b32(b"foobar"), "mzxw6ytboi");
-    }
-
-    #[test]
-    fn device_id_is_26_char_kid() {
-        let pk = pubkey_from_seed(&[7u8; 32]);
-        let id = device_id(&pk);
-        assert!(id.starts_with("d-"));
-        assert_eq!(id.len(), 2 + 26);
-        assert_eq!(id, device_id_from_key_hash(&key_hash(&pk)));
-    }
-
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("minos-uxp-id-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -1611,11 +1182,20 @@ mod tests {
     }
 
     #[test]
-    fn standalone_roundtrip_is_private_and_verifiable() {
-        let dir = tmpdir("standalone");
+    fn identity_roundtrips_and_holds_no_key() {
+        let dir = tmpdir("agent-managed");
         let path = dir.join("uxp-identity.json");
-        let id = UxpIdentity::create_standalone("minos-desktop", &path).unwrap();
-        assert_eq!(id.algorithm, "ml-dsa-65");
+        let fid = "f-aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let id = UxpIdentity::create_enrolled_with_device_id(
+            "minos-laptop",
+            "d-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            fid,
+            "macbook",
+            "d-bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap();
+        assert!(id.agent_managed);
+        assert_eq!(id.device_id, "d-aaaaaaaaaaaaaaaaaaaaaaaaaa");
         id.save_to(&path).unwrap();
         let loaded = UxpIdentity::load_from(&path).unwrap().unwrap();
         assert_eq!(loaded, id);
@@ -1623,105 +1203,24 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for p in [path.clone(), UxpIdentity::root_key_path_for(&path)] {
-                assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-            }
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
-        // pop verifies under the ML-DSA-65 device key.
-        let FabricMembership::Standalone { root_public_key, .. } = &id.fabric else {
-            panic!("expected standalone");
-        };
-        let root: [u8; PUBKEY_LEN] = B64.decode(root_public_key).unwrap().try_into().unwrap();
-        let pk = id.public_key_bytes().unwrap();
-        let mut msg = b"uxp-enrol".to_vec();
-        msg.extend_from_slice(&kid(&root));
-        msg.extend_from_slice(&pk);
-        let sig: [u8; SIGNATURE_LEN] = B64.decode(&id.enrol_pop).unwrap().try_into().unwrap();
-        assert!(verify_ml_dsa_65(&pk, &msg, &sig));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    fn make_invite(exp: u64) -> String {
-        make_invite_with_priority(exp, None)
-    }
-
-    fn make_invite_with_priority(exp: u64, priority: Option<u32>) -> String {
-        use ciborium::Value;
-        let admin_pk = pubkey_from_seed(&[3u8; 32]);
-        let admin_kh = key_hash(&admin_pk);
-        let mut ep_fields = vec![
-            (Value::Integer(1.into()), Value::Array(vec![Value::Text("uxp/1".into())])),
-            (Value::Integer(2.into()), Value::Text("10.0.2.2".into())),
-            (Value::Integer(3.into()), Value::Integer(7443.into())),
-        ];
-        if let Some(p) = priority {
-            ep_fields.push((Value::Integer(4.into()), Value::Integer(p.into())));
-        }
-        let ep = Value::Map(ep_fields);
-        let invite = Value::Map(vec![
-            (Value::Integer(1.into()), Value::Integer(1.into())),
-            (Value::Integer(2.into()), Value::Bytes(vec![9u8; 16])),
-            (Value::Integer(3.into()), Value::Bytes(admin_kh.to_vec())),
-            (Value::Integer(4.into()), Value::Array(vec![ep])),
-            (Value::Integer(5.into()), Value::Bytes(vec![1u8; 16])),
-            (Value::Integer(6.into()), Value::Integer(exp.into())),
-        ]);
-        let mut buf = Vec::new();
-        ciborium::into_writer(&invite, &mut buf).unwrap();
-        format!("uxp-enrol:{}", B64.encode(buf))
-    }
-
-    #[test]
-    fn parses_spec_invite_and_creates_pending_identity() {
-        let inv = EnrolInvite::parse(&make_invite(now_unix() + 600)).unwrap();
-        assert_eq!(inv.endpoints[0].addr, "10.0.2.2");
-        assert_eq!(inv.endpoints[0].port, 7443);
-        assert_eq!(inv.endpoints[0].priority, 0);
-        let id = UxpIdentity::create_joining("vm", &inv).unwrap();
-        assert_eq!(id.fabric.fabric_id(), fabric_id_string(&[9u8; 16]));
-        assert!(matches!(id.fabric, FabricMembership::PendingEnrol { .. }));
-    }
-
-    #[test]
-    fn kid_from_fabric_id_roundtrips_and_endpoint_priority_roundtrips() {
-        let kid_bytes: Kid = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4, 5, 6, 7, 8];
-        let fid = fabric_id_string(&kid_bytes);
-        assert_eq!(kid_from_fabric_id(&fid), Some(kid_bytes));
-        assert_eq!(kid_from_fabric_id(&fid.to_ascii_uppercase()), Some(kid_bytes));
-        assert_eq!(kid_from_fabric_id("f-demo1234"), None);
-        assert_eq!(kid_from_fabric_id("d-aaaaaaaaaaaaaaaaaaaaaaaaaa"), None);
-
-        let inv = EnrolInvite::parse(&make_invite_with_priority(now_unix() + 600, Some(42))).unwrap();
-        assert_eq!(inv.endpoints[0].priority, 42);
-    }
-
-    #[test]
-    fn agent_managed_identity_roundtrips_without_throwaway_keypair() {
-        let dir = tmpdir("agent-managed");
-        let path = dir.join("uxp-identity.json");
-        let kid_bytes: Kid = [7u8; 16];
-        let fid = fabric_id_string(&kid_bytes);
-        let id = UxpIdentity::create_enrolled_with_device_id(
-            "minos-laptop",
-            "d-aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            &fid,
-            "macbook",
-            "d-bbbbbbbbbbbbbbbbbbbbbbbbbb",
-        )
-        .unwrap();
-        assert!(id.agent_managed);
-        assert_eq!(id.device_id, "d-aaaaaaaaaaaaaaaaaaaaaaaaaa");
-        assert!(id.public_key.is_empty());
-        id.save_to(&path).unwrap();
-        let loaded = UxpIdentity::load_from(&path).unwrap().unwrap();
-        assert_eq!(loaded, id);
+        // An identity that an earlier version made up without the agent.
+        let old = serde_json::json!({
+            "version": 2, "algorithm": "ml-dsa-65", "device_name": "minos", "device_id": "d-x",
+            "public_key": "AA", "secret_key": "AA", "enrol_pop": "AA", "role": "full",
+            "fabric": { "mode": "standalone", "fabric_id": "f-x", "root_public_key": "AA" },
+            "created_at": 1,
+        });
+        fs::write(&path, old.to_string()).unwrap();
+        assert_eq!(UxpIdentity::load_from(&path).unwrap(), None);
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn agent_status_summary_deserializes_and_creates_identity() {
-        let fab = fabric_id_string(&[5u8; 16]);
+        let fab = "f-aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
         let json = serde_json::json!({
             "device_name": "minos-node",
             "device_id": "d-cccccccccccccccccccccccccc",
@@ -1737,7 +1236,6 @@ mod tests {
             &summary,
             FabricMembership::Standalone {
                 fabric_id: summary.fabric_id.clone(),
-                root_public_key: String::new(),
             },
         )
         .unwrap();
@@ -1756,7 +1254,7 @@ mod tests {
         let sock = dir.join("uxp-agent.sock");
         let listener = UnixListener::bind(&sock).unwrap();
 
-        let fab = fabric_id_string(&[5u8; 16]);
+        let fab = "f-aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
         let fab_srv = fab.clone();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -1786,14 +1284,6 @@ mod tests {
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn rejects_expired_and_malformed_invites() {
-        let inv = EnrolInvite::parse(&make_invite(1)).unwrap();
-        assert!(UxpIdentity::create_joining("vm", &inv).is_err());
-        assert!(EnrolInvite::parse("uxp-enrol:!!!").is_err());
-        assert!(EnrolInvite::parse("https://example.org").is_err());
     }
 
     #[cfg(unix)]
@@ -1844,19 +1334,6 @@ mod tests {
         );
 
         server.join().unwrap();
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn enrolled_identity_roundtrip_loads_cleanly() {
-        let dir = tmpdir("enrolled");
-        let path = dir.join("uxp-identity.json");
-        let id = UxpIdentity::create_enrolled("minos-vm", "f-demo1234", "macbook", "d-mac1234")
-            .unwrap();
-        id.save_to(&path).unwrap();
-        let loaded = UxpIdentity::load_from(&path).unwrap().unwrap();
-        assert_eq!(loaded, id);
-        assert_eq!(loaded.fabric.fabric_id(), "f-demo1234");
         let _ = fs::remove_dir_all(dir);
     }
 

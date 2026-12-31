@@ -519,8 +519,8 @@ pub fn discover_voice_peers(uxp_root: &Path) -> Vec<VoicePeer> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let info_str = fs::read_to_string(path.join("sys/info")).unwrap_or_default();
-        let has_voice = path.join("ipc/voice").exists() || info_str.contains("\"voice\":true");
+        let info_str = fs::read_to_string(path.join("sys/info.json")).unwrap_or_default();
+        let has_voice = path.join("ipc/voice").exists();
         let gpu_capable = info_str.contains("gpu")
             || info_str.contains("cuda")
             || info_str.contains("rocm")
