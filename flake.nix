@@ -585,6 +585,9 @@
         minos-update = import ./nixos/tests/minos-update.nix {
           inherit pkgs self;
         };
+        installer-touch = import ./nixos/tests/installer-touch.nix {
+          inherit pkgs self;
+        };
         app-sandbox = import ./nixos/tests/app-sandbox {
           inherit pkgs self;
         };

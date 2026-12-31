@@ -250,6 +250,7 @@ Updates are distributed directly over your personal UXP fabric (`~/UXP-Shared/os
 2. **Plug into physical hardware & confirm once (`minos-tik`):**
    - Booting the USB stick auto-launches `minos-tik` on `tty1` (zero CLI flags, zero partitioning/user/URL forms).
    - Auto-detects the internal non-USB disk, asks for a single confirmation to deploy, uses **TPM 2.0 + 256-bit Recovery Key**, generates on-device Secure Boot keys, locally PE-signs Generation 1, enrolls the keys in the firmware, and prompts to remove the USB stick and reboot.
+   - Works with a keyboard or a touchscreen. With a touchscreen the buttons are finger-sized, a keypad types the end of the recovery key, and the disk is erased only after a two-second hold. The keypad needs a console of at least 100x43 characters; the rescue shell needs a keyboard.
 3. **First-Boot Graphical Onboarding & Vault Escrow:**
    - Boot #1 seals TPM 2.0 PCR 7 (6.1), wipes the one-boot transition keyslot before `greetd` starts, and opens COSMIC first-boot onboarding (`minos-launcher --first-boot`) to create the user's LUKS2-encrypted `systemd-homed` `.home` account.
    - Upon signing in, 1-click **Pairing Mode** joins the user's personal UXP fabric and immediately escrows `hardware-vault.json` into `.vault/hardware/<device_id>.json`.

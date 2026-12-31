@@ -3,6 +3,7 @@
 mod qr;
 mod sys;
 mod term;
+mod touch;
 mod ui;
 
 use std::env;

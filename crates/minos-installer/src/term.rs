@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
+use std::os::fd::RawFd;
 
 /// 16-color ANSI palette indices matching `console.colors` in `nixos/profiles/installer.nix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,24 +216,17 @@ impl TuiGrid {
 
         for r in 0..self.rows {
             for c in 0..self.cols {
-                let cell = self.cells[r * self.cols + c];
+                let mut cell = self.cells[r * self.cols + c];
+                // The console shows bold as a brighter colour, and bold black is grey.
+                cell.bold &= cell.fg != Color::Void;
                 if cell.fg != cur_fg || cell.bg != cur_bg || cell.bold != cur_bold {
-                    if cell.bold != cur_bold && !cell.bold {
-                        out.push_str("\x1b[0;");
-                        out.push_str(&cell.fg.fg_code().to_string());
-                        out.push(';');
-                        out.push_str(&cell.bg.bg_code().to_string());
-                        out.push('m');
-                    } else {
-                        out.push_str("\x1b[");
-                        if cell.bold {
-                            out.push_str("1;");
-                        }
-                        out.push_str(&cell.fg.fg_code().to_string());
-                        out.push(';');
-                        out.push_str(&cell.bg.bg_code().to_string());
-                        out.push('m');
-                    }
+                    // Always from a reset: on the Linux console the bright colours (90 to 97) also
+                    // turn on bold, which the next colour would keep.
+                    out.push_str(if cell.bold { "\x1b[0;1;" } else { "\x1b[0;" });
+                    out.push_str(&cell.fg.fg_code().to_string());
+                    out.push(';');
+                    out.push_str(&cell.bg.bg_code().to_string());
+                    out.push('m');
                     cur_fg = cell.fg;
                     cur_bg = cell.bg;
                     cur_bold = cell.bold;
@@ -319,6 +313,16 @@ impl TermGuard {
         let _ = stdout.flush();
     }
 
+    /// Waits up to 100 ms for a key or for one of `others`. True if there is a key to read.
+    pub fn wait_input(&self, others: &[RawFd]) -> bool {
+        let mut fds: Vec<libc::pollfd> = std::iter::once(&libc::STDIN_FILENO)
+            .chain(others)
+            .map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+        ready > 0 && fds[0].revents != 0
+    }
+
     /// Poll for a single keypress (blocks up to ~100ms per VTIME).
     pub fn read_key(&self) -> Option<Key> {
         let mut buf = [0u8; 8];
@@ -395,5 +399,12 @@ mod tests {
         assert!(ansi.contains("MinOS"));
         assert!(ansi.contains("Test"));
         assert!(ansi.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn black_text_is_never_bold() {
+        let mut g = TuiGrid::new(10, 1);
+        g.button(0, 0, "OK", true, Color::Cyan);
+        assert!(g.render_ansi().contains("\x1b[0;30;46m[ OK ]"));
     }
 }
