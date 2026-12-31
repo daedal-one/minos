@@ -400,6 +400,59 @@ fn append_log(log_file: &mut File, line: &str) {
     let _ = log_file.flush();
 }
 
+/// Runs `uxp-boot seed-install` and passes on the progress it reports on stderr.
+fn run_seed_install(
+    cmd: &mut Command,
+    log_file: &mut File,
+    emit: &dyn Fn(InstallEvent),
+) -> Result<(), String> {
+    // Its warnings go to stdout. Straight into the log: a pipe that nobody reads until the end
+    // fills up, and the installation then waits forever.
+    let stdout = log_file
+        .try_clone()
+        .map_err(|e| format!("open the log for uxp-boot seed-install: {e}"))?;
+    let mut child = cmd
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn uxp-boot seed-install: {e}"))?;
+
+    let stderr = child.stderr.take().expect("stderr piped");
+    let mut err_tail: Vec<String> = Vec::new();
+    let reader = BufReader::new(stderr);
+    let mut last_log_emit = Instant::now();
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(prog) = parse_progress_json_line(&line) {
+            emit(InstallEvent::Hydrate(prog));
+        } else if !line.trim().is_empty() {
+            append_log(log_file, &line);
+            err_tail.push(line.clone());
+            if err_tail.len() > 12 {
+                err_tail.remove(0);
+            }
+            if last_log_emit.elapsed() >= Duration::from_millis(200) {
+                emit(InstallEvent::Log {
+                    tag: "SEED",
+                    msg: line,
+                });
+                last_log_emit = Instant::now();
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait uxp-boot seed-install: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "uxp-boot seed-install failed (exit {}): {}",
+            status.code().unwrap_or(-1),
+            err_tail.join(" | ")
+        ));
+    }
+    Ok(())
+}
+
 fn run_cmd_logged(
     prog: &str,
     args: &[&str],
@@ -727,61 +780,20 @@ pub fn execute_install(
         msg: format!("uxp-boot seed-install --repo {repo_str}"),
     });
 
-    let mut child = Command::new("uxp-boot")
-        .args([
-            "seed-install",
-            "--repo",
-            &repo_str,
-            "--state",
-            MOUNT_STATE,
-            "--esp",
-            MOUNT_ESP,
-            "--pubkey",
-            &pubkey_str,
-        ])
-        .env("UXP_BOOT_PROGRESS_JSON", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn uxp-boot seed-install: {e}"))?;
-
-    let stderr = child.stderr.take().expect("stderr piped");
-    let mut err_tail: Vec<String> = Vec::new();
-    let reader = BufReader::new(stderr);
-    let mut last_log_emit = Instant::now();
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(prog) = parse_progress_json_line(&line) {
-            emit(InstallEvent::Hydrate(prog));
-        } else if !line.trim().is_empty() {
-            append_log(&mut log_file, &line);
-            err_tail.push(line.clone());
-            if err_tail.len() > 12 {
-                err_tail.remove(0);
-            }
-            if last_log_emit.elapsed() >= Duration::from_millis(200) {
-                emit(InstallEvent::Log {
-                    tag: "SEED",
-                    msg: line,
-                });
-                last_log_emit = Instant::now();
-            }
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("wait uxp-boot seed-install: {e}"))?;
-    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-    if !stdout_str.trim().is_empty() {
-        append_log(&mut log_file, stdout_str.trim_end());
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "uxp-boot seed-install failed (exit {}): {}",
-            output.status.code().unwrap_or(-1),
-            err_tail.join(" | ")
-        ));
-    }
+    let mut seed = Command::new("uxp-boot");
+    seed.args([
+        "seed-install",
+        "--repo",
+        &repo_str,
+        "--state",
+        MOUNT_STATE,
+        "--esp",
+        MOUNT_ESP,
+        "--pubkey",
+        &pubkey_str,
+    ])
+    .env("UXP_BOOT_PROGRESS_JSON", "1");
+    run_seed_install(&mut seed, &mut log_file, &emit)?;
 
     let fb_dst = Path::new(MOUNT_ESP).join("EFI/Linux/.firstboot-tpm2.key");
     fs::copy(&keys.firstboot_file, &fb_dst)
@@ -843,6 +855,31 @@ fn parse_sb_posture(out: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_warnings_do_not_stall_the_installation() {
+        let path = std::env::temp_dir().join(format!("minos-installer-test-{}.log", std::process::id()));
+        let mut log = OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        // More on stdout than a pipe holds, before the progress line.
+        let script = r#"
+            i=0; while [ $i -lt 4000 ]; do echo "WARN a file is missing, taking another one instead ($i)"; i=$((i+1)); done
+            echo '{"phase":"hydrate","done_blobs":1,"total_blobs":1,"done_bytes":5,"total_bytes":5,"rate_bps":1}' >&2"#;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let progress = std::cell::Cell::new(0);
+            let res = run_seed_install(Command::new("sh").args(["-c", script]), &mut log, &|ev| {
+                if let InstallEvent::Hydrate(h) = ev {
+                    progress.set(h.done_blobs);
+                }
+            });
+            let _ = tx.send((res, progress.get()));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(20)).expect("stalled");
+        let logged = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(got, (Ok(()), 1));
+        assert!(logged.contains("(3999)"));
+    }
 
     #[test]
     fn parses_lsblk_excluding_live_usb_and_removable() {
