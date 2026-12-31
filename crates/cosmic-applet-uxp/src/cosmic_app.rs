@@ -676,7 +676,7 @@ fn render_popup<'a>(
         ))
         .push(footer_menu_item(
             "emblem-system-symbolic",
-            "MinOS & UXP Settings…",
+            "My devices…",
             Message::OpenSettings,
         ));
 

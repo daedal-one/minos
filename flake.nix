@@ -618,6 +618,9 @@
         updates-desktop = import ./nixos/tests/updates-desktop.nix {
           inherit pkgs self;
         };
+        launcher-desktop = import ./nixos/tests/launcher-desktop.nix {
+          inherit pkgs self;
+        };
         minos-cli = import ./nixos/tests/minos-cli.nix { inherit pkgs; };
         login-scripts = pkgs.runCommand "minos-login-scripts" { } ''
           bash ${./nixos}/tests/login-scripts.sh

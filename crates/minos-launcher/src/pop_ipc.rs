@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -78,6 +79,25 @@ pub enum PopActionOutcome {
     Launched(String),
 }
 
+/// The desktop that `pop-launcher`'s session scripts (Restart, Power off, Log Out) should see.
+///
+/// They run with `set -u` and read `XDG_SESSION_DESKTOP`. systemd starts the launcher at login, and
+/// `start-cosmic` does not pass that variable on to systemd, so without this they stop silently.
+fn session_desktop(current: Option<OsString>) -> OsString {
+    current
+        .filter(|desktop| !desktop.is_empty())
+        .unwrap_or_else(|| "COSMIC".into())
+}
+
+fn pop_launcher_command() -> Command {
+    let mut command = Command::new("pop-launcher");
+    command.env(
+        "XDG_SESSION_DESKTOP",
+        session_desktop(std::env::var_os("XDG_SESSION_DESKTOP")),
+    );
+    command
+}
+
 pub struct PopLauncherClient {
     child: Child,
     stdin: ChildStdin,
@@ -86,7 +106,7 @@ pub struct PopLauncherClient {
 
 impl PopLauncherClient {
     pub fn spawn() -> std::io::Result<Self> {
-        let mut child = Command::new("pop-launcher")
+        let mut child = pop_launcher_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -146,7 +166,7 @@ pub struct PopLauncherBridge {
 
 impl PopLauncherBridge {
     pub fn spawn() -> std::io::Result<Self> {
-        let mut child = Command::new("pop-launcher")
+        let mut child = pop_launcher_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -245,6 +265,16 @@ impl PopLauncherBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_scripts_always_get_a_desktop() {
+        assert_eq!(session_desktop(None), "COSMIC");
+        assert_eq!(session_desktop(Some("".into())), "COSMIC");
+        assert_eq!(
+            session_desktop(Some("minos-agentshell".into())),
+            "minos-agentshell"
+        );
+    }
 
     #[test]
     fn parses_real_pop_launcher_update_and_desktop_entry_json() {

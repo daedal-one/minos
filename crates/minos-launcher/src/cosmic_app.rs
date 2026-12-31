@@ -57,13 +57,15 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
 };
+use cosmic::iced::platform_specific::runtime::wayland::CornerRadius;
+use cosmic::iced::platform_specific::shell::commands::corner_radius::corner_radius;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
 };
 use cosmic::iced::{Alignment, Event, Length, Limits, Size, Subscription, window};
 use cosmic::theme;
 use cosmic::widget::{
-    Id as WidgetId, button, checkbox, column, container, icon, row, scrollable, text, text_input,
+    Id as WidgetId, autosize, button, checkbox, column, container, icon, row, scrollable, text, text_input,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -74,7 +76,10 @@ use uxp_mcp_bridge::providers::sys::{DesktopApp, discover_desktop_apps, launch_d
 
 const APP_ID: &str = "com.minos.Launcher";
 const LAUNCHER_WIDTH: u32 = 680;
-const LAUNCHER_HEIGHT: u32 = 480;
+/// Until the first layout; from then on the surface is as high as its content. Not 1: the corner
+/// radius is limited to half the height the surface is created with.
+const LAUNCHER_INITIAL_HEIGHT: u32 = 160;
+const LAUNCHER_MAX_HEIGHT: u32 = 720;
 const DRAWER_WIDTH: u32 = 420;
 const DRAWER_EXCLUSIVE_ZONE: i32 = 432;
 const EDGE_TAB_WIDTH: u32 = 16;
@@ -2231,7 +2236,6 @@ impl MinosApp {
         let id = window::Id::unique();
         self.launcher_surface = Some(id);
         let w = LAUNCHER_WIDTH as f32;
-        let h = LAUNCHER_HEIGHT as f32;
         let create = get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Top,
@@ -2246,15 +2250,16 @@ impl MinosApp {
                 bottom: 0,
                 left: 0,
             },
-            size: Some((Some(LAUNCHER_WIDTH), Some(LAUNCHER_HEIGHT))),
+            size: Some((Some(LAUNCHER_WIDTH), Some(LAUNCHER_INITIAL_HEIGHT))),
             exclusive_zone: 0,
             size_limits: Limits::NONE
                 .min_width(w)
                 .max_width(w)
-                .min_height(h)
-                .max_height(h),
+                .min_height(1.0)
+                .max_height(LAUNCHER_MAX_HEIGHT as f32),
         });
         Task::batch([
+            round_blur(id),
             create.chain(text_input::focus(self.query_input_id.clone())),
             load_hud,
         ])
@@ -2351,6 +2356,7 @@ impl MinosApp {
         });
         Task::batch([
             hide_tab,
+            round_blur(id),
             create.chain(text_input::focus(self.chat_input_id.clone())),
         ])
     }
@@ -2654,7 +2660,8 @@ impl MinosApp {
                 .push(sample_btn("brightness 70%"))
                 .push(sample_btn("call Mom"))
                 .push(sample_btn("is the build on @builder done?"))
-                .push(sample_btn("What installed apps do we have?"));
+                .push(sample_btn("What installed apps do we have?"))
+                .wrap();
             col = col.push(samples);
         }
 
@@ -2690,10 +2697,19 @@ impl MinosApp {
             col = col.push(button::text("Clear").on_press(Message::ClearInline));
         }
 
-        container(col)
+        let card = container(col)
             .class(theme::Container::Dialog(false))
             .width(Length::Fill)
-            .height(Length::Shrink)
+            .height(Length::Shrink);
+        // The compositor blurs all of the surface, so it must not be larger than the card.
+        let w = LAUNCHER_WIDTH as f32;
+        autosize::autosize(card, WidgetId::new("minos-launcher-autosize"))
+            .limits(
+                Limits::NONE
+                    .min_width(w)
+                    .max_width(w)
+                    .max_height(LAUNCHER_MAX_HEIGHT as f32),
+            )
             .into()
     }
 
@@ -4246,6 +4262,26 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         taken
     }
+}
+
+/// Round the blur behind a surface like the `Dialog` container that fills it. libcosmic does this
+/// only for the surfaces it creates itself.
+fn round_blur(id: window::Id) -> Task<Message> {
+    let [top_left, top_right, bottom_right, bottom_left] = theme::active()
+        .cosmic()
+        .corner_radii
+        .radius_m
+        .map(|r| r.round() as u32);
+    corner_radius(
+        id,
+        Some(CornerRadius {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        }),
+    )
+    .discard()
 }
 
 fn sample_btn(sample: &'static str) -> Element<'static, Message> {
