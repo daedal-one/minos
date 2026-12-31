@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embed the native MinOS & UXP page (`cosmic-settings minos`) into upstream `cosmic-settings`,
+"""Embed the native "My devices" page (`cosmic-settings minos`) into upstream `cosmic-settings`,
 and the user's fingerprints into its Users page."""
 
 import pathlib
@@ -417,7 +417,7 @@ def main() -> int:
     # 7. System > Updates
     add_updates_page(root, pathlib.Path(sys.argv[6]))
 
-    print(f"cosmic-settings-minos: embedded MinOS & UXP page in {root}")
+    print(f"cosmic-settings-minos: embedded the My devices page in {root}")
     return 0
 
 

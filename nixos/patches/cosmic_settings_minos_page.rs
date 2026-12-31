@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Native MinOS & UXP Settings page embedded inside `cosmic-settings` (`cosmic-settings minos`).
+//! Native "My devices" Settings page embedded inside `cosmic-settings` (`cosmic-settings minos`).
 //!
 //! Unifies UXP fabric pairing, Continuity permissions, auto-sync toggles
 //! and MinOS AI assistant configuration (`~/.config/minos/agent.json`, `0600`) inside COSMIC's
@@ -265,7 +265,7 @@ impl page::Page<crate::pages::Message> for Page {
 
     fn info(&self) -> page::Info {
         page::Info::new("minos", "network-workgroup-symbolic")
-            .title("MinOS & UXP")
+            .title("My devices")
             .description("UXP paired devices, Continuity permissions, and MinOS AI assistant")
     }
 

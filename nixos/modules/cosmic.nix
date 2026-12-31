@@ -79,6 +79,19 @@ let
     categories = [ "System" "Utility" ];
   };
 
+  # The dock's and panel's launcher button runs the Exec of this entry, which cosmic-launcher
+  # ships. Its own entry would open the old launcher, so ours takes its place. The package stays:
+  # COSMIC's window switcher (Alt+Tab) is `cosmic-launcher alt-tab`.
+  launcherButtonDesktop = pkgs.makeDesktopItem {
+    name = "com.system76.CosmicLauncher";
+    desktopName = "Launcher";
+    comment = "Search apps and commands, or ask MinOS";
+    exec = "${self.packages.${system}.minos-launcher}/bin/minos-launcher";
+    icon = "com.system76.CosmicLauncher";
+    categories = [ "COSMIC" ];
+    noDisplay = true;
+  };
+
   # Zero-patch COSMIC panel applet discovery via standard XDG desktop entry
   uxpAppletDesktop = pkgs.makeDesktopItem {
     name = "com.minos.CosmicAppletUxp";
@@ -93,7 +106,7 @@ let
     };
   };
 
-  # Tier B HUD seam + native `MinOS & UXP` page in `cosmic-settings` + shared Cargo target dir:
+  # Tier B HUD seam + native `My devices` page in `cosmic-settings` + shared Cargo target dir:
   # build all 5 interactive COSMIC GUI apps (cosmic-files, cosmic-edit, cosmic-term, cosmic-player,
   # cosmic-settings) in a single derivation with a shared CARGO_TARGET_DIR so libcosmic/iced/wgpu
   # compile ONCE instead of 5x, while stripping unused X11 features (MinOS is Wayland-only).
@@ -220,13 +233,13 @@ let
             mkdir -p "$app_dir/target/xdgen"
             cat > "$app_dir/target/xdgen/com.system76.CosmicSettings.Minos.desktop" <<'EOF'
 [Desktop Entry]
-Name=MinOS & UXP
+Name=My devices
 Comment=UXP paired devices, Continuity permissions, and MinOS AI assistant.
 Type=Application
 Exec=cosmic-settings minos
 Terminal=false
 Categories=COSMIC
-Keywords=COSMIC;MinOS;UXP;AI;Pairing;Continuity;Gemini;Claude;Trust;
+Keywords=COSMIC;MinOS;UXP;Devices;AI;Pairing;Continuity;Gemini;Claude;Trust;
 NoDisplay=true
 OnlyShowIn=COSMIC
 Icon=network-workgroup-symbolic
@@ -418,6 +431,7 @@ in
       ++ lib.optionals cfg.replaceLauncher [
         self.packages.${system}.minos-launcher
         minosLauncherDesktop
+        (lib.hiPrio launcherButtonDesktop)
         (lib.hiPrio minosSystemActions)
       ];
   }
