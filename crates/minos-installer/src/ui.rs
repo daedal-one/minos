@@ -6,6 +6,7 @@ use crate::sys::{
     TempKeyGuard,
 };
 use crate::term::{self, Color, Key, TermGuard, TuiGrid};
+use crate::touch::{Contact, Touch};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,94 @@ const INSTALL_STEPS: &[(u8, &str, u8)] = &[
     (5, "Enroll", 12),
 ];
 
+/// What a touched part of the screen does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// The same as this key, with the screen's first button selected.
+    Press(Key),
+    SelectDisk(usize),
+    /// Erase and install, once held for `HOLD_TO_ERASE`.
+    HoldDeploy,
+    Restart,
+}
+
+/// How long the finger must stay on the button that erases the disk.
+const HOLD_TO_ERASE: Duration = Duration::from_secs(2);
+
+/// A part of the screen that reacts to touch, in character cells.
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    r: usize,
+    c: usize,
+    w: usize,
+    h: usize,
+    action: Action,
+}
+
+impl Target {
+    fn contains(&self, r: usize, c: usize) -> bool {
+        (self.r..self.r + self.h).contains(&r) && (self.c..self.c + self.w).contains(&c)
+    }
+}
+
+/// The finger on the screen: a button acts when it is lifted, unless it has slid off by then.
+#[derive(Clone, Copy, Debug, Default)]
+struct Finger {
+    on: Option<(Action, Instant)>,
+}
+
+impl Finger {
+    fn feed(&mut self, contact: Contact, targets: &[Target], cols: usize, rows: usize, now: Instant) -> Option<Action> {
+        let at = |x: f64, y: f64| {
+            let r = ((y * rows as f64) as usize).min(rows - 1);
+            let c = ((x * cols as f64) as usize).min(cols - 1);
+            targets.iter().find(|t| t.contains(r, c)).map(|t| t.action)
+        };
+        match contact {
+            Contact::Down(x, y) => {
+                self.on = at(x, y).map(|a| (a, now));
+                None
+            }
+            Contact::Move(x, y) => {
+                if self.on.is_some_and(|(a, _)| at(x, y) != Some(a)) {
+                    self.on = None;
+                }
+                None
+            }
+            Contact::Up => match self.on.take() {
+                Some((Action::HoldDeploy, _)) | None => None,
+                Some((a, _)) => Some(a),
+            },
+            Contact::Cancel => {
+                self.on = None;
+                None
+            }
+        }
+    }
+
+    /// How much of the hold is done, from 0.0 to 1.0.
+    fn held(&self, now: Instant) -> f64 {
+        match self.on {
+            Some((Action::HoldDeploy, since)) => {
+                (now.duration_since(since).as_secs_f64() / HOLD_TO_ERASE.as_secs_f64()).min(1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn hold_done(&mut self, now: Instant) -> bool {
+        let done = self.held(now) >= 1.0;
+        if done {
+            self.on = None;
+        }
+        done
+    }
+}
+
 struct AppState {
+    /// A touchscreen is there: buttons are drawn large enough for a finger.
+    touch: bool,
+    finger: Finger,
     screen: Screen,
     generation: u64,
     preflight: PreflightReport,
@@ -166,8 +254,58 @@ fn draw_bar(
     g.put(row, 14 + bar_w, right_text, Color::Slate, None, false);
 }
 
-fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
+/// The keys of the recovery key's alphabet, which has no `1`, `i`, `l` or `o`.
+const KEYPAD: [&str; 4] = ["234567890", "qwertyup", "asdfghjk", "zxcvbnm"];
+
+/// A one-line button, as the keyboard layout has it. Returns its width.
+#[allow(clippy::too_many_arguments)]
+fn small_button(
+    g: &mut TuiGrid,
+    targets: &mut Vec<Target>,
+    r: usize,
+    c: usize,
+    label: &str,
+    active: bool,
+    accent: Color,
+    action: Action,
+) -> usize {
+    let w = g.button(r, c, label, active, accent);
+    targets.push(Target { r, c, w, h: 1, action });
+    w
+}
+
+/// A button for a finger, `(row, column, width, height)`. It turns white while it is touched.
+fn big_button(
+    g: &mut TuiGrid,
+    targets: &mut Vec<Target>,
+    finger: &Finger,
+    (r, c, w, h): (usize, usize, usize, usize),
+    label: &str,
+    filled: Option<Color>,
+    action: Action,
+) {
+    targets.push(Target { r, c, w, h, action });
+    // An even height has no middle line: leave the last one as a gap that still reacts.
+    let h = h - (h + 1) % 2;
+    let touched = finger.on.is_some_and(|(a, _)| a == action);
+    let fill = if touched { Some(Color::White) } else { filled };
+    if let Some(col) = fill {
+        g.fill(r, c, w, h, col, Color::Void);
+        g.center_in(r + h / 2, c, w, label, Color::Void, Some(col), true);
+    } else {
+        g.draw_box(r, c, w, h, Color::Cyan, "", Color::White, false, None);
+        g.center_in(r + h / 2, c, w, label, Color::White, None, true);
+    }
+}
+
+/// Draws the screen, and says which parts of it react to touch.
+fn render(app: &AppState, cols: usize, rows: usize) -> (TuiGrid, Vec<Target>) {
     let mut g = TuiGrid::new(cols, rows);
+    let mut targets = Vec::new();
+    // Buttons for fingers need the room of a tablet's console (160x50 at 2560x1600).
+    let big = app.touch && cols >= 100 && rows >= 43;
+    // About a centimetre, also when a small console font makes for many rows.
+    let bh = (rows / 16).max(3);
     let disk = app.selected_disk_info();
 
     // Row 0: Frameless Centered Single-Line Header
@@ -231,7 +369,11 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
             g.put(
                 top + 9,
                 bx + 3,
-                "1. Press 'f' to reboot directly into UEFI firmware settings.",
+                if big {
+                    "1. Tap the first button to reboot into UEFI firmware settings."
+                } else {
+                    "1. Press 'f' to reboot directly into UEFI firmware settings."
+                },
                 Color::Slate,
                 None,
                 false,
@@ -253,22 +395,37 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                 false,
             );
 
-            let btn_y = (top + h + 1).min(rows.saturating_sub(4));
-            let b1_x = bx + 6;
-            let w1 = g.button(
-                btn_y,
-                b1_x,
-                "f: Reboot to UEFI Firmware",
-                app.blocked_btn == 0,
-                Color::Indigo,
-            );
-            g.button(
-                btn_y,
-                b1_x + w1 + 4,
-                "s: Rescue Shell",
-                app.blocked_btn == 1,
-                Color::Cyan,
-            );
+            let firmware = Action::Press(Key::Char('f'));
+            let shell = Action::Press(Key::Char('s'));
+            if big {
+                let w = (box_w - 4) / 2;
+                let y = top + h + 1;
+                big_button(&mut g, &mut targets, &app.finger, (y, bx, w, bh), "Reboot to UEFI Firmware", Some(Color::Cyan), firmware);
+                big_button(&mut g, &mut targets, &app.finger, (y, bx + w + 4, w, bh), "Rescue Shell (needs a keyboard)", None, shell);
+            } else {
+                let btn_y = (top + h + 1).min(rows.saturating_sub(4));
+                let b1_x = bx + 6;
+                let w1 = small_button(
+                    &mut g,
+                    &mut targets,
+                    btn_y,
+                    b1_x,
+                    "f: Reboot to UEFI Firmware",
+                    app.blocked_btn == 0,
+                    Color::Indigo,
+                    firmware,
+                );
+                small_button(
+                    &mut g,
+                    &mut targets,
+                    btn_y,
+                    b1_x + w1 + 4,
+                    "s: Rescue Shell",
+                    app.blocked_btn == 1,
+                    Color::Cyan,
+                    shell,
+                );
+            }
         }
 
         Screen::Disk => {
@@ -281,8 +438,11 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                 false,
             );
 
-            let list_rows = app.disks.len() + app.excluded_disks.len().min(2);
-            let h = (list_rows + 5).clamp(7, 13);
+            // A disk takes three lines when it has to be hit with a finger.
+            let dh = if big { 3 } else { 1 };
+            let list_rows = app.disks.len() * dh + app.excluded_disks.len().min(2);
+            let max_h = if big { rows.saturating_sub(bh + 15) } else { 13 };
+            let h = (list_rows + 5).clamp(7, max_h);
             g.draw_box(6, bx, box_w, h, Color::Indigo, "Detected Storage", Color::Sky, false, None);
             g.put(
                 7,
@@ -295,8 +455,8 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
             g.hline(8, bx + 1, box_w - 2, '─', Color::Muted, None);
 
             for (i, d) in app.disks.iter().enumerate() {
-                let y = 9 + i;
-                if y >= 6 + h - 1 {
+                let y = 9 + i * dh;
+                if y + dh > 6 + h - 1 {
                     break;
                 }
                 let sel = i == app.selected_disk;
@@ -307,10 +467,23 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                     "{prefix}{:<16}  {:<27}  {:<8}  {}",
                     d.dev, model_clipped, d.size, d.tran
                 );
-                g.put(y, bx + 2, &line, row_fg, None, sel);
+                let action = Action::SelectDisk(i);
+                if big {
+                    let touched = app.finger.on.is_some_and(|(a, _)| a == action);
+                    let edge = if touched {
+                        Color::White
+                    } else if sel {
+                        Color::Cyan
+                    } else {
+                        Color::Muted
+                    };
+                    g.draw_box(y, bx + 1, box_w - 2, 3, edge, "", edge, sel, None);
+                }
+                g.put(y + dh / 2, bx + 2, &line, row_fg, None, sel);
+                targets.push(Target { r: y, c: bx + 1, w: box_w - 2, h: dh, action });
             }
 
-            let ex_start = 9 + app.disks.len();
+            let ex_start = 9 + app.disks.len() * dh;
             for (j, ex) in app.excluded_disks.iter().take(2).enumerate() {
                 let y = ex_start + j;
                 if y >= 6 + h - 1 {
@@ -333,15 +506,24 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                 None,
                 false,
             );
-            let btn_y = (note_y + 2).min(rows.saturating_sub(5));
-            let label = format!("Continue with {} ↵", disk.dev);
-            let w1 = g.button(btn_y, bx + 12, &label, true, Color::Cyan);
-            g.button(btn_y, bx + 12 + w1 + 4, "s: Rescue Shell", false, Color::Cyan);
+            let shell = Action::Press(Key::Char('s'));
+            if big {
+                let w = (box_w - 4) / 2;
+                let label = format!("Continue with {}", disk.dev);
+                big_button(&mut g, &mut targets, &app.finger, (note_y + 2, bx, w, bh), &label, Some(Color::Cyan), Action::Press(Key::Enter));
+                big_button(&mut g, &mut targets, &app.finger, (note_y + 2, bx + w + 4, w, bh), "Rescue Shell (needs a keyboard)", None, shell);
+            } else {
+                let btn_y = (note_y + 2).min(rows.saturating_sub(5));
+                let label = format!("Continue with {} ↵", disk.dev);
+                let w1 = small_button(&mut g, &mut targets, btn_y, bx + 12, &label, true, Color::Cyan, Action::Press(Key::Enter));
+                small_button(&mut g, &mut targets, btn_y, bx + 12 + w1 + 4, "s: Rescue Shell", false, Color::Cyan, shell);
+            }
         }
 
         Screen::Recovery => {
             let show_qr = cols >= 88 && rows >= 26 && !app.qr_lines.is_empty();
-            let rx = if show_qr { 41 } else { bx };
+            let ox = if big { cols.saturating_sub(98) / 2 } else { 0 };
+            let rx = if show_qr { ox + 41 } else { bx };
             let rw = if show_qr {
                 cols.saturating_sub(rx + 2).min(56)
             } else {
@@ -350,9 +532,9 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
 
             if show_qr {
                 for (i, line) in app.qr_lines.iter().enumerate() {
-                    g.put(3 + i, 3, line, Color::Void, Some(Color::White), false);
+                    g.put(3 + i, ox + 3, line, Color::Void, Some(Color::White), false);
                 }
-                g.put(21, 5, "Scan with phone · 256-bit LUKS2", Color::Muted, None, false);
+                g.put(21, ox + 5, "Scan with phone · 256-bit LUKS2", Color::Muted, None, false);
             }
 
             g.put(3, rx, "SAVE YOUR RECOVERY KEY", Color::Amber, None, true);
@@ -431,19 +613,54 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                 g.put(18, rx, "That does not match the last 8 characters.", Color::Rose, None, false);
             }
 
-            let btn_y = 20;
-            let w_back = if app.disks.len() > 1 {
-                g.button(btn_y, rx, "Esc: Back", false, Color::Cyan) + 3
+            let back = (app.disks.len() > 1).then_some(Action::Press(Key::Esc));
+            let confirm = Action::Press(Key::Enter);
+            if big {
+                // Everything between the QR code and the stepper, less the buttons below.
+                let top = 23;
+                let kh = ((rows - 5 - top - bh - 1) / KEYPAD.len()).clamp(3, bh + 1);
+                let kw = (kh * 5 / 2).min((cols - 4) / 9);
+                let left = (cols - 9 * kw) / 2;
+                for (i, keys) in KEYPAD.iter().enumerate() {
+                    let r = top + i * kh;
+                    let mut c = left + (9 - keys.len()) * kw / 2;
+                    if i == 3 {
+                        c = left + kw / 2;
+                    }
+                    for ch in keys.chars() {
+                        let label = ch.to_string();
+                        big_button(&mut g, &mut targets, &app.finger, (r, c, kw, kh), &label, None, Action::Press(Key::Char(ch)));
+                        c += kw;
+                    }
+                    if i == 3 {
+                        big_button(&mut g, &mut targets, &app.finger, (r, c, kw, kh), "Delete", None, Action::Press(Key::Backspace));
+                    }
+                }
+                let y = top + KEYPAD.len() * kh + 1;
+                let mut x = left;
+                if let Some(back) = back {
+                    big_button(&mut g, &mut targets, &app.finger, (y, x, 2 * kw, bh), "Back", None, back);
+                    x += 2 * kw + 2;
+                }
+                let w = left + 9 * kw - x;
+                big_button(&mut g, &mut targets, &app.finger, (y, x, w, bh), "I Have Saved This Key", matched.then_some(Color::Green), confirm);
             } else {
-                0
-            };
-            g.button(
-                btn_y,
-                rx + w_back,
-                "Enter: Confirm Key Saved",
-                matched,
-                Color::Green,
-            );
+                let btn_y = 20;
+                let w_back = match back {
+                    Some(back) => small_button(&mut g, &mut targets, btn_y, rx, "Esc: Back", false, Color::Cyan, back) + 3,
+                    None => 0,
+                };
+                small_button(
+                    &mut g,
+                    &mut targets,
+                    btn_y,
+                    rx + w_back,
+                    "Enter: Confirm Key Saved",
+                    matched,
+                    Color::Green,
+                    confirm,
+                );
+            }
         }
 
         Screen::Confirm => {
@@ -486,15 +703,48 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                 false,
             );
 
-            let deploy_lbl = format!("Deploy MinOS to {} ↵", disk.dev);
-            let w1 = g.button(19, bx + 10, &deploy_lbl, app.confirm_btn == 0, Color::Amber);
-            g.button(
-                19,
-                bx + 10 + w1 + 4,
-                "Cancel (Shell)",
-                app.confirm_btn == 1,
-                Color::Cyan,
-            );
+            if big {
+                let back_w = 20;
+                let h = (bh + 2) | 1;
+                big_button(&mut g, &mut targets, &app.finger, (19, bx, back_w, h), "Back", None, Action::Press(Key::Esc));
+                let (x, w) = (bx + back_w + 4, box_w - back_w - 4);
+                let held = app.finger.held(Instant::now());
+                g.fill(19, x, w, h, Color::Amber, Color::Void);
+                g.fill(19, x, (w as f64 * held) as usize, h, Color::White, Color::Void);
+                let label = if held > 0.0 {
+                    format!("Keep holding to erase {}", disk.dev)
+                } else {
+                    format!("Hold for {} seconds to erase {} and install", HOLD_TO_ERASE.as_secs(), disk.dev)
+                };
+                g.center_in(19 + h / 2, x, w, &label, Color::Void, None, true);
+                targets.push(Target { r: 19, c: x, w, h, action: Action::HoldDeploy });
+            } else {
+                let deploy_lbl = if app.finger.held(Instant::now()) > 0.0 {
+                    "Keep holding to erase the disk".to_string()
+                } else {
+                    format!("Deploy MinOS to {} ↵", disk.dev)
+                };
+                let w1 = small_button(
+                    &mut g,
+                    &mut targets,
+                    19,
+                    bx + 10,
+                    &deploy_lbl,
+                    app.confirm_btn == 0,
+                    Color::Amber,
+                    Action::HoldDeploy,
+                );
+                small_button(
+                    &mut g,
+                    &mut targets,
+                    19,
+                    bx + 10 + w1 + 4,
+                    "Cancel (Shell)",
+                    app.confirm_btn == 1,
+                    Color::Cyan,
+                    Action::Press(Key::Char('s')),
+                );
+            }
         }
 
         Screen::Installing => {
@@ -572,7 +822,8 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
 
         Screen::Complete => {
             let show_qr = cols >= 88 && rows >= 28 && !app.qr_lines.is_empty();
-            let rx = if show_qr { 41 } else { bx };
+            let ox = if big { cols.saturating_sub(98) / 2 } else { 0 };
+            let rx = if show_qr { ox + 41 } else { bx };
             let rw = if show_qr {
                 cols.saturating_sub(rx + 2).min(56)
             } else {
@@ -581,9 +832,9 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
 
             if show_qr {
                 for (i, line) in app.qr_lines.iter().enumerate() {
-                    g.put(3 + i, 3, line, Color::Void, Some(Color::White), false);
+                    g.put(3 + i, ox + 3, line, Color::Void, Some(Color::White), false);
                 }
-                g.put(21, 5, "Offline backup QR · LUKS2 Key", Color::Muted, None, false);
+                g.put(21, ox + 5, "Offline backup QR · LUKS2 Key", Color::Muted, None, false);
             }
 
             g.draw_box(3, rx, rw, 3, Color::Green, "", Color::Green, false, None);
@@ -605,18 +856,34 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
             g.put(16, rx, "3. First boot seals TPM 2.0 PCR 7, shreds the", Color::Slate, None, false);
             g.put(17, rx, "   one-boot key, and opens COSMIC onboarding.", Color::Slate, None, false);
 
-            let w1 = if app.auto_reboot {
-                g.button(19, rx, "Enter: Reboot Now", app.complete_btn == 0, Color::Green) + 3
+            let reboot = app.auto_reboot.then_some(Action::Press(Key::Enter));
+            let shell = Action::Press(Key::Char('s'));
+            if big {
+                let w = (box_w - 4) / 2;
+                let mut x = bx;
+                if let Some(reboot) = reboot {
+                    big_button(&mut g, &mut targets, &app.finger, (24, x, w, bh), "Reboot Now", Some(Color::Green), reboot);
+                    x += w + 4;
+                }
+                big_button(&mut g, &mut targets, &app.finger, (24, x, w, bh), "Rescue Shell (needs a keyboard)", None, shell);
             } else {
-                0
-            };
-            g.button(
-                19,
-                rx + w1,
-                "s: Rescue Shell",
-                !app.auto_reboot || app.complete_btn == 1,
-                Color::Cyan,
-            );
+                let w1 = match reboot {
+                    Some(a) => {
+                        small_button(&mut g, &mut targets, 19, rx, "Enter: Reboot Now", app.complete_btn == 0, Color::Green, a) + 3
+                    }
+                    None => 0,
+                };
+                small_button(
+                    &mut g,
+                    &mut targets,
+                    19,
+                    rx + w1,
+                    "s: Rescue Shell",
+                    !app.auto_reboot || app.complete_btn == 1,
+                    Color::Cyan,
+                    shell,
+                );
+            }
         }
 
         Screen::Error => {
@@ -650,7 +917,14 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
                 None,
                 false,
             );
-            g.button(18, bx + 3, "Enter / s: Drop to Rescue Shell", true, Color::Rose);
+            let shell = Action::Press(Key::Enter);
+            if big {
+                let w = (box_w - 4) / 2;
+                big_button(&mut g, &mut targets, &app.finger, (18, bx, w, bh), "Restart", Some(Color::Cyan), Action::Restart);
+                big_button(&mut g, &mut targets, &app.finger, (18, bx + w + 4, w, bh), "Rescue Shell (needs a keyboard)", None, shell);
+            } else {
+                small_button(&mut g, &mut targets, 18, bx + 3, "Enter / s: Drop to Rescue Shell", true, Color::Rose, shell);
+            }
         }
     }
 
@@ -827,7 +1101,7 @@ fn render(app: &AppState, cols: usize, rows: usize) -> TuiGrid {
         }
     }
 
-    g
+    (g, targets)
 }
 
 pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
@@ -880,6 +1154,8 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
     };
 
     let mut app = AppState {
+        touch: false,
+        finger: Finger::default(),
         screen: initial_screen,
         generation,
         preflight,
@@ -912,7 +1188,9 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
     let mut worker_rx: Option<mpsc::Receiver<InstallEvent>> = None;
     let mut worker_handle: Option<std::thread::JoinHandle<()>> = None;
 
-    let outcome = loop {
+    let mut touch = Touch::new();
+
+    let outcome = 'ui: loop {
         // Drain background install events
         if let Some(ref rx) = worker_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -942,6 +1220,7 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
                         term::set_signals_locked(false);
                         term.flush_input();
                         app.screen = Screen::Complete;
+                        app.finger = Finger::default();
                     }
                     InstallEvent::Failed(err) => {
                         app.elapsed_final_secs = app.elapsed_secs();
@@ -950,6 +1229,7 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
                         term.flush_input();
                         app.error_message = err;
                         app.screen = Screen::Error;
+                        app.finger = Finger::default();
                     }
                 }
             }
@@ -960,11 +1240,42 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
             app.last_blink = Instant::now();
         }
 
+        touch.scan();
+        app.touch = touch.present();
+
         let (cols, rows) = term::terminal_size();
-        let grid = render(&app, cols, rows);
+        let (grid, targets) = render(&app, cols, rows);
         term.draw(&grid);
 
-        if let Some(key) = term.read_key() {
+        let mut keys_in: Vec<Key> = Vec::new();
+        if term.wait_input(&touch.fds()) {
+            keys_in.extend(term.read_key());
+        }
+        let mut touched = Vec::new();
+        for contact in touch.read() {
+            let now = Instant::now();
+            touched.extend(app.finger.feed(contact, &targets, cols, rows, now));
+        }
+        if app.finger.hold_done(Instant::now()) {
+            touched.push(Action::HoldDeploy);
+        }
+        for action in touched {
+            // A key acts on the selected button; what was touched is always the first one.
+            (app.blocked_btn, app.confirm_btn, app.complete_btn) = (0, 0, 0);
+            match action {
+                Action::Press(key) => keys_in.push(key),
+                Action::SelectDisk(i) => app.selected_disk = i,
+                Action::HoldDeploy => keys_in.push(Key::Enter),
+                Action::Restart => break 'ui TuiOutcome::Reboot,
+            }
+        }
+
+        let shown = app.screen;
+        for key in keys_in {
+            // The rest was meant for the screen that has just gone.
+            if app.screen != shown {
+                break;
+            }
             match app.screen {
                 Screen::Installing => match key {
                     Key::CtrlC | Key::CtrlZ | Key::CtrlBackslash => {
@@ -977,21 +1288,21 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
                 },
 
                 Screen::Blocked => match key {
-                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break TuiOutcome::DropToShell,
-                    Key::Char('f') | Key::Char('F') => break TuiOutcome::RebootFirmware,
+                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break 'ui TuiOutcome::DropToShell,
+                    Key::Char('f') | Key::Char('F') => break 'ui TuiOutcome::RebootFirmware,
                     Key::Left | Key::Right | Key::Tab => app.blocked_btn = 1 - app.blocked_btn,
                     Key::Enter => {
                         if app.blocked_btn == 0 {
-                            break TuiOutcome::RebootFirmware;
+                            break 'ui TuiOutcome::RebootFirmware;
                         } else {
-                            break TuiOutcome::DropToShell;
+                            break 'ui TuiOutcome::DropToShell;
                         }
                     }
                     _ => {}
                 },
 
                 Screen::Disk => match key {
-                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break TuiOutcome::DropToShell,
+                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break 'ui TuiOutcome::DropToShell,
                     Key::Up => {
                         app.selected_disk = app.selected_disk.saturating_sub(1);
                     }
@@ -1005,7 +1316,7 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
                 },
 
                 Screen::Recovery => match key {
-                    Key::CtrlC => break TuiOutcome::DropToShell,
+                    Key::CtrlC => break 'ui TuiOutcome::DropToShell,
                     Key::Esc if app.disks.len() > 1 => app.screen = Screen::Disk,
                     Key::Backspace => {
                         app.typed_last8.pop();
@@ -1027,12 +1338,12 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
                 },
 
                 Screen::Confirm => match key {
-                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break TuiOutcome::DropToShell,
+                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break 'ui TuiOutcome::DropToShell,
                     Key::Esc => app.screen = Screen::Recovery,
                     Key::Left | Key::Right | Key::Tab => app.confirm_btn = 1 - app.confirm_btn,
                     Key::Enter => {
                         if app.confirm_btn == 1 {
-                            break TuiOutcome::DropToShell;
+                            break 'ui TuiOutcome::DropToShell;
                         }
                         // Enter mid-flight locked install!
                         term::set_signals_locked(true);
@@ -1060,15 +1371,15 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
                 },
 
                 Screen::Complete => match key {
-                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break TuiOutcome::DropToShell,
+                    Key::CtrlC | Key::Char('s') | Key::Char('S') => break 'ui TuiOutcome::DropToShell,
                     Key::Left | Key::Right | Key::Tab if app.auto_reboot => {
                         app.complete_btn = 1 - app.complete_btn;
                     }
                     Key::Enter => {
                         if app.auto_reboot && app.complete_btn == 0 {
-                            break TuiOutcome::Reboot;
+                            break 'ui TuiOutcome::Reboot;
                         } else {
-                            break TuiOutcome::DropToShell;
+                            break 'ui TuiOutcome::DropToShell;
                         }
                     }
                     _ => {}
@@ -1076,11 +1387,14 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
 
                 Screen::Error => match key {
                     Key::CtrlC | Key::Enter | Key::Char('s') | Key::Char('S') => {
-                        break TuiOutcome::Failed;
+                        break 'ui TuiOutcome::Failed;
                     }
                     _ => {}
                 },
             }
+        }
+        if app.screen != shown {
+            app.finger = Finger::default();
         }
     };
 
@@ -1090,4 +1404,190 @@ pub fn run_tui(cfg: Config) -> Result<TuiOutcome, String> {
     term::set_signals_locked(false);
     drop(term);
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "k7mqw3xz-p9dtr4hv-8ncyb2gs-u5fjea6k-3wzqm7hx-t4vrc9pd-g2sbn8yu-a6kfj5ew";
+
+    fn disk(dev: &str, size: &str, model: &str, excluded: Option<&str>) -> DiskInfo {
+        DiskInfo {
+            dev: dev.into(),
+            size: size.into(),
+            model: model.into(),
+            tran: "nvme".into(),
+            excluded_reason: excluded.map(Into::into),
+        }
+    }
+
+    fn app(screen: Screen) -> AppState {
+        AppState {
+            touch: false,
+            finger: Finger::default(),
+            screen,
+            generation: 26,
+            preflight: PreflightReport {
+                ok: screen != Screen::Blocked,
+                tpm2_ok: true,
+                setup_mode_ok: screen != Screen::Blocked,
+                error_message: String::new(),
+            },
+            disks: vec![
+                disk("/dev/nvme0n1", "953.9G", "Example NVMe 1TB", None),
+                disk("/dev/nvme1n1", "476.9G", "Example NVMe 512GB", None),
+            ],
+            excluded_disks: vec![disk("/dev/sda", "28.7G", "USB Stick", Some("USB"))],
+            selected_disk: 0,
+            recovery_key: KEY.into(),
+            qr_lines: qr::render_half_blocks(KEY).unwrap(),
+            typed_last8: "a6kf".into(),
+            last8_mismatch: false,
+            confirm_btn: 0,
+            blocked_btn: 0,
+            complete_btn: 0,
+            install_step: 4,
+            step_title: "Hydrate OS".into(),
+            sub_label: String::new(),
+            sub_pct: 0,
+            hydrate: None,
+            logs: vec![("OK", "Encrypted state partition".into())],
+            install_started_at: None,
+            elapsed_final_secs: 92,
+            toast: None,
+            error_message: "cryptsetup luksFormat failed".into(),
+            auto_reboot: true,
+            blink_on: true,
+            last_blink: Instant::now(),
+        }
+    }
+
+    const SCREENS: [(&str, Screen); 7] = [
+        ("blocked", Screen::Blocked),
+        ("disk", Screen::Disk),
+        ("recovery", Screen::Recovery),
+        ("confirm", Screen::Confirm),
+        ("installing", Screen::Installing),
+        ("complete", Screen::Complete),
+        ("error", Screen::Error),
+    ];
+
+    /// The middle of a target, as the touchscreen reports it.
+    fn middle(targets: &[Target], action: Action, cols: usize, rows: usize) -> (f64, f64) {
+        let t = targets.iter().find(|t| t.action == action).unwrap_or_else(|| panic!("no {action:?}"));
+        (
+            (t.c as f64 + t.w as f64 / 2.0) / cols as f64,
+            (t.r as f64 + t.h as f64 / 2.0) / rows as f64,
+        )
+    }
+
+    #[test]
+    fn touch_layout_fits_and_nothing_overlaps() {
+        for (cols, rows) in [(100, 43), (128, 48), (135, 45), (160, 50), (240, 67), (320, 100)] {
+            for (name, screen) in SCREENS {
+                let mut app = app(screen);
+                app.touch = true;
+                let (_, targets) = render(&app, cols, rows);
+                assert_eq!(targets.is_empty(), screen == Screen::Installing, "{name}");
+                let bottom = match screen {
+                    Screen::Disk | Screen::Recovery | Screen::Confirm => rows - 4,
+                    Screen::Complete => rows - 7,
+                    _ => rows - 2,
+                };
+                for (i, t) in targets.iter().enumerate() {
+                    let what = format!("{name} {cols}x{rows} {t:?}");
+                    assert!(t.h >= 3 && t.w >= 7, "{what}");
+                    assert!(t.r + t.h <= bottom && t.c + t.w <= cols, "{what}");
+                    for o in &targets[i + 1..] {
+                        let apart = t.r + t.h <= o.r || o.r + o.h <= t.r || t.c + t.w <= o.c || o.c + o.w <= t.c;
+                        assert!(apart, "{what} overlaps {o:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keypad_can_type_every_recovery_key() {
+        let mut app = app(Screen::Recovery);
+        app.touch = true;
+        let (_, targets) = render(&app, 160, 50);
+        // The alphabet of `uxp-boot gen-recovery-key`.
+        for ch in "abcdefghjkmnpqrstuvwxyz234567890".chars() {
+            let key = Action::Press(Key::Char(ch));
+            let (x, y) = middle(&targets, key, 160, 50);
+            let mut finger = Finger::default();
+            let now = Instant::now();
+            assert_eq!(finger.feed(Contact::Down(x, y), &targets, 160, 50, now), None);
+            assert_eq!(finger.feed(Contact::Up, &targets, 160, 50, now), Some(key));
+        }
+    }
+
+    #[test]
+    fn sliding_off_a_button_does_nothing() {
+        let (_, targets) = render(&app(Screen::Complete), 160, 50);
+        let (x, y) = middle(&targets, Action::Press(Key::Enter), 160, 50);
+        let mut finger = Finger::default();
+        let now = Instant::now();
+        finger.feed(Contact::Down(x, y), &targets, 160, 50, now);
+        finger.feed(Contact::Move(x, 0.99), &targets, 160, 50, now);
+        finger.feed(Contact::Move(x, y), &targets, 160, 50, now);
+        assert_eq!(finger.feed(Contact::Up, &targets, 160, 50, now), None);
+    }
+
+    #[test]
+    fn only_a_full_hold_erases_the_disk() {
+        // Also on a console too small for large buttons.
+        for (cols, rows) in [(160, 50), (100, 34)] {
+            let mut app = app(Screen::Confirm);
+            app.touch = true;
+            let (_, targets) = render(&app, cols, rows);
+            let (x, y) = middle(&targets, Action::HoldDeploy, cols, rows);
+            let start = Instant::now();
+            let mut finger = Finger::default();
+
+            finger.feed(Contact::Down(x, y), &targets, cols, rows, start);
+            assert!(!finger.hold_done(start + Duration::from_millis(1900)));
+            assert_eq!(finger.feed(Contact::Up, &targets, cols, rows, start), None);
+            assert!(!finger.hold_done(start + Duration::from_secs(9)), "lifted early");
+
+            finger.feed(Contact::Down(x, y), &targets, cols, rows, start);
+            finger.feed(Contact::Cancel, &targets, cols, rows, start);
+            assert!(!finger.hold_done(start + Duration::from_secs(9)), "contact lost");
+
+            finger.feed(Contact::Down(x, y), &targets, cols, rows, start);
+            assert!(finger.hold_done(start + HOLD_TO_ERASE));
+            assert!(!finger.hold_done(start + HOLD_TO_ERASE), "only once");
+        }
+    }
+
+    /// Writes every screen as ANSI text to `$MINOS_TUI_DUMP`, to look at or to compare.
+    #[test]
+    #[ignore = "only writes files"]
+    fn dump_screens() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MINOS_TUI_DUMP").unwrap());
+        let write = |name: String, app: &AppState, cols, rows| {
+            let ansi = render(app, cols, rows).0.render_ansi();
+            std::fs::write(dir.join(format!("{name}-{cols}x{rows}.ans")), ansi).unwrap();
+        };
+        for (cols, rows) in [(80, 24), (128, 48), (160, 50)] {
+            for (name, screen) in SCREENS {
+                let mut app = app(screen);
+                write(name.to_string(), &app, cols, rows);
+                app.touch = true;
+                write(format!("touch-{name}"), &app, cols, rows);
+            }
+        }
+        let mut holding = app(Screen::Confirm);
+        holding.touch = true;
+        holding.finger.on = Instant::now()
+            .checked_sub(Duration::from_millis(1200))
+            .map(|t| (Action::HoldDeploy, t));
+        write("touch-holding".into(), &holding, 160, 50);
+        let mut typed = app(Screen::Recovery);
+        typed.touch = true;
+        typed.typed_last8 = "a6kfj5ew".into();
+        write("touch-typed".into(), &typed, 160, 50);
+    }
 }
